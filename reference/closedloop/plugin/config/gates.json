@@ -1,0 +1,113 @@
+{
+  "_comment": "Exit gates per task stage and per unit step. A gate runs only when enabled; a disabled gate prints NOT ENFORCED at every transition, so a gap is never silent. Each build step enables the gates it ships. Builtins (record-valid, units-done) live in transition.py; every other gate is an executable scripts/gates/<name>.",
+  "stages": {
+    "intake": [
+      "record-valid",
+      "track-floor",
+      "overlap-check"
+    ],
+    "requirements": [
+      "spec-valid",
+      "questions-clear"
+    ],
+    "plan": [
+      "validate-plan",
+      "outline-length",
+      "record-immutable",
+      "critic-clear",
+      "overlap-check"
+    ],
+    "investigate": [
+      "investigation-cited"
+    ],
+    "units": [
+      "units-done"
+    ],
+    "close": [
+      "index-regen"
+    ]
+  },
+  "steps": {
+    "build": [
+      "bootstrap-assert",
+      "quality",
+      "scope-check",
+      "tamper-check",
+      "size-budget"
+    ],
+    "hygiene": [
+      "fail-proof",
+      "tamper-check"
+    ],
+    "review": [
+      "review-coverage",
+      "acceptance-reconcile",
+      "security-scan"
+    ],
+    "triage": [
+      "triage-complete"
+    ],
+    "rework": [
+      "bootstrap-assert",
+      "quality",
+      "scope-check",
+      "tamper-check",
+      "size-budget",
+      "fail-proof"
+    ],
+    "polish": [
+      "bootstrap-assert",
+      "quality",
+      "scope-check",
+      "tamper-check",
+      "size-budget",
+      "fail-proof",
+      "review-coverage",
+      "acceptance-reconcile",
+      "security-scan"
+    ],
+    "merge": [
+      "git-flow",
+      "ci-green",
+      "review-coverage",
+      "size-budget"
+    ],
+    "merged": [
+      "merge-verify"
+    ]
+  },
+  "enabled": {
+    "record-valid": 1,
+    "units-done": 1,
+    "validate-plan": 2,
+    "outline-length": 2,
+    "record-immutable": 2,
+    "critic-clear": 2,
+    "spec-valid": 3,
+    "questions-clear": 3,
+    "bootstrap-assert": 4,
+    "quality": 4,
+    "scope-check": 4,
+    "tamper-check": 4,
+    "size-budget": 4,
+    "fail-proof": 4,
+    "review-coverage": 4,
+    "acceptance-reconcile": 4,
+    "triage-complete": 4,
+    "ci-green": 4,
+    "merge-verify": 4,
+    "git-flow": 5,
+    "overlap-check": 5,
+    "issues-published": 5
+  },
+  "timeouts": {
+    "quality": 2400,
+    "fail-proof": 1800
+  },
+  "planned": {
+    "track-floor": 6,
+    "security-scan": 6,
+    "investigation-cited": 7,
+    "index-regen": 7
+  }
+}

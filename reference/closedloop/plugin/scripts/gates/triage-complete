@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Triage gate: every review finding has one disposition, and every decline is argued.
+
+Passes when triage.json `review_commit` equals review.json `commit`; every finding in review.json
+has exactly one item (by id) and no item names a finding the review does not hold; every `decline`
+and `duplicate` has a reason and evidence; and a `blocking` or `high` finding is never declined
+unless its evidence names a path or a test.
+
+Evidence names a path when it holds a token with a `/` or a file extension (`a/b.ts`, `x.py:12`);
+it names a test when it holds a quoted or backticked name or a `.test.`/`.spec.` file.
+
+Missing review.json is uncomputable (there is nothing to triage); missing triage.json fails; a file
+that does not match its schema is uncomputable.
+"""
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+PATH_TOKEN = re.compile(r"[\w.-]*/[\w./-]+|\b[\w-]+\.[A-Za-z]{1,8}\b")
+TEST_NAME = re.compile(r"\"[^\"]+\"|'[^']+'|`[^`]+`|\.(test|spec)\.")
+
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def load(task_dir, uid, name, kind):
+    path = os.path.join(task_dir, "units", uid, name)
+    if not os.path.exists(path):
+        return None
+    with open(path) as fh:
+        doc = json.load(fh)
+    errors, _ = validate(kind, doc)
+    if errors:
+        raise c.Uncomputable(f"{name} invalid: " + "; ".join(errors[:3]))
+    return doc
+
+
+def same_sha(a, b):
+    a, b = (a or "").lower(), (b or "").lower()
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit_of(st, a.unit)
+    review = load(a.task_dir, a.unit, "review.json", "review")
+    if review is None:
+        raise c.Uncomputable("no review.json: nothing to triage")
+    triage = load(a.task_dir, a.unit, "triage.json", "triage")
+    if triage is None:
+        c.finish(["no triage.json: triage has not run"], "")
+    problems = []
+    if not same_sha(triage["review_commit"], review["commit"]):
+        problems.append(f"triage.json review_commit {triage['review_commit'][:12]} is not review.json commit "
+                        f"{review['commit'][:12]}: triage the current review")
+    findings = {f["id"]: f for f in review["findings"]}
+    items = {}
+    for it in triage["items"]:
+        items.setdefault(it["finding"], []).append(it)
+    for fid in items:
+        if fid not in findings:
+            problems.append(f"{fid}: triaged but not a finding in review.json")
+    for fid, f in findings.items():
+        got = items.get(fid, [])
+        if not got:
+            problems.append(f"{fid} ({f['severity']}): no disposition")
+            continue
+        if len(got) > 1:
+            problems.append(f"{fid}: {len(got)} dispositions, expected one")
+            continue
+        it = got[0]
+        if it["disposition"] in ("decline", "duplicate"):
+            if not it["reason"].strip():
+                problems.append(f"{fid}: {it['disposition']} with no reason")
+            if not it["evidence"].strip():
+                problems.append(f"{fid}: {it['disposition']} with no evidence")
+        if it.get("late") and triage["round"] < 2:
+            problems.append(f"{fid}: marked late in round {triage['round']}: no earlier review to be late against")
+        if it["disposition"] == "decline" and f["severity"] in ("blocking", "high"):
+            ev = it["evidence"]
+            if ev.strip() and not (PATH_TOKEN.search(ev) or TEST_NAME.search(ev)):
+                problems.append(f"{fid}: {f['severity']} finding declined without evidence naming a path or test")
+    counts = {d: sum(1 for i in triage["items"] if i["disposition"] == d) for d in ("fix", "decline", "duplicate")}
+    c.finish(problems, f"triage complete: {len(findings)} findings, {counts['fix']} fix, "
+                       f"{counts['decline']} decline, {counts['duplicate']} duplicate")
+
+
+if __name__ == "__main__":
+    c.run(main)

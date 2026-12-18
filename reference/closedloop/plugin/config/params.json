@@ -1,0 +1,235 @@
+{
+  "_comment": "Bound parameters for product-repo (reference adaptation). Values marked initial are revisited at build step 5 from measured results. Sources: the step 1 survey (2026-12-08) and scripts/role-turns.py over gen-1 transcripts.",
+  "repo": {
+    "name": "product-repo",
+    "root": "~/Dev/product-repo",
+    "default_branch": "main",
+    "work_dir": ".closedloop-ai/delivery/<task_id>",
+    "bootstrap": ".closedloop-ai/loops-setup.sh",
+    "bootstrap_remove": [
+      "apps/desktop/resources/hooks/closedloop-mesh.cjs"
+    ],
+    "pr": {
+      "_comment": "The repo's PR Metadata Gates: every body carries the template's headings (.github/pull_request_template.md), and the title is at most 63 characters (the squash subject, with ' (#n)' appended, is at most 72).",
+      "template_sections": [
+        "## Summary",
+        "## Breaking changes",
+        "## UI Feature Flag",
+        "## Test plan"
+      ],
+      "title_max": 63,
+      "_metadata_checks": "Checks (poll.py names: '<workflow> / <job>') that judge the PR's title and body, not its code. The shepherd routes their failures to the release engineer's metadata path (release.py title/body, gh pr edit), never to triage.",
+      "metadata_checks": [
+        "PR Metadata Gates / pr-metadata-gates"
+      ],
+      "_bot_authors": "GraphQL logins (no [bot] suffix) whose PR comments and non-blocking reviews scripts/watch.py logs as noise instead of acting on. vercel: deploy previews; chatgpt-codex-connector: review summaries and usage notices (its inline threads still act); github-actions: the merge-queue ETA comment (merge-queue-thrash-guard.yml posts it with GITHUB_TOKEN).",
+      "bot_authors": [
+        "vercel",
+        "chatgpt-codex-connector",
+        "github-actions"
+      ]
+    },
+    "unit_database": {
+      "_comment": "Each unit gets its own migrated database (unit-run.py), dropped at teardown: integration tests run against DATABASE_URL, and the shared dev database is on whatever migrations the main checkout last applied, which other worktrees also use.",
+      "env_file": "packages/database/.env",
+      "env_key": "DATABASE_URL",
+      "prisma_dir": "packages/database"
+    },
+    "production_branch": "production"
+  },
+  "commands": {
+    "vitest_file": "pnpm --filter <pkg> exec vitest run <file>",
+    "test_affected": "pnpm test:affected",
+    "test_lanes": "pnpm test:lanes --exec",
+    "desktop_node_tests": "pnpm -C apps/desktop test:node",
+    "_e2e": "One spec, one test (-g), never a suite. Prefer the host runner: no image build, about 3 minutes warm against an hour cold in Docker (product-repo #1), and worktrees run it side by side. It serves the chromium and local-trusted projects only and exits 2, naming the containerized command, for anything else (Clerk-gated projects, visual) or a missing prerequisite.",
+    "e2e_host": "pnpm e2e:host -- --project=chromium --project=local-trusted <spec> -g '<test name>'",
+    "e2e_containerized": "e2e/run-containerized.sh -- --project=<project> <spec> -g '<test name>'",
+    "typecheck": "pnpm typecheck:affected",
+    "lint_changed": "pnpm lint:changed",
+    "source_gates": "pnpm check:source-gates",
+    "migration_immutability": "pnpm check:migration-immutability",
+    "destructive_migrations": "pnpm check:destructive-migrations",
+    "raw_sql_pk": "pnpm check:raw-sql-pk",
+    "command_cap_seconds": 600
+  },
+  "protected_paths": [
+    ".github/**",
+    ".claude/**",
+    ".husky/**",
+    "biome.jsonc",
+    "biome-plugins/**",
+    "scripts/lint/**",
+    "lint-staged.config.js",
+    "knip.jsonc",
+    "packages/database/prisma/migrations/**",
+    "apps/desktop/prisma/migrations/**"
+  ],
+  "generated_paths": [
+    "pnpm-lock.yaml",
+    "packages/database/generated/**",
+    "apps/desktop/src/main/database/generated/**",
+    "apps/desktop/.generated/**",
+    "apps/desktop/src/shared/auth-handoff-assets.generated.ts",
+    "apps/api/__tests__/fixtures/golden-web-sync/**",
+    "apps/api/__tests__/fixtures/desktop-contract-replay/**"
+  ],
+  "security_sensitive_paths": [
+    "packages/auth/**",
+    "packages/security/**",
+    "packages/database/**",
+    "packages/webhooks/**",
+    "apps/api/lib/auth/**",
+    "apps/api/lib/org-scope.ts",
+    "apps/api/lib/*scope*.ts",
+    "apps/api/proxy.ts",
+    "apps/app/proxy.ts",
+    "apps/realtime/src/edge/auth-middleware.ts",
+    "packages/app/shared/hooks/use-org-scope-guard.ts",
+    "apps/desktop/prisma/**",
+    "apps/web/**"
+  ],
+  "track_floor": {
+    "_initial": true,
+    "capability_if": [
+      "a migration",
+      "a new package or app",
+      "a new dependency",
+      "a new external integration",
+      "any protected path"
+    ],
+    "change_if": [
+      "an exported interface changes",
+      "more than 300 changed lines"
+    ]
+  },
+  "budgets": {
+    "pr_soft_lines": 4000,
+    "pr_hard_lines": 5000,
+    "outline_lines": 40,
+    "max_units_in_review": 3,
+    "rework_rounds": 2,
+    "critic_rounds": 3
+  },
+  "sampling": {
+    "_initial": true,
+    "triage_pushbacks_and_declines": "1/5",
+    "unapproved_plans_first_n": 10,
+    "unapproved_plans_after": "1/4",
+    "fix_merges": "1/10"
+  },
+  "models": {
+    "_comment": "Pinned 2026-12-08 from the IDs in local transcripts. Gen-1 roles ran almost entirely on opus; the sonnet and haiku assignments below are a change to measure, not a carry-over.",
+    "fable": "claude-fable-5-2",
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5"
+  },
+  "max_turns": {
+    "_comment": "Max observed turns in gen-1 subagent transcripts x 1.25, rounded up to 10. Roles without a gen-1 analogue are marked initial.",
+    "implementer": 640,
+    "test-engineer": 60,
+    "reviewer": 140,
+    "triage": 270,
+    "requirements-analyst": 130,
+    "planner": {
+      "value": 200,
+      "initial": true
+    },
+    "plan-critic": {
+      "value": 120,
+      "initial": true
+    },
+    "security-reviewer": {
+      "value": 140,
+      "initial": true
+    },
+    "pr-shepherd": {
+      "value": 150,
+      "initial": true
+    },
+    "release-engineer": {
+      "value": 60,
+      "initial": true
+    },
+    "ops-investigator": {
+      "value": 150,
+      "initial": true
+    },
+    "explorer": {
+      "value": 40,
+      "initial": true
+    }
+  },
+  "gen1_turns": {
+    "_source": "scripts/role-turns.py, 2026-12-08",
+    "build": {
+      "n": 112,
+      "p50": 112,
+      "p95": 249,
+      "max": 507
+    },
+    "prune-tests": {
+      "n": 122,
+      "p50": 10,
+      "p95": 24,
+      "max": 40
+    },
+    "prune-comments": {
+      "n": 120,
+      "p50": 12,
+      "p95": 24,
+      "max": 31
+    },
+    "review": {
+      "n": 134,
+      "p50": 47,
+      "p95": 74,
+      "max": 109
+    },
+    "rereview": {
+      "n": 76,
+      "p50": 36,
+      "p95": 68,
+      "max": 81
+    },
+    "resolve": {
+      "n": 167,
+      "p50": 34,
+      "p95": 115,
+      "max": 210
+    },
+    "digest": {
+      "n": 34,
+      "p50": 33,
+      "p95": 80,
+      "max": 98
+    }
+  },
+  "decision_records": {
+    "type": "DOC",
+    "project": "PRO-1",
+    "tag": "adr",
+    "initial_status": "IN_REVIEW",
+    "system_approved": [
+      "ADR-0001@v1",
+      "ADR-0002@v1",
+      "ADR-0003@v1",
+      "ADR-0004@v1",
+      "ADR-0005@v1",
+      "ADR-0006@v1"
+    ]
+  },
+  "code_intelligence": {
+    "server": "codebase-memory-mcp",
+    "version": "0.12.1",
+    "cache_dir": "~/.cache/delivery/cbm",
+    "project": "Users-me-Dev-product-repo",
+    "auto_index": false,
+    "ui": false,
+    "_worktrees": "0.12.1 has no ignore_worktrees (it ships in 0.12.2). With auto_index off nothing indexes a worktree unless asked; git-flow deletes any worktree index with delete_project when it removes the worktree.",
+    "_worktree_resolution": "Verified 2026-12-09: a path passed as `project` resolves to the indexed project whose root contains it, most specific first. An unindexed worktree under the main checkout (.claude/worktrees/) therefore answers from the MAIN index with no error, and repo-relative paths still resolve under the worktree, so the code-review plugin's path check cannot catch it. Only the active session's project auto-syncs; other indexes go stale until re-indexed (worktree index: 54 s). Before any role queries a worktree, git-flow must index it at the current head and confirm index_status root_path equals the worktree; delete it with the worktree. Unit worktrees should live outside the main checkout so an unindexed path fails loudly.",
+    "_reindex": "Probed 2026-12-09 (evals/step-4-delivery.md 4.0): two worktrees index concurrently (155 s each, 1.8 GB each), queries answer during another index, re-index after a commit takes 69 s. git-flow re-indexes a unit worktree at stage boundaries only, never per commit.",
+    "_one_cache_root": "One daemon serves the whole machine and refuses a second cache root while it runs (daemon.version_conflict reason=cache_root); the refused session silently gets no cbm tools. Every delivery session must use cache_dir. Only proof runs use their own roots, and they run one at a time."
+  }
+}

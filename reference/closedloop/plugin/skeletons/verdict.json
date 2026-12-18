@@ -1,0 +1,70 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "status": "<done|partial|blocked|needs_decision>",
+  "commit": "<sha the evidence was produced on>",
+  "summary": "<three sentences at most>",
+  "pr_summary": {
+    "why": "",
+    "highlights": [
+      ""
+    ],
+    "review_focus": []
+  },
+  "criteria": [
+    {
+      "id": "AC-1",
+      "claim": "<met|not_met|not_applicable>",
+      "evidence": "<named check or test>"
+    }
+  ],
+  "deviations": [
+    {
+      "id": "D-1",
+      "from": "<plan item or record>",
+      "what": "<what changed>",
+      "why": "<why>"
+    }
+  ],
+  "scope_widenings": [
+    {
+      "path": "<repo-relative path>",
+      "reason": "<why>"
+    }
+  ],
+  "test_edits": [
+    {
+      "file": "<pre-existing test, snapshot or fixture changed>",
+      "reason": "<why the old expectation was wrong>",
+      "criterion": "<AC id that requires it>"
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "A-1",
+      "text": "<assumption>",
+      "impact": "<low|material>"
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q-1",
+      "trigger": "<escalation trigger>",
+      "text": "<question>",
+      "options": [
+        "<option>"
+      ],
+      "recommendation": "<which and why>"
+    }
+  ],
+  "disputes": [
+    {
+      "finding": "<critic or reviewer finding id>",
+      "reason": "<why it is not a defect>",
+      "evidence": "<path, symbol or trace>"
+    }
+  ],
+  "followups": [
+    "<suggested task outside this scope>"
+  ]
+}

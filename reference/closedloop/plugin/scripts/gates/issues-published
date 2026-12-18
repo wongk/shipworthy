@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Requirements gate for a task that only writes a PRD's issues: publish-issues.py --apply finished, so every
+issue exists in ClosedLoop and every PRODUCES and BLOCKS link is made (requirements/published.json `complete`)."""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+
+def main():
+    a = c.args()
+    req = os.path.join(a.task_dir, "requirements")
+    try:
+        with open(os.path.join(req, "published.json")) as fh:
+            pub = json.load(fh)
+        with open(os.path.join(req, "readiness.json")) as fh:
+            r = json.load(fh)
+    except FileNotFoundError as e:
+        c.finish([f"{os.path.basename(e.filename)} is missing: run publish-issues.py --apply"], "")
+    missing = [i["key"] for i in r["issues"] if i["key"] not in pub.get("issues", {})]
+    problems = [f"{k} is not published" for k in missing]
+    if not pub.get("complete"):
+        problems.append("published.json is not complete: rerun publish-issues.py --apply to make the remaining links")
+    c.finish(problems, f"issues published: {len(pub.get('issues', {}))} issues, {len(pub.get('links', []))} links")
+
+
+if __name__ == "__main__":
+    c.run(main)

@@ -1,0 +1,15 @@
+{
+  "prd": "<PRD slug>",
+  "architecture": "<architecture.md path>",
+  "architecture_sha256": "<sha256 of the text reviewed>",
+  "summary": "<three sentences at most>",
+  "classification_agrees": true,
+  "findings": [
+    {"id": "F-1", "grade": "<blocking|should_fix|note>",
+     "kind": "<wrong_classification|false_mechanism_claim|missed_mechanism|ungrounded_claim|strawman_option|missing_option|unsupported_recommendation|requirement_gap|missing_spike|false_assumption|product_relitigated|other>",
+     "where": "<M-2 / Q-1 / T3 / A-1 / Summary ...>", "text": "<what is wrong and what would fix it>",
+     "evidence": ["<path:line, qualified symbol, or trace result>"]}
+  ],
+  "mechanisms": [{"id": "M-1", "claim": "<holds|false|unproven>", "evidence": "<path:line or trace result>"}],
+  "assumptions": [{"id": "A-1", "claim": "<holds|false|unproven>", "evidence": "<path:line or trace result>"}]
+}

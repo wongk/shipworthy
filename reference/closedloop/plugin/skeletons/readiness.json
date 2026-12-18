@@ -1,0 +1,53 @@
+{
+  "task_id": "<task id>",
+  "mode": "<author|review>",
+  "base_commit": "<sha the code was read at>",
+  "sources": [{"slug": "<PRD-n or ISS-n>", "version": 1, "file": "<path the brief gave>"}],
+  "summary": "<three sentences at most>",
+  "issues": [
+    {
+      "key": "<ISS-n, or NEW-n for an issue to create>",
+      "title": "<title>",
+      "file": "issues/<key>.md",
+      "action": "<create|update|unchanged>",
+      "ready": false,
+      "blocked_by": ["<ISS-n or NEW-n>"],
+      "checklist": {"outcome": "<ok|filled|na|gap>", "actors": "", "flows": "", "states": "", "data": "", "tenancy": "", "platforms": "", "limits": "", "errors": "", "copy": "", "accessibility": "", "rollout": "", "compatibility": "", "code": "", "dependencies": "", "scope": ""}
+    }
+  ],
+  "coverage": [{"source": "<PRD section or criterion, quoted briefly>", "issues": ["<key>"]}],
+  "gaps": [
+    {
+      "id": "G-1",
+      "issue": "<key, or set>",
+      "dimension": "<a checklist key, or coverage|removal|overlap|order|consistency>",
+      "text": "<what is missing, conflicting or wrong>",
+      "evidence": ["<PRD section, issue Req n, repo-relative path or qualified symbol>"],
+      "resolution": "<fill|assumption|question>",
+      "ref": "<where it was settled: <key> Req n | <key> AC-n | <key> A-n | Q-n | NEW-n>"
+    }
+  ],
+  "assumptions": [
+    {
+      "issue": "<key>",
+      "id": "A-1",
+      "user_impact": "<one sentence: what users see, can do, keep or lose>",
+      "basis": "<one clause: PRD intent, matching surface, or today's behaviour>",
+      "impact": "<high|low>"
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q-1",
+      "issue": "<key, or set>",
+      "trigger": "<requirement_gap|conflict|copy|data_loss|privacy|public_contract|approved_record>",
+      "text": "<the decision>",
+      "why": "<what the user gets differently>",
+      "options": ["<option>", "<option>"],
+      "recommendation": "<which and why>",
+      "default": "<what the issue says if unanswered>",
+      "blocks": ["<key AC-n or key Req n>"],
+      "answer": null
+    }
+  ]
+}

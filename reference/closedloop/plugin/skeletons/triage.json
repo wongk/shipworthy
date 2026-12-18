@@ -1,0 +1,7 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "round": 1,
+  "review_commit": "<review.json commit>",
+  "items": [{"finding": "F-1", "disposition": "<fix|decline|duplicate>", "reason": "<one or two sentences>", "evidence": "<path:line, test, or the finding it duplicates>", "late": false}]
+}

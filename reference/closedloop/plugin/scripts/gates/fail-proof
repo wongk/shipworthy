@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Hygiene gate: the added tests that matter have a counterfactual proof that holds when re-run from the worktree.
+
+Which tests need one (`required`): every added test the verdict cites as evidence for an acceptance criterion (the
+unit's critical behaviour), at most CRITICAL_MAX of them, plus a stable sample of the rest (one in SAMPLE_EVERY,
+chosen by a hash of file and name, so a rework does not reshuffle it), at most MAX_PROOFS in all and at least
+one. Proving every added test cost ISS-1 U3 45 minutes for 24 proofs, and the gate re-ran all of them at
+every transition. `fail-proof --task-dir D --unit U --list` prints the required tests.
+
+A proof that passed is not re-run while its proof, its test file and its mutated file are unchanged
+(units/<U>/proof-cache.json); the quality gate re-runs the related tests on every commit.
+
+A proof's mutation is located by content, never by line number: `mutation.original` is one or more whole
+lines that must occur exactly once in `mutation.file` at HEAD. Code that moved keeps its proof valid; code
+that is gone (0 occurrences) or ambiguous (more than 1) fails it.
+
+An end-to-end (Playwright) proof is not re-run here: one run boots the whole stack in Docker, past this gate's
+time. `scripts/e2e-proof.py` runs it unmutated and mutated once and records both outcomes with the git blobs
+of the spec and the mutated file; the gate accepts the record while both blobs are still HEAD's (ISS-18's
+first Playwright spec could not pass this gate at all). A spec the local lane cannot run at all (no sign-in
+outside CI) may instead name, in `covered_by`, a vitest proof that breaks the same code, with `not_run_because`;
+the gate then proves that vitest test and reports the spec as never run here.
+"""
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+TIMEOUT = 900
+CRITICAL_MAX = 5
+SAMPLE_EVERY = 4
+MAX_PROOFS = 8
+CACHE = "proof-cache.json"
+TAIL = 20
+TEST_FILE = re.compile(r"\.(?:test|spec)\.")
+# lc-debt: only added declaration lines are detected; a test whose body changed while its `it(`/`test(`
+# line did not needs no proof here. Upgrade path: map each diff hunk to its enclosing test block.
+# The lookbehind keeps a method call like `/re/.test("x")` from reading as a declaration.
+DECLARATION = re.compile(r"(?<!\.)\b(it|test)(\.each\([^)]*\))?\(\s*(['\"`])(.+?)\3")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+SUMMARY = re.compile(r"^\s*Tests\s+(.*)$")
+PW_COUNT = re.compile(r"^\s*(\d+) (passed|failed|flaky|skipped|interrupted|did not run)\b")
+RECORDS = "e2e-proofs"
+# lc-debt: an e2e record is keyed to the spec's and the mutated file's blobs only; a change to a fixture or helper
+# the spec reads does not stale it. Upgrade path: record the blobs of every file the spec imports.
+COUNT = re.compile(r"(\d+)\s+(passed|failed|skipped|todo)")
+
+
+def unit_ctx():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
+    if u is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
+    if not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    return a, u, u["worktree"], u["base"]
+
+
+def git(wt, *args):
+    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True, encoding="utf-8",
+                         errors="replace")
+    if out.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
+    return out.stdout
+
+
+def dirty(wt):
+    lines = git(wt, "status", "--porcelain").splitlines()
+    if not lines:
+        return []
+    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])})"]
+
+
+def load(task_dir, unit, kind):
+    path = os.path.join(task_dir, "units", unit, f"{kind}.json")
+    if not os.path.isfile(path):
+        raise c.Uncomputable(f"no units/{unit}/{kind}.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+    except json.JSONDecodeError as e:
+        raise c.Uncomputable(f"{kind}.json is not JSON: {e}")
+    errors, drift = validate(kind, doc)
+    # An undeclared key is refused here, not tolerated: a proof written to locate its mutation by line
+    # number (`mutation.line`) must be re-proved against `original`, not silently read without it.
+    errors += [f"{d}: not in the schema" for d in drift]
+    if errors:
+        raise c.Uncomputable(f"{kind}.json invalid: " + "; ".join(errors[:3]))
+    return doc
+
+
+def unquote(p):
+    p = p.rstrip("\t")
+    if p.startswith('"') and p.endswith('"'):
+        p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8")
+    return p
+
+
+def added_tests(wt, base):
+    """[(test file, test name)] for every test declaration line the diff adds to a test file."""
+    text = git(wt, "-c", "core.quotePath=false", "diff", "-U0", "-M", "--no-color", "--no-ext-diff",
+               "--no-textconv", "--dst-prefix=b/", f"{base}...HEAD")
+    found, path, in_hunk = [], None, False
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            path, in_hunk = None, False
+        elif not in_hunk:
+            if line.startswith("+++ "):
+                p = unquote(line[4:])
+                path = None if p == "/dev/null" else p[2:] if p.startswith("b/") else p
+            elif line.startswith("@@"):
+                in_hunk = True
+        elif line.startswith("+") and path and TEST_FILE.search(os.path.basename(path)):
+            found += [(path, m.group(4)) for m in DECLARATION.finditer(line[1:])]
+    return list(dict.fromkeys(found))
+
+
+def execute(argv, wt):
+    """(exit code or None on timeout, combined output); a timeout kills the command's whole process group."""
+    try:
+        p = subprocess.Popen(argv, cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except FileNotFoundError as e:
+        raise c.Uncomputable(f"cannot run {argv[0]}: {e}")
+    try:
+        out, _ = p.communicate(timeout=TIMEOUT)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        code = None
+    return code, out.decode("utf-8", "replace")
+
+
+def summary(out):
+    """(passed, failed, summary line) from vitest's last `Tests` line, or None when it printed none."""
+    lines = [m.group(1).strip() for m in map(SUMMARY.match, ANSI.sub("", out).splitlines()) if m]
+    if not lines:
+        return None
+    counts = {kind: int(n) for n, kind in COUNT.findall(lines[-1])}
+    return counts.get("passed", 0), counts.get("failed", 0), lines[-1]
+
+
+def tail(text):
+    return "\n".join("    " + line for line in ANSI.sub("", text).rstrip().splitlines()[-TAIL:])
+
+
+def is_e2e(proof):
+    return "playwright" in proof["command"] or "e2e:" in proof["command"]
+
+
+def pw_summary(out):
+    """(passed, failed, line) from Playwright's closing counts (`  1 passed (2.1m)`), or None."""
+    counts, lines = {}, []
+    for line in ANSI.sub("", out).splitlines():
+        m = PW_COUNT.match(line)
+        if m:
+            counts[m.group(2)] = int(m.group(1))
+            lines.append(line.strip())
+    if not lines:
+        return None
+    return counts.get("passed", 0), counts.get("failed", 0) + counts.get("flaky", 0), "; ".join(lines)
+
+
+def record_key(proof):
+    return hashlib.sha256(json.dumps([proof["test_file"], proof["test_name"], proof["command"], proof["mutation"]],
+                                     sort_keys=True).encode()).hexdigest()[:16]
+
+
+def blobs(wt, proof):
+    return {p: git(wt, "rev-parse", f"HEAD:{p}").strip() for p in (proof["test_file"], proof["mutation"]["file"])}
+
+
+def check_cover(proof, proofs):
+    """Problems with an end-to-end proof covered by a vitest proof of the same mutation (`covered_by`)."""
+    who = f"{proof['test_file']} `{proof['test_name']}`"
+    if not (proof.get("not_run_because") or "").strip():
+        return [f"{who}: covered_by needs not_run_because: why the spec cannot run locally"]
+    cover = [p for p in proofs if p["test_name"] == proof["covered_by"] and not is_e2e(p)]
+    if not cover:
+        return [f"{who}: covered_by {proof['covered_by']!r} names no vitest proof in proofs.json"]
+    if all(p["mutation"] != proof["mutation"] for p in cover):
+        return [f"{who}: covered_by {proof['covered_by']!r} proves a different mutation; the cover must break "
+                "the same code"]
+    return []
+
+
+def check_record(task_dir, unit, wt, proof):
+    """Problems with an e2e proof's record (scripts/e2e-proof.py)."""
+    who = f"{proof['test_file']} `{proof['test_name']}`"
+    redo = (f"record it: scripts/e2e-proof.py --task-dir {task_dir} --unit {unit} "
+            f"--test-name {shlex.quote(proof['test_name'])}")
+    path = os.path.join(task_dir, "units", unit, RECORDS, record_key(proof) + ".json")
+    try:
+        with open(path) as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return [f"{who}: an end-to-end proof with no record; {redo}"]
+    try:
+        now = blobs(wt, proof)
+    except c.Uncomputable:
+        return [f"{who}: {proof['test_file']} or {proof['mutation']['file']} is not in HEAD"]
+    if rec.get("blobs") != now:
+        return [f"{who}: the spec or the mutated file changed since its end-to-end record; {redo}"]
+    before, after = rec.get("before") or [], rec.get("after") or []
+    problems = []
+    if before[:2] != [1, 0]:
+        problems.append(f"{who}: recorded unmutated run must report exactly 1 passed and 0 failed, reported "
+                        f"`{before[2] if len(before) > 2 else before}`")
+    if len(after) < 2 or after[1] < 1:
+        problems.append(f"{who}: recorded mutated run stayed green: `{after[2] if len(after) > 2 else after}`")
+    return problems
+
+
+def outcome(code, out, e2e=False):
+    """(passed, failed, line) of one run, or a string saying why it has none."""
+    if code is None:
+        return f"timed_out after {TIMEOUT}s\n{tail(out)}"
+    if e2e:
+        s = pw_summary(out)
+        return s if s else f"reported no Playwright pass/fail count, so zero tests ran (exit {code})\n{tail(out)}"
+    s = summary(out)
+    if s is None:
+        return f"reported no vitest `Tests` summary, so zero tests ran (exit {code})\n{tail(out)}"
+    return s
+
+
+def bad_command(proof):
+    cmd = proof["command"]
+    try:
+        argv = shlex.split(cmd)
+    except ValueError as e:
+        return None, f"command does not parse: {e}"
+    if is_e2e(proof):
+        if not argv or argv[0] not in ("pnpm", "npx", "env") or proof["test_file"] not in cmd:
+            return None, f"command `{cmd}` is not a pnpm/npx Playwright invocation naming {proof['test_file']}"
+        return argv, None
+    if not argv or argv[0] not in ("pnpm", "npx") or "vitest" not in cmd or proof["test_file"] not in cmd:
+        return None, f"command `{cmd}` is not a pnpm/npx vitest invocation naming {proof['test_file']}"
+    return argv, None
+
+
+def spans(lines, span):
+    """0-based start index of every run of whole lines equal to span (a line's trailing CR is ignored)."""
+    bare = [ln.rstrip("\r") for ln in lines]
+    n = len(span)
+    return [i for i in range(len(bare) - n + 1) if bare[i:i + n] == span]
+
+
+def prove(wt, proof):
+    """Problems with one proof; the mutated file is restored byte for byte whatever happens."""
+    who = f"{proof['test_file']} `{proof['test_name']}`"
+    argv, why = bad_command(proof)
+    if why:
+        return [f"{who}: {why}"]
+    m = proof["mutation"]
+    path = os.path.join(wt, m["file"])
+    if not os.path.isfile(path):
+        return [f"{who}: mutation file {m['file']} does not exist"]
+    with open(path, "rb") as fh:
+        original = fh.read()
+    try:
+        lines = original.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        return [f"{who}: mutation file {m['file']} is not UTF-8 text"]
+    span = m["original"].split("\n")
+    if not m["original"].strip():
+        return [f"{who}: the proof's original is blank: name the guarded code"]
+    at = spans(lines, span)
+    if not at:
+        return [f"{who}: {m['file']} no longer holds the proof's original {m['original']!r}: "
+                "the guarded code is gone; re-prove"]
+    if len(at) > 1:
+        return [f"{who}: the proof's original occurs {len(at)} times in {m['file']} (lines "
+                f"{', '.join(str(i + 1) for i in at[:5])}): it is ambiguous; widen it to a unique span"]
+    idx = at[0]
+
+    before = outcome(*execute(argv, wt))
+    if isinstance(before, str):
+        return [f"{who}: unmutated run {before}"]
+    if before[:2] != (1, 0):
+        return [f"{who}: unmutated run must report exactly 1 passed and 0 failed, reported `{before[2]}`"]
+
+    cr = "\r" if lines[idx].endswith("\r") else ""
+    lines[idx:idx + len(span)] = [r + cr for r in m["replacement"].split("\n")]
+    try:
+        with open(path, "wb") as fh:
+            fh.write("\n".join(lines).encode("utf-8"))
+        after = outcome(*execute(argv, wt))
+    finally:
+        with open(path, "wb") as fh:
+            fh.write(original)
+    problems = []
+    with open(path, "rb") as fh:
+        if fh.read() != original:
+            problems.append(f"{who}: {m['file']} was not restored byte for byte")
+    left = dirty(wt)
+    if left:
+        problems.append(f"{who}: the tree is not clean after the proof: {left[0]}")
+    if isinstance(after, str):
+        problems.append(f"{who}: mutated run {after}")
+    elif after[1] < 1:
+        problems.append(f"{who}: stays green with line {idx + 1} of {m['file']} mutated: `{after[2]}`")
+    return problems
+
+
+def stable(test):
+    return int(hashlib.sha256(f"{test[0]}\0{test[1]}".encode()).hexdigest(), 16)
+
+
+def required(added, task_dir, unit):
+    """(critical, sampled): the added tests that need a proof. Critical: named in verdict.json's criteria
+    evidence. Sampled: a stable one-in-SAMPLE_EVERY of the rest."""
+    try:
+        with open(os.path.join(task_dir, "units", unit, "verdict.json")) as fh:
+            evidence = " ".join(cr.get("evidence", "") for cr in json.load(fh).get("criteria", []))
+    except (OSError, ValueError):
+        evidence = ""
+    cited = sorted((t for t in added if t[1] in evidence), key=stable)[:CRITICAL_MAX]
+    rest = sorted((t for t in added if t not in cited), key=stable)
+    sampled = [t for t in rest if stable(t) % SAMPLE_EVERY == 0][:max(0, MAX_PROOFS - len(cited))]
+    if not cited and not sampled and rest:
+        sampled = rest[:1]
+    return cited, sampled
+
+
+def cache_key(wt, proof):
+    try:
+        return record_key(proof) + ":" + ":".join(sorted(blobs(wt, proof).values()))
+    except c.Uncomputable:
+        return None
+
+
+def main():
+    a, _, wt, base = unit_ctx()
+    added = added_tests(wt, base)
+    cited, sampled = required(added, a.task_dir, a.unit)
+    need = set(cited) | set(sampled)
+    if getattr(a, "list", False):
+        for t in cited:
+            print(f"critical {t[0]} `{t[1]}`")
+        for t in sampled:
+            print(f"sampled  {t[0]} `{t[1]}`")
+        return
+    recorded = load(a.task_dir, a.unit, "proofs")["proofs"]
+    covers = {p["covered_by"] for p in recorded if (p["test_file"], p["test_name"]) in need and p.get("covered_by")}
+    proofs = [p for p in recorded if (p["test_file"], p["test_name"]) in need
+              or (p["test_name"] in covers and not is_e2e(p))]
+    problems = dirty(wt)
+    if problems:
+        c.finish([problems[0] + "; proofs run only on a clean tree: commit or discard them"], "")
+    have = {(p["test_file"], p["test_name"]) for p in proofs}
+    problems += [f"{f} `{n}`: {'a criterion cites this test' if (f, n) in cited else 'sampled test'} and it has "
+                 "no proof in proofs.json" for f, n in cited + sampled if (f, n) not in have]
+    cache_path = os.path.join(a.task_dir, "units", a.unit, CACHE)
+    try:
+        with open(cache_path) as fh:
+            cache = set(json.load(fh))
+    except (OSError, ValueError):
+        cache = set()
+    passed, reused = set(), 0
+    covered = []
+    for i, proof in enumerate(proofs):
+        if is_e2e(proof):
+            _, why = bad_command(proof)
+            if why:
+                problems.append(f"{proof['test_file']} `{proof['test_name']}`: {why}")
+            elif proof.get("covered_by"):
+                problems += check_cover(proof, proofs)
+                covered.append(f"{proof['test_file']} `{proof['test_name']}`")
+            else:
+                problems += check_record(a.task_dir, a.unit, wt, proof)
+            continue
+        key = cache_key(wt, proof)
+        if key and key in cache:
+            passed.add(key)
+            reused += 1
+            continue
+        got = prove(wt, proof)
+        problems += got
+        if not got and key:
+            passed.add(key)
+        if dirty(wt):
+            problems.append(f"stopped after proof {i + 1} of {len(proofs)}: the tree is no longer clean")
+            break
+    with open(cache_path, "w") as fh:
+        json.dump(sorted(passed), fh)
+    note = f"; {len(covered)} end-to-end spec(s) never run here, covered by a vitest proof: {', '.join(covered)}" \
+        if covered else ""
+    c.finish(problems, f"fail-proof ok: {len(proofs)} proof(s) of {len(added)} added test(s) ({len(cited)} cited by "
+                       f"a criterion, {len(sampled)} sampled; {reused} unchanged since proved){note}")
+
+
+if __name__ == "__main__":
+    c.run(main)

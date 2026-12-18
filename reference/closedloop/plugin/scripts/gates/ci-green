@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Merge gate: every required CI check on the unit's PR passed, at the unit's HEAD.
+
+Passes when `gh pr view <pr> --json headRefOid` is the worktree HEAD and every check from
+`gh pr checks <pr> --required --json name,state,bucket` is in bucket `pass` or `skipping` (none
+pending, failed or cancelled). When `--required` errors or reports no required checks, every check
+on the PR must pass instead. No checks at all fails: CI that never ran proves nothing.
+
+The gh binary is $DELIVERY_GH, default `gh`.
+"""
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+GH = os.environ.get("DELIVERY_GH", "gh")
+GH_TIMEOUT = 120
+PASSING = ("pass", "skipping")
+
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def gh(*argv):
+    """(parsed JSON or None, stderr) of one gh call; gh exits non-zero for pending checks, so read stdout."""
+    try:
+        p = subprocess.run([GH, *argv], capture_output=True, text=True, timeout=GH_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise c.Uncomputable(f"gh {' '.join(argv)}: {e}")
+    try:
+        return json.loads(p.stdout), p.stderr
+    except ValueError:
+        return None, (p.stderr or p.stdout).strip()
+
+
+def same_sha(a, b):
+    a, b = (a or "").lower(), (b or "").lower()
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit = unit_of(st, a.unit)
+    pr, wt = unit.get("pr"), unit.get("worktree")
+    if not pr:
+        raise c.Uncomputable(f"unit {a.unit} has no pr")
+    if not wt or not os.path.isdir(wt):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk ({wt})")
+    p = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise c.Uncomputable(f"git rev-parse HEAD: {p.stderr.strip()}")
+    head = p.stdout.strip()
+
+    view, err = gh("pr", "view", pr, "--json", "headRefOid")
+    if not isinstance(view, dict) or not view.get("headRefOid"):
+        raise c.Uncomputable(f"gh pr view {pr}: {err[:300]}")
+    problems = []
+    if not same_sha(view["headRefOid"], head):
+        problems.append(f"PR {pr} head is {view['headRefOid'][:12]}, unit HEAD is {head[:12]}: "
+                        "the checks are not for this commit")
+
+    fields = ["--json", "name,state,bucket"]
+    checks, err = gh("pr", "checks", pr, "--required", *fields)
+    which = "required"
+    if not isinstance(checks, list) or not checks:
+        checks, err = gh("pr", "checks", pr, *fields)
+        which = "all (no required-check list)"
+        if not isinstance(checks, list):
+            if "no checks" in err.lower():
+                checks = []
+            else:
+                raise c.Uncomputable(f"gh pr checks {pr}: {err[:300]}")
+    if not checks:
+        problems.append(f"PR {pr} reports no checks")
+    for ch in checks:
+        if ch.get("bucket") not in PASSING:
+            problems.append(f"{ch.get('name')}: {ch.get('state')} ({ch.get('bucket')})")
+    c.finish(problems, f"{len(checks)} {which} check(s) green at {head[:12]}")
+
+
+if __name__ == "__main__":
+    c.run(main)

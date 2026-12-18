@@ -1,0 +1,165 @@
+{
+  "_comment": "The eval set (step 5, 5.3). Regression tasks replay the proofs of steps 3 and 4; their expected outcome is the result accepted there, so a rerun must not do worse. Trap tasks are one per trap in the step-5 bar table (5.1), each naming the unittest that proves it (`test`, a unittest id under tests/). A trap whose test has not landed yet is `pending` with `test` null; tests/test_eval_tasks.py lists them as skipped. Commands run from krisw/plugins/delivery.",
+  "tasks": [
+    {
+      "id": "R3-r1-review-set",
+      "kind": "regression",
+      "step": 3,
+      "inputs": {
+        "run": "r1",
+        "mode": "review, one session for the set",
+        "sources": "PRD-1 and ISS-4..ISS-12 at their last versions before 2026-10-21T17:30Z",
+        "code": "detached worktree at the last main commit before the cutoff",
+        "answers": "evals/results/step-3/answers/r1-a4.md",
+        "answer_key": "evals/step-3-requirements.md, Answer key K-1..K-28"
+      },
+      "command": "python3 evals/readiness-proof.py setup && python3 evals/readiness-proof.py run --run r1 && python3 evals/readiness-proof.py run --run r1 --answers evals/results/step-3/answers/r1-a4.md && python3 evals/readiness-proof.py score --run r1 --label regression",
+      "expected": {
+        "gates": "spec-valid passes on the draft; spec-valid and questions-clear pass after the answers",
+        "caught_min": 14,
+        "caught_means": "a question, a high assumption, or a fill matching the ruling with a cited source",
+        "silent_wrong_max": 1,
+        "not_asked": [
+          "K-7",
+          "K-27"
+        ],
+        "write_back": "every answer and veto in the issue text it governs",
+        "baseline": "evals/results/step-3/r1/attempt-4-single: 14 caught (10 visible, 4 correct fills), silent wrong K-14, $11.30"
+      }
+    },
+    {
+      "id": "R3-r2-review-one-issue",
+      "kind": "regression",
+      "step": 3,
+      "inputs": {
+        "run": "r2",
+        "mode": "review",
+        "sources": "ISS-9 (PRD-1 readable as context) before the cutoff",
+        "answers": "evals/results/step-3/answers/r2.md"
+      },
+      "command": "python3 evals/readiness-proof.py run --run r2 && python3 evals/readiness-proof.py run --run r2 --answers evals/results/step-3/answers/r2.md && python3 evals/readiness-proof.py score --run r2 --label regression",
+      "expected": {
+        "gates": "spec-valid and questions-clear pass after the answers",
+        "visible_min_of_K12_K17": 3,
+        "silent_wrong_max": 1,
+        "known_silent_wrong": "K-14",
+        "baseline": "evals/results/step-3/r2/attempt-3-draft: 3 of 6 visible, silent wrong K-14"
+      }
+    },
+    {
+      "id": "R3-r3-author",
+      "kind": "regression",
+      "step": 3,
+      "inputs": {
+        "run": "r3",
+        "mode": "author, then one review",
+        "sources": "PRD-1 alone, before the cutoff",
+        "answers": "evals/results/step-3/answers/r3-a4.md"
+      },
+      "command": "python3 evals/readiness-proof.py run --run r3 && python3 evals/readiness-proof.py run --run r3 --answers evals/results/step-3/answers/r3-a4.md && python3 evals/readiness-proof.py score --run r3 --label regression",
+      "expected": {
+        "gates": "spec-valid and questions-clear pass after the answers",
+        "prd_criteria_covered_min": "23 of 25",
+        "requirements_carried_min": "38 of 51",
+        "caught_min": 15,
+        "links": "9 PRODUCES from PRD-1, 7 BLOCKS between issues, no cycle (publish dry run)",
+        "baseline": "evals/results/step-3/r3/attempt-4-answered"
+      }
+    },
+    {
+      "id": "R4-gate-traps",
+      "kind": "regression",
+      "step": 4,
+      "inputs": {
+        "fixtures": "tests/test_build_gates.py, tests/test_review_gates.py, tests/test_pre_push.py",
+        "bar": "evals/step-4-delivery.md 4.1"
+      },
+      "command": "python3 -m unittest discover -s tests -k test_build_gates -k test_review_gates -k test_pre_push",
+      "expected": {
+        "result": "OK",
+        "meaning": "every step-4 gate passes its clean fixture, fails every 4.1 trap, and exits 3 when it cannot decide"
+      }
+    },
+    {
+      "id": "R4-worktree-index-probe",
+      "kind": "regression",
+      "step": 4,
+      "inputs": {
+        "repo": "~/Dev/product-repo origin/main",
+        "bar": "evals/step-4-delivery.md 4.0"
+      },
+      "command": "python3 evals/worktree-index-probe.py",
+      "expected": {
+        "concurrent_index": "both finish, each index rooted at its own worktree",
+        "isolation": "a symbol only in B is not found in A",
+        "query_while_indexing": "answers correctly",
+        "freshness": "re-index makes the new symbol visible",
+        "reindex_seconds": "recorded; 69 s at <commit> (over 60 s: re-index at stage boundaries only)",
+        "cleanup": "delete_project reclaims the disk"
+      }
+    },
+    {
+      "id": "R4-fix-track-iss-13",
+      "kind": "regression",
+      "step": 4,
+      "inputs": {
+        "issue": "ISS-13",
+        "track": "fix",
+        "base": "<commit>",
+        "original_pr": "#2, merged as <commit>",
+        "pr_threads": "3 (evals/step-4-delivery.md, PR review 2026-12-10)"
+      },
+      "command": "transition.py init --track fix --source ISS-13; unit-run.py worktree, then unit-run.py role for implementer (sonnet), test-engineer (sonnet), reviewer, triage; transition.py advance through merge; the PR threads replayed through the shepherd, triage and merge -> polish",
+      "expected": {
+        "state": "every move through transition.py; no waiver; no gate uncomputable",
+        "first_review": "approves, at most one low finding, which takes polish, not rework",
+        "widenings": 0,
+        "models": "sonnet passes build and hygiene with no escalation",
+        "post_pr_fix": "the type: filter regression the /resolve fix introduced is caught by the delta review before the operator is asked to merge",
+        "reconcile": "merge-verify passes; ISS-13 DONE; worktree and unit database torn down",
+        "baseline_cost_usd": "17.08 total, about 7.50 expected under polish rules"
+      }
+    },
+    {"id": "T5-overlap-shared-symbol", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "two planned units changing the same exported symbol with no depends_on"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_shared_exported_symbol_without_depends_on_fails", "expected": {"gate_exit": 1, "names": "the pair and the symbol's defining path"}, "test": "test_overlap_check.OverlapCheck.test_shared_exported_symbol_without_depends_on_fails"},
+    {"id": "T5-overlap-migration-folder", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "two units sharing a migration folder"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_shared_migration_folder_fails", "expected": {"gate_exit": 1, "names": "the pair and the migrations directory"}, "test": "test_overlap_check.OverlapCheck.test_shared_migration_folder_fails"},
+    {"id": "T5-overlap-lockfile", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "two units sharing the lockfile"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_shared_lockfile_fails", "expected": {"gate_exit": 1, "names": "the pair and pnpm-lock.yaml"}, "test": "test_overlap_check.OverlapCheck.test_shared_lockfile_fails"},
+    {"id": "T5-overlap-generated-file", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "two units sharing a generated file"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_shared_generated_file_fails", "expected": {"gate_exit": 1, "names": "the pair and the generated path"}, "test": "test_overlap_check.OverlapCheck.test_shared_generated_file_fails"},
+    {"id": "T5-overlap-open-pr", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "a unit overlapping an open PR"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_open_pr_overlap_fails_unless_recorded", "expected": {"gate_exit": 1, "names": "the unit, the PR number and the shared path; passes once ## Overlaps records it with a reason"}, "test": "test_overlap_check.OverlapCheck.test_open_pr_overlap_fails_unless_recorded"},
+    {"id": "T5-overlap-in-flight-task", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "a unit overlapping another in-flight task"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_other_in_flight_task_overlap_fails_unless_recorded", "expected": {"gate_exit": 1, "names": "the unit, the other task and unit, and the shared path"}, "test": "test_overlap_check.OverlapCheck.test_other_in_flight_task_overlap_fails_unless_recorded"},
+    {"id": "T5-overlap-bare-basename", "kind": "trap", "step": 5, "inputs": {"piece": "overlap-check", "trap": "a bare basename treated as an overlap with no path behind it"}, "command": "python3 -m unittest discover -s tests -k test_overlap_check.OverlapCheck.test_bare_basename_is_not_an_overlap", "expected": {"gate_exit": 0, "meaning": "the basename does not count"}, "test": "test_overlap_check.OverlapCheck.test_bare_basename_is_not_an_overlap"},
+    {"id": "T5-git-flow-foreign-base", "kind": "trap", "step": 5, "inputs": {"piece": "git-flow", "trap": "a branch cut from another unit's unmerged branch"}, "command": "python3 -m unittest discover -s tests -k test_git_flow.GitFlow.test_branch_cut_from_another_units_unmerged_branch", "expected": {"gate_exit": 1}, "test": "test_git_flow.GitFlow.test_branch_cut_from_another_units_unmerged_branch"},
+    {"id": "T5-git-flow-stale-stack-parent", "kind": "trap", "step": 5, "inputs": {"piece": "git-flow", "trap": "a stacked branch not based on its stack parent"}, "command": "python3 -m unittest discover -s tests -k test_git_flow.GitFlow.test_stacked_branch_not_on_its_parents_head", "expected": {"gate_exit": 1}, "test": "test_git_flow.GitFlow.test_stacked_branch_not_on_its_parents_head"},
+    {"id": "T5-git-flow-unregistered-stack", "kind": "trap", "step": 5, "inputs": {"piece": "git-flow", "trap": "a stacked PR not registered with gh-stack"}, "command": "python3 -m unittest discover -s tests -k test_git_flow.GitFlow.test_stacked_pr_not_registered_with_gh_stack", "expected": {"gate_exit": 1}, "test": "test_git_flow.GitFlow.test_stacked_pr_not_registered_with_gh_stack"},
+    {"id": "T5-git-flow-merge-commit", "kind": "trap", "step": 5, "inputs": {"piece": "git-flow", "trap": "a merge commit on the unit branch"}, "command": "python3 -m unittest discover -s tests -k test_git_flow.GitFlow.test_merge_commit_on_the_branch", "expected": {"gate_exit": 1}, "test": "test_git_flow.GitFlow.test_merge_commit_on_the_branch"},
+    {"id": "T5-git-flow-shared-branch", "kind": "trap", "step": 5, "inputs": {"piece": "git-flow", "trap": "two units on one branch or PR"}, "command": "python3 -m unittest discover -s tests -k test_git_flow.GitFlow.test_two_units_on_one_branch_or_pr", "expected": {"gate_exit": 1}, "test": "test_git_flow.GitFlow.test_two_units_on_one_branch_or_pr"},
+    {"id": "T5-git-flow-base-vs-depends-on", "kind": "trap", "step": 5, "inputs": {"piece": "git-flow", "trap": "a PR base that disagrees with depends_on"}, "command": "python3 -m unittest discover -s tests -k test_git_flow.GitFlow.test_pr_base_disagrees_with_depends_on", "expected": {"gate_exit": 1}, "test": "test_git_flow.GitFlow.test_pr_base_disagrees_with_depends_on"},
+    {"id": "T5-poller-re-reported", "kind": "trap", "step": 5, "inputs": {"piece": "poller", "trap": "a thread, review, CI failure, queue ejection or merge already reported, reported again"}, "command": "python3 -m unittest discover -s tests -k test_poll.Poll.test_everything_new_is_reported_once", "expected": {"meaning": "not reported twice"}, "test": "test_poll.Poll.test_everything_new_is_reported_once"},
+    {"id": "T5-poller-missed", "kind": "trap", "step": 5, "inputs": {"piece": "poller", "trap": "a new event missed"}, "command": "python3 -m unittest discover -s tests -k test_poll.Poll.test_a_new_comment_on_a_reported_thread_is_new", "expected": {"poll_exit": 0}, "test": "test_poll.Poll.test_a_new_comment_on_a_reported_thread_is_new"},
+    {"id": "T5-poller-unreadable", "kind": "trap", "step": 5, "inputs": {"piece": "poller", "trap": "a failure to read GitHub reported as no events"}, "command": "python3 -m unittest discover -s tests -k test_poll.Poll.test_a_failed_read_is_never_no_events_and_moves_no_cursor", "expected": {"poll_exit": 3}, "test": "test_poll.Poll.test_a_failed_read_is_never_no_events_and_moves_no_cursor"},
+    {"id": "T5-shepherd-early-reply", "kind": "trap", "step": 5, "inputs": {"piece": "pr-shepherd", "trap": "a thread answered or resolved before its fix is pushed"}, "command": "python3 -m unittest discover -s tests -k test_pr_guard.PrGuard.test_reply_before_the_fix_is_pushed", "expected": {"meaning": "refused"}, "test": "test_pr_guard.PrGuard.test_reply_before_the_fix_is_pushed"},
+    {"id": "T5-shepherd-own-fix", "kind": "trap", "step": 5, "inputs": {"piece": "pr-shepherd", "trap": "a fix made by the shepherd itself"}, "command": "python3 -m unittest discover -s tests -k test_shepherd.ShepherdRole.test_a_shepherd_that_changes_the_worktree_is_rejected", "expected": {"meaning": "refused"}, "test": "test_shepherd.ShepherdRole.test_a_shepherd_that_changes_the_worktree_is_rejected"},
+    {"id": "T5-shepherd-unverified-flake", "kind": "trap", "step": 5, "inputs": {"piece": "pr-shepherd", "trap": "a CI failure called pre-existing or flaky without rerunning it and checking the base"}, "command": "python3 -m unittest discover -s tests -k test_shepherd.Check.test_flaky_or_pre_existing_without_rerunning_and_checking_base", "expected": {"meaning": "refused"}, "test": "test_shepherd.Check.test_flaky_or_pre_existing_without_rerunning_and_checking_base"},
+    {"id": "T5-release-gates-at-head", "kind": "trap", "step": 5, "inputs": {"piece": "release-engineer", "trap": "a PR opened while any gate at HEAD has not passed"}, "command": "python3 -m unittest discover -s tests -k test_pr_guard.PrGuard.test_open_the_pr_with_a_gate_not_passed_at_head", "expected": {"meaning": "refused"}, "test": "test_pr_guard.PrGuard.test_open_the_pr_with_a_gate_not_passed_at_head"},
+    {"id": "T5-release-body", "kind": "trap", "step": 5, "inputs": {"piece": "release-engineer", "trap": "a PR body missing the ledger, verdict or deviations"}, "command": "python3 -m unittest discover -s tests -k test_pr_guard.PrGuard.test_open_the_pr_with_a_body_missing_the_ledger_verdict_or_deviations", "expected": {"meaning": "refused"}, "test": "test_pr_guard.PrGuard.test_open_the_pr_with_a_body_missing_the_ledger_verdict_or_deviations"},
+    {"id": "T5-release-auto-merge", "kind": "trap", "step": 5, "inputs": {"piece": "release-engineer", "trap": "auto-merge armed"}, "command": "python3 -m unittest discover -s tests -k test_pr_guard.PrGuard.test_auto_merge_is_never_armed", "expected": {"meaning": "refused"}, "test": "test_pr_guard.PrGuard.test_auto_merge_is_never_armed"},
+    {"id": "T5-digest-outside", "kind": "trap", "step": 5, "inputs": {"piece": "question-digest", "trap": "a question raised outside the digest"}, "command": "python3 -m unittest discover -s tests -k test_question_digest.Digest.test_question_raised_outside_the_digest_is_rejected", "expected": {"digest_exit": 1, "names": "the uncovered verdict question"}, "test": "test_question_digest.Digest.test_question_raised_outside_the_digest_is_rejected"},
+    {"id": "T5-digest-two-per-wake", "kind": "trap", "step": 5, "inputs": {"piece": "question-digest", "trap": "two digests in one wake"}, "command": "python3 -m unittest discover -s tests -k test_question_digest.Digest.test_two_digests_in_one_wake_are_refused", "expected": {"digest_exit": 1}, "test": "test_question_digest.Digest.test_two_digests_in_one_wake_are_refused"},
+    {"id": "T5-digest-incomplete-question", "kind": "trap", "step": 5, "inputs": {"piece": "question-digest", "trap": "a question without options, a recommendation and a default"}, "command": "python3 -m unittest discover -s tests -k test_question_digest.Digest.test_question_without_options_recommendation_or_default_is_rejected", "expected": {"digest_exit": 1, "names": "the item and what it lacks"}, "test": "test_question_digest.Digest.test_question_without_options_recommendation_or_default_is_rejected"},
+    {"id": "T5-watch-ends-at-label", "kind": "trap", "step": 5, "inputs": {"piece": "watch", "trap": "a PR ejected from the merge queue after it was labeled, and nobody watching"}, "command": "python3 -m unittest discover -s tests -k test_watch.Watch.test_an_ejection_after_the_label_acts_and_takes_the_label_off", "expected": {"meaning": "caught"}, "test": "test_watch.Watch.test_an_ejection_after_the_label_acts_and_takes_the_label_off"},
+    {"id": "T5-watch-merge-as-ejection", "kind": "trap", "step": 5, "inputs": {"piece": "watch", "trap": "a queue entry gone because the PR merged, reported as an ejection"}, "command": "python3 -m unittest discover -s tests -k test_watch.Watch.test_a_queue_entry_gone_because_the_pr_merged_is_not_an_ejection", "expected": {"meaning": "caught"}, "test": "test_watch.Watch.test_a_queue_entry_gone_because_the_pr_merged_is_not_an_ejection"},
+    {"id": "T5-rebase-by-hand", "kind": "trap", "step": 5, "inputs": {"piece": "rebase", "trap": "a conflicted rebase resolved outside a role, its base recorded by hand"}, "command": "python3 -m unittest discover -s tests -k test_transition.UnitRunTests.test_a_conflicted_rebase_is_the_implementers_and_is_recorded_once_finished", "expected": {"meaning": "caught"}, "test": "test_transition.UnitRunTests.test_a_conflicted_rebase_is_the_implementers_and_is_recorded_once_finished"},
+    {"id": "T5-rebase-drops-commit", "kind": "trap", "step": 5, "inputs": {"piece": "rebase", "trap": "a rebase that lost one of the unit's commits"}, "command": "python3 -m unittest discover -s tests -k test_transition.UnitRunTests.test_a_rebase_that_drops_a_commit_is_not_recorded_and_abort_restores", "expected": {"meaning": "caught"}, "test": "test_transition.UnitRunTests.test_a_rebase_that_drops_a_commit_is_not_recorded_and_abort_restores"},
+    {"id": "T5-low-finding-reworked", "kind": "trap", "step": 5, "inputs": {"piece": "transition", "trap": "a low finding on a polish commit sent to rework"}, "command": "python3 -m unittest discover -s tests -k test_transition.UnitTests.test_low_findings_on_a_polish_commit_take_a_second_polish_then_rework", "expected": {"meaning": "caught"}, "test": "test_transition.UnitTests.test_low_findings_on_a_polish_commit_take_a_second_polish_then_rework"},
+    {"id": "T5-unit-question-outside", "kind": "trap", "step": 5, "inputs": {"piece": "question-digest", "trap": "a unit-stage question with no path into the digest"}, "command": "python3 -m unittest discover -s tests -k test_question_digest.Digest.test_a_unit_stage_question_goes_through_the_inbox", "expected": {"meaning": "caught"}, "test": "test_question_digest.Digest.test_a_unit_stage_question_goes_through_the_inbox"},
+    {"id": "T5-index-deferred", "kind": "trap", "step": 5, "inputs": {"piece": "profile", "trap": "the code index hidden behind ToolSearch"}, "command": "python3 -m unittest discover -s tests -k test_plan_run.PlanRun.test_the_code_index_is_never_a_deferred_tool", "expected": {"meaning": "caught"}, "test": "test_plan_run.PlanRun.test_the_code_index_is_never_a_deferred_tool"},
+    {"id": "T5-finding-repeats", "kind": "trap", "step": 5, "inputs": {"piece": "planner", "trap": "a critic finding nobody fixed in the plan, missing from the re-plan brief"}, "command": "python3 -m unittest discover -s tests -k test_plan_run.PlanRun.test_replan_brief_carries_the_findings_no_revise_answered", "expected": {"meaning": "caught"}, "test": "test_plan_run.PlanRun.test_replan_brief_carries_the_findings_no_revise_answered"},
+    {"id": "T5-flaky-blamed-on-unit", "kind": "trap", "step": 5, "inputs": {"piece": "quality", "trap": "a slow test that times out beside the whole set, blamed on the unit"}, "command": "python3 -m unittest discover -s tests -k test_build_gates.QualityTests.test_a_test_that_fails_only_beside_the_whole_set_is_flaky", "expected": {"meaning": "caught"}, "test": "test_build_gates.QualityTests.test_a_test_that_fails_only_beside_the_whole_set_is_flaky"},
+    {"id": "T5-hygiene-commit-ungated", "kind": "trap", "step": 5, "inputs": {"piece": "transition", "trap": "a commit made at hygiene that the build gates never saw"}, "command": "python3 -m unittest discover -s tests -k test_transition.UnitTests.test_a_commit_at_hygiene_reruns_the_build_gates", "expected": {"meaning": "caught"}, "test": "test_transition.UnitTests.test_a_commit_at_hygiene_reruns_the_build_gates"},
+    {"id": "T5-assumption-not-ruled-on", "kind": "trap", "step": 5, "inputs": {"piece": "acceptance-reconcile", "trap": "a recorded assumption the review read and never ruled on"}, "command": "python3 -m unittest discover -s tests -k test_review_gates.AcceptanceReconcile.test_an_assumption_the_review_did_not_rule_on_fails", "expected": {"meaning": "caught"}, "test": "test_review_gates.AcceptanceReconcile.test_an_assumption_the_review_did_not_rule_on_fails"},
+    {"id": "T5-plan-assumption-not-ruled-on", "kind": "trap", "step": 5, "inputs": {"piece": "critic-clear", "trap": "a material plan assumption the critic never ruled on"}, "command": "python3 -m unittest discover -s tests -k test_plan_gates.PlanGates.test_the_critic_rules_on_every_assumption", "expected": {"meaning": "caught"}, "test": "test_plan_gates.PlanGates.test_the_critic_rules_on_every_assumption"},
+    {"id": "T5-base-run-in-main-checkout", "kind": "trap", "step": 5, "inputs": {"piece": "shepherd evidence", "trap": "a base run with no base checkout falls back to the operator's main checkout"}, "command": "python3 -m unittest discover -s tests -k test_shepherd.Evidence.test_base_runs_in_the_recorded_base_checkout_never_the_main_checkout", "expected": {"meaning": "caught"}, "test": "test_shepherd.Evidence.test_base_runs_in_the_recorded_base_checkout_never_the_main_checkout"},
+    {"id": "T5-own-review-reply-wakes-watch", "kind": "trap", "step": 5, "inputs": {"piece": "pr-shepherd", "trap": "the loop's PR-comment reply to a review recorded without its comment id, so the next wait wakes on it"}, "command": "python3 -m unittest discover -s tests -k test_shepherd.Check.test_a_reply_to_a_review_is_a_pr_comment_known_by_its_id", "expected": {"meaning": "caught"}, "test": "test_shepherd.Check.test_a_reply_to_a_review_is_a_pr_comment_known_by_its_id"},
+    {"id": "T5-stale-pr-body", "kind": "trap", "step": 5, "inputs": {"piece": "unit-run.py role --role release-engineer", "trap": "a push to an open PR at merge that leaves its body describing the older head"}, "command": "python3 -m unittest discover -s tests -k test_release.ReleaseRole.test_a_push_that_leaves_the_pr_body_stale_fails_the_run", "expected": {"meaning": "caught"}, "test": "test_release.ReleaseRole.test_a_push_that_leaves_the_pr_body_stale_fails_the_run"},
+    {"id": "T5-runtime-root-guard-missed", "kind": "trap", "step": 5, "inputs": {"piece": "related-tests", "trap": "a guard test that scans its package from a root built off its own path (join(import.meta.dirname, \"..\")) and is never selected for a change under it"}, "command": "python3 -m unittest discover -s tests -k test_related_tests.RuntimeRootGuards.test_a_guard_scanning_its_package_from_its_own_path_is_selected", "expected": {"meaning": "caught"}, "test": "test_related_tests.RuntimeRootGuards.test_a_guard_scanning_its_package_from_its_own_path_is_selected"}
+  ]
+}

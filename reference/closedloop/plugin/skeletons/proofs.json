@@ -1,0 +1,15 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "commit": "<HEAD the proofs ran on>",
+  "proofs": [
+    {
+      "test_file": "<repo-relative test file>",
+      "test_name": "<the it()/test() name, exactly as written>",
+      "command": "<pnpm ... vitest run <test_file> -t '<anchored, escaped regex>'>, run from the worktree root",
+      "mutation": {"file": "<production file>", "original": "<the guarded line(s), exactly, \\n-joined; must occur exactly once in the file>", "replacement": "<the broken line(s) that take its place>"},
+      "observed_pass": "<the runner's summary line before the mutation, e.g. Tests  1 passed | 4 skipped (5)>",
+      "observed_fail": "<the runner's summary line under the mutation, e.g. Tests  1 failed | 4 skipped (5)>"
+    }
+  ]
+}

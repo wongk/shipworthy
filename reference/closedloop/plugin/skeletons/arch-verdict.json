@@ -1,0 +1,13 @@
+{
+  "prd": "<PRD slug>",
+  "classification": "<fit|investigation>",
+  "status": "<done|needs_decision>",
+  "base_commit": "<base_commit>",
+  "summary": "<one or two sentences>",
+  "assumptions": ["A-1"],
+  "questions": [
+    {"id": "H-1", "question": "<a product choice the PRD leaves open that changes the architecture>",
+     "options": [{"label": "<option>", "cost": "<what it costs>"}], "recommendation": "<label>", "default": "<what you assume if unanswered>"}
+  ],
+  "disputes": [{"finding": "F-1", "evidence": "<why the critic is wrong, with path:line>"}]
+}

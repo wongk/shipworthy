@@ -6,7 +6,7 @@ Each folder here is one team's implementation of the specification: the answers 
 
 | Folder | Team | Specification revision | Packaging |
 | --- | --- | --- | --- |
-| `closedloop/` (not yet published) | ClosedLoop | Stated at export | Claude Code plugin laid over the team repository |
+| [`closedloop/`](closedloop/) | ClosedLoop | 4, a private precursor of 5.1 | Personal Claude Code plugin laid over the team repository |
 
 ## What each implementation contains
 
@@ -15,7 +15,7 @@ reference/<team>/
 ├── README.md     the bindings, the deviations, and the map from specification to files
 ├── <code>/       the implementation, as it ran
 ├── decisions/    decision records, one per binding or deviation that needed a reason
-└── build-log/    each build step's pass bar and what happened
+└── CHANGELOG.md  what changed in the implementation and why, newest first
 ```
 
 The README is the way in. It has three parts:

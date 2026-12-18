@@ -1,0 +1,11 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "pr": "<PR URL>",
+  "mode": "<route|close>",
+  "events_file": "<route: the task message's events; close: null>",
+  "events": [{"kind": "<thread|review|comment|ci_failure|ci_recovered|conflict|queue_ejected|merged>", "id": "<the event's id>", "route": "<finding|ci|metadata|orchestrator|noise>", "ref": "<finding id, or null>", "note": "<why, for noise; may be empty otherwise>"}],
+  "ci": [{"event": "<ci_failure id>", "check": "<check name>", "run_id": "<workflow run id, or null>", "head": "<the failing commit>", "file": "<failing test file>", "command": "<command that runs only that file>", "verdict": "<regression|flake|pre_existing|infra>", "evidence": "<what the head and base runs showed; for infra, the cause>", "finding": "<ci-<id> for a regression, else null>"}],
+  "escalations": [{"event": "<event id>", "kind": "<conflict|queue_ejected|merged|ci_infra|other>", "text": "<what the orchestrator needs to act>"}],
+  "replies": [{"finding": "<finding id>", "thread": "<thread node id, or null>", "in_reply_to": 0, "reply_id": 0, "verified_in_reply_to": 0, "disposition": "<fix|decline|duplicate>", "cites": "<fix commit SHA, or triage>", "body": "<the reply as posted>", "resolved": false}]
+}

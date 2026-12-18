@@ -1,0 +1,314 @@
+"""Tests for the pr-guard PreToolUse hook: PR replies, thread resolution, opening the PR, auto-merge.
+Run: python3 -m unittest discover -s tests"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOOK = os.path.join(ROOT, "scripts", "hooks", "pr-guard.py")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import release  # noqa: E402
+
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+GATES = {"build": ["a"], "hygiene": ["b"], "review": ["c"], "merge": ["m"]}
+PR = "https://github.com/acme/app/pull/7"
+REPLY = "gh api repos/acme/app/pulls/7/comments/11/replies -f body={body}"
+RESOLVE = "gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"PRRT_1\"}) { thread { isResolved } } }'"
+
+
+def git(cwd, *argv):
+    return subprocess.run(["git", "-C", cwd, *argv], check=True, capture_output=True, text=True,
+                          env=GIT_ENV).stdout.strip()
+
+
+class PrGuard(unittest.TestCase):
+    """A unit U1 at merge on branch feature: commit `raised` (where PR feedback was given), then `fix`, pushed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.template = tempfile.mkdtemp()
+        origin, wt = os.path.join(cls.template, "origin.git"), os.path.join(cls.template, "wt")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True, env=GIT_ENV)
+        subprocess.run(["git", "clone", "-q", origin, wt], check=True, env=GIT_ENV, capture_output=True)
+        git(wt, "checkout", "-q", "-b", "feature")
+        git(wt, "commit", "-q", "--allow-empty", "-m", "raised")
+        cls.raised = git(wt, "rev-parse", "HEAD")
+        git(wt, "push", "-q", "origin", "feature")
+        git(wt, "commit", "-q", "--allow-empty", "-m", "fix")
+        cls.fix = git(wt, "rev-parse", "HEAD")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.template, ignore_errors=True)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = self.tmp.name
+        shutil.copytree(self.template, root, dirs_exist_ok=True, symlinks=True)
+        self.wt = os.path.join(root, "wt")
+        git(self.wt, "remote", "set-url", "origin", os.path.join(root, "origin.git"))
+        git(self.wt, "push", "-q", "origin", "feature")
+        self.elsewhere = os.path.join(root, "elsewhere")
+        os.makedirs(self.elsewhere)
+        self.tasks = os.path.join(root, "tasks")
+        self.task = os.path.join(self.tasks, "T1")
+        self.dir = os.path.join(self.task, "units", "U1")
+        os.makedirs(self.dir)
+        self.config = os.path.join(root, "gates.json")
+        with open(self.config, "w") as fh:
+            json.dump({"steps": GATES, "enabled": {g: 4 for g in ("a", "b", "c", "m")}}, fh)
+        self.set_unit()
+        self.put("pr-threads.json", {"findings": [
+            {"id": "pr-thread-11", "kind": "thread", "source": "pr", "severity": "medium", "file": "src/a.ts",
+             "line": 3, "text": "handles null wrong", "thread": "PRRT_1", "comment": 11, "event": "PRRT_1:11",
+             "at": self.raised},
+            {"id": "pr-thread-12", "kind": "thread", "source": "pr", "severity": "low", "file": "src/b.ts",
+             "line": 1, "text": "rename it", "thread": "PRRT_2", "comment": 12, "event": "PRRT_2:12",
+             "at": self.raised}]})
+        self.triage(fix="fix", rename="decline")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, name, doc):
+        with open(os.path.join(self.dir, name), "w") as fh:
+            json.dump(doc, fh)
+
+    def triage(self, fix="fix", rename="decline"):
+        items = []
+        if fix:
+            items.append({"finding": "pr-thread-11", "disposition": fix, "reason": "real bug", "evidence": "a.ts:3"})
+        if rename:
+            items.append({"finding": "pr-thread-12", "disposition": rename, "reason": "no rule behind it",
+                          "evidence": "style"})
+        self.put("triage.json", {"task_id": "T1", "unit_id": "U1", "round": 2, "review_commit": self.raised,
+                                 "items": items})
+
+    def set_unit(self, status="merge", gate_commit=None, depends_on=(), extra=()):
+        gates = {g: {"result": "pass", "commit": gate_commit or self.fix, "at": "2026-12-10T00:00:00Z", "detail": ""}
+                 for g in ("a", "b", "c")}
+        units = [{"id": "U1", "title": "feature", "status": status, "worktree": self.wt, "branch": "feature",
+                  "pr": PR, "depends_on": list(depends_on), "gates": gates}] + list(extra)
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump({"task_id": "T1", "units": units}, fh)
+
+    def hook(self, command, cwd=None, tool="Bash"):
+        stdin = json.dumps({"tool_name": tool, "tool_input": {"command": command}, "cwd": cwd or self.elsewhere})
+        env = dict(GIT_ENV, DELIVERY_TASKS_ROOT=self.tasks, DELIVERY_GATES_CONFIG=self.config)
+        p = subprocess.run(["python3", "-I", HOOK], input=stdin, capture_output=True, text=True, env=env)
+        return p.returncode, p.stderr
+
+    def assertBlocked(self, command, contains=None, cwd=None):
+        code, err = self.hook(command, cwd)
+        self.assertEqual(code, 2, f"{command!r} was allowed")
+        if contains:
+            self.assertIn(contains, err)
+
+    def assertAllowed(self, command, cwd=None):
+        code, err = self.hook(command, cwd)
+        self.assertEqual((code, err), (0, ""), command)
+
+    def reply(self, body):
+        return REPLY.format(body=shlex.quote(body))
+
+    # ---- replies and resolution --------------------------------------------------------------------
+
+    def test_reply_and_resolve_after_the_fix_is_pushed(self):
+        self.assertAllowed(self.reply(f"Fixed in {self.fix[:9]}."))
+        self.assertAllowed(RESOLVE)
+        self.assertAllowed("gh api graphql -f query='mutation($threadId: ID!) { resolveReviewThread(input: "
+                           "{threadId: $threadId}) { thread { isResolved } } }' -f threadId=PRRT_1")
+
+    def test_reply_before_the_fix_is_pushed(self):
+        git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
+        self.assertBlocked(self.reply(f"Fixed in {self.fix[:9]}."), "is not pushed")
+        self.assertBlocked(RESOLVE, "is not pushed")
+
+    def test_reply_before_the_fix_is_made(self):
+        git(self.wt, "reset", "-q", "--hard", self.raised)
+        git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
+        self.set_unit(gate_commit=self.raised)
+        self.assertBlocked(self.reply("Fixed."), "HEAD is not past the commit it was raised at")
+        self.assertBlocked(RESOLVE, "HEAD is not past the commit it was raised at")
+
+    def test_reply_while_the_fix_is_still_in_the_loop(self):
+        self.set_unit(status="polish")
+        self.assertBlocked(self.reply(f"Fixed in {self.fix[:9]}."), "is at polish")
+        self.set_unit(gate_commit=self.raised)
+        self.assertBlocked(RESOLVE, f"gate a passed at {self.raised[:12]}, not at HEAD")
+
+    def test_a_fix_reply_cites_the_fix_commit(self):
+        self.assertBlocked(self.reply("Fixed, thanks."), "cites no commit")
+        self.assertBlocked(self.reply(f"Fixed in {self.raised[:9]}."), "cites no commit")
+
+    def test_nothing_is_answered_before_triage(self):
+        self.triage(fix=None)
+        self.assertBlocked(self.reply(f"Fixed in {self.fix[:9]}."), "has no triage disposition")
+        self.assertBlocked(RESOLVE, "has no triage disposition")
+
+    def test_a_decline_needs_no_fix_commit(self):
+        decline = "gh api repos/acme/app/pulls/7/comments/12/replies -f body='Declined: no rule behind it'"
+        self.assertAllowed(decline)
+        git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
+        self.assertBlocked(decline, "is not pushed")
+
+    def test_unrouted_threads_and_new_comments_on_a_unit_pr(self):
+        self.assertBlocked("gh api repos/acme/app/pulls/7/comments/99/replies -f body=hi", "not a finding")
+        self.assertBlocked("gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"PRRT_9\"}) "
+                           "{ thread { id } } }'", "no delivery unit routed it")
+        self.assertBlocked("gh api repos/acme/app/pulls/7/comments -f body=hi -f path=a.ts -F line=1",
+                           "no new review comments")
+        self.assertAllowed("gh api repos/acme/app/pulls/7/comments")
+        self.assertAllowed("gh api repos/acme/app/pulls/8/comments/99/replies -f body=hi")
+
+    def test_reply_forms_are_caught(self):
+        self.set_unit(status="polish")
+        body = f"Fixed in {self.fix[:9]}"
+        for cmd in (f"gh api -X POST repos/acme/app/pulls/7/comments -f body='{body}' -F in_reply_to=11",
+                    f"cd {self.wt} && gh api repos/{{owner}}/{{repo}}/pulls/7/comments/11/replies -f body='{body}'",
+                    f"bash -c \"gh api repos/acme/app/pulls/7/comments/11/replies -f body=x\"",
+                    "gh api graphql -f query='mutation { addPullRequestReviewThreadReply(input: "
+                    "{pullRequestReviewThreadId: \"PRRT_1\", body: \"x\"}) { comment { id } } }'"):
+            self.assertBlocked(cmd, "is at polish")
+
+    # ---- auto-merge and reviewers -----------------------------------------------------------------
+
+    def test_auto_merge_is_never_armed(self):
+        self.assertBlocked("gh pr merge 7 --auto --squash", "auto-merge")
+        self.assertBlocked("gh pr merge --squash --auto=true 7", "auto-merge")
+        self.assertBlocked("gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: "
+                           "\"X\"}) { clientMutationId } }'", "auto-merge")
+        self.assertBlocked("gh pr edit 7 --add-reviewer bob", "reviewers")
+        self.assertAllowed("gh pr view 7 --json autoMergeRequest")
+        self.assertAllowed("gh pr checks 7")
+
+    # ---- opening the PR ---------------------------------------------------------------------------
+
+    def body_file(self, text=None):
+        path = os.path.join(self.dir, "pr-body.md")
+        with open(path, "w") as fh:
+            fh.write(text if text is not None else "\n\n".join(s + "\n\nx" for s in release.REQUIRED))
+        return path
+
+    def test_title_carries_the_task_and_unit_and_fits_the_repo_limit(self):
+        # ISS-19 PR #4: the repo's PR Metadata Gates failed a 66-character title with no ticket prefix.
+        body = self.body_file()
+        self.assertBlocked(f"gh pr create --base main --head feature --title 'U1: feature' --body-file {body}",
+                           "must start with 'T1 U1: '", cwd=self.wt)
+        long = "T1 U1: " + "x" * 60
+        self.assertBlocked(f"gh pr create --base main --head feature --title '{long}' --body-file {body}",
+                           "over the repo's 63", cwd=self.wt)
+
+    def create(self, extra=""):
+        return f"gh pr create --base main --head feature --title 'T1 U1: feature' --body-file {self.body_file()} {extra}"
+
+    def test_open_the_pr_once_gates_passed_at_a_pushed_head(self):
+        self.assertAllowed(self.create(), cwd=self.wt)
+
+    def test_open_the_pr_with_a_gate_not_passed_at_head(self):
+        self.set_unit(gate_commit=self.raised)
+        self.assertBlocked(self.create(), f"gate a passed at {self.raised[:12]}, not at HEAD", cwd=self.wt)
+        self.set_unit(status="triage")
+        self.assertBlocked(self.create(), "is at triage, not merge", cwd=self.wt)
+        self.set_unit(status="merged")
+        self.assertBlocked(self.create(), "is at merged, not merge", cwd=self.wt)
+
+    def test_open_the_pr_before_the_push(self):
+        git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
+        self.assertBlocked(self.create(), "is not pushed", cwd=self.wt)
+
+    def test_open_the_pr_with_a_body_missing_the_ledger_verdict_or_deviations(self):
+        for missing in ("## Acceptance ledger", "## Review", "## Deviations"):
+            text = "\n\n".join(s for s in release.REQUIRED if s != missing)
+            cmd = f"gh pr create --base main --head feature --title t --body-file {self.body_file(text)}"
+            self.assertBlocked(cmd, f"no {missing!r} section", cwd=self.wt)
+        self.assertBlocked("gh pr create --base main --title t --body 'it works'", "--body-file", cwd=self.wt)
+        self.assertBlocked("gh pr create --fill", "--body-file", cwd=self.wt)
+
+    def test_open_the_pr_requesting_reviewers(self):
+        self.assertBlocked(self.create("--reviewer bob"), "never requests reviewers", cwd=self.wt)
+
+    def test_open_a_stacked_pr_without_naming_its_base(self):
+        dep = {"id": "U0", "title": "dep", "status": "merge", "worktree": None, "branch": "dep", "pr": "6",
+               "depends_on": [], "gates": {}}
+        self.set_unit(depends_on=["U0"], extra=[dep])
+        self.assertBlocked(self.create(), "first line must name its base (dep)", cwd=self.wt)
+        text = "Stacked on 6 (`dep`, unit U0): review only this diff.\n\n" + "\n\n".join(release.REQUIRED)
+        cmd = f"gh pr create --base dep --head feature --title 'T1 U1: t' --body-file {self.body_file(text)}"
+        self.assertAllowed(cmd, cwd=self.wt)
+
+    # ---- the metadata path: editing the open PR's title and body ------------------------------------
+
+    def edit(self, ref="7", title="T1 U1: feature", body=None, extra=""):
+        body = body if body is not None else self.body_file()
+        return f"gh pr edit {ref} --title {shlex.quote(title)} --body-file {body} {extra}".replace("  ", " ")
+
+    def test_edit_the_pr_metadata_once_gates_passed_at_a_pushed_head(self):
+        # ISS-19 PR #4: the orchestrator fixed a PR Metadata Gates failure by hand with `gh pr edit`.
+        self.assertAllowed(self.edit())
+        self.assertAllowed(self.edit(ref=PR))
+        self.assertAllowed(self.edit(ref="feature"))
+        self.assertAllowed(self.edit(ref=""), cwd=self.wt)
+        self.assertAllowed(self.edit(ref="-R acme/app 7"))
+
+    def test_edit_holds_the_title_and_body_to_what_create_does(self):
+        self.assertBlocked(self.edit(title="U1: feature"), "must start with 'T1 U1: '")
+        self.assertBlocked(self.edit(title="T1 U1: " + "x" * 60), "over the repo's 63")
+        text = "\n\n".join(s for s in release.REQUIRED if s != "## Acceptance ledger")
+        self.assertBlocked(self.edit(body=self.body_file(text)), "no '## Acceptance ledger' section")
+        self.assertBlocked("gh pr edit 7 --title 'T1 U1: feature' --body 'fixed'", "not --body")
+        self.assertBlocked("gh pr edit 7 --title 'T1 U1: feature'", "sets both --title")
+        self.assertBlocked(f"gh pr edit 7 --body-file {self.body_file()}", "sets both --title")
+
+    def test_edit_sets_nothing_but_the_title_and_body(self):
+        self.assertBlocked(self.edit(extra="--add-label x"), "not --add-label")
+        self.assertBlocked(self.edit(extra="--base other"), "not --base")
+        self.assertBlocked(self.edit(extra="--add-reviewer bob"), "never requests reviewers")
+
+    def test_edit_only_at_merge_with_the_head_pushed_and_gated(self):
+        self.set_unit(status="polish")
+        self.assertBlocked(self.edit(), "is at polish, not merge")
+        self.set_unit(gate_commit=self.raised)
+        self.assertBlocked(self.edit(), f"gate a passed at {self.raised[:12]}, not at HEAD")
+        self.set_unit()
+        git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
+        self.assertBlocked(self.edit(), "is not pushed")
+
+    def test_the_ready_label_goes_on_only_through_the_orchestrators_watch(self):
+        # watch.py writes the label through gh inside the script, which no hook sees; the command itself passes.
+        watch = os.path.join(ROOT, "scripts", "watch.py")
+        self.assertAllowed(f"python3 {watch} label --task-dir {self.task} --unit U1")
+        self.assertAllowed(f"python3 {watch} label --task-dir {self.task} --unit U1 --remove", cwd=self.wt)
+        self.assertBlocked("gh pr edit 7 --add-label waiting-to-queue", "scripts/watch.py label")
+        self.assertBlocked("gh pr edit 7 --remove-label waiting-to-queue", "not --remove-label")
+        self.assertBlocked("gh pr merge 7 --auto", "auto-merge")
+
+    def test_edit_of_a_pr_that_is_not_a_units_is_not_guarded(self):
+        self.assertAllowed("gh pr edit 99 --add-label x --body y")
+        self.assertAllowed("gh pr edit https://github.com/other/repo/pull/7 --add-label x")
+        self.assertAllowed("gh pr edit --add-label x", cwd=self.elsewhere)
+
+    def test_a_pr_that_is_not_a_units_is_not_guarded(self):
+        self.assertAllowed("gh pr create --title t --body x", cwd=self.elsewhere)
+
+    def test_registered_on_every_shell_tool(self):
+        with open(os.path.join(ROOT, "hooks", "hooks.json")) as fh:
+            entries = json.load(fh)["hooks"]["PreToolUse"]
+        for tool in ("Bash", "mcp__lc__bash"):
+            cmds = [h["command"] for e in entries if tool in e["matcher"].split("|") for h in e["hooks"]]
+            self.assertTrue(any("scripts/hooks/pr-guard.py" in c for c in cmds), (tool, cmds))
+
+    def test_lc_bash_is_guarded(self):
+        self.set_unit(status="polish")
+        code, err = self.hook(["git status", self.reply(f"Fixed in {self.fix[:9]}")], tool="mcp__lc__bash")
+        self.assertEqual(code, 2, err)
+
+
+if __name__ == "__main__":
+    unittest.main()

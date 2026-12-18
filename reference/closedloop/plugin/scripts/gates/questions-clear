@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Requirements gate: every question is answered and every issue is ready."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import issue as I  # noqa: E402
+
+
+def main():
+    a = c.args()
+    r, problems = I.load(os.path.join(a.task_dir, "requirements"))
+    if r is None:
+        raise c.Uncomputable(problems[0])
+    problems = [f"{q['id']} ({q['issue']}) is unanswered" for q in r.get("questions", []) if q.get("answer") is None]
+    problems += [f"{i['key']} is not ready" for i in r.get("issues", []) if not i.get("ready")]
+    c.finish(problems, f"questions clear: {len(r.get('questions', []))} answered, all issues ready")
+
+
+if __name__ == "__main__":
+    c.run(main)

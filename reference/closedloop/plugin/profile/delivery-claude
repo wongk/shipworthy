@@ -1,0 +1,29 @@
+#!/bin/sh
+# Gen-2 session: delivery plugin on, on a strict MCP list. Daily sessions keep the
+# plugin disabled. The list is the user's servers plus the plugin's own (its cbm
+# replaces the user-level one), with `lc` dropped in case lemoncrow is reinstalled.
+# It is regenerated on every launch (it can carry credentials, so it stays out of
+# the repository). Lemoncrow was uninstalled at switchover (build step 8, 2026-12-18).
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+mcp="${DELIVERY_MCP_FILE:-$HOME/.cache/delivery/mcp${DELIVERY_MCP_SERVERS:+-$(echo "$DELIVERY_MCP_SERVERS" | tr ',' '-')}.json}"
+mkdir -p "$(dirname "$mcp")"
+umask 077
+python3 -I - "$mcp" "$here/../.mcp.json" <<'PY'
+import json, os, sys
+out, plugin_mcp = sys.argv[1], sys.argv[2]
+user = json.load(open(os.path.expanduser("~/.claude.json"))).get("mcpServers") or {}
+servers = {k: v for k, v in user.items() if k != "lc"}
+for k, v in json.load(open(plugin_mcp))["mcpServers"].items():
+    v = json.loads(json.dumps(v).replace("${HOME}", os.path.expanduser("~")))
+    servers[k] = v
+if "cbm" in servers:  # never behind ToolSearch: a role that does not look for deferred tools runs with no code index
+    servers["cbm"]["alwaysLoad"] = True
+only = os.environ.get("DELIVERY_MCP_SERVERS")  # e.g. "cbm" for an isolated proof run
+if only:
+    servers = {k: v for k, v in servers.items() if k in only.split(",")}
+if os.environ.get("DELIVERY_CBM_CACHE_DIR") and "cbm" in servers:  # a proof's own index, nothing else
+    servers["cbm"].setdefault("env", {})["CBM_CACHE_DIR"] = os.environ["DELIVERY_CBM_CACHE_DIR"]
+json.dump({"mcpServers": servers}, open(out, "w"), indent=2)
+PY
+exec claude --settings "$here/settings.json" --strict-mcp-config --mcp-config "$mcp" "$@"

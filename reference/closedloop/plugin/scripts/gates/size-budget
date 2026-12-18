@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Build gate: the unit's churn (insertions + deletions, deleted files excluded) is within the hard budget."""
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+
+def unit_ctx():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
+    if u is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
+    if not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    return a, u, u["worktree"], u["base"]
+
+
+def git(wt, *args):
+    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
+    return out.stdout
+
+
+def dirty(wt):
+    lines = git(wt, "status", "--porcelain").splitlines()
+    if not lines:
+        return []
+    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
+            "evidence binds to commits: commit or discard them"]
+
+
+def churn(wt, base):
+    stat = git(wt, "diff", "--shortstat", "--diff-filter=d", f"{base}...HEAD")
+    return sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+
+
+def main():
+    _, _, wt, base = unit_ctx()
+    budget = c.params()["budgets"]["pr_hard_lines"]
+    problems = dirty(wt)
+    lines = churn(wt, base)
+    if lines > budget:
+        problems.append(f"churn {lines} lines is over the hard budget of {budget}; split the unit")
+    c.finish(problems, f"size ok: {lines} of {budget} lines")
+
+
+if __name__ == "__main__":
+    c.run(main)

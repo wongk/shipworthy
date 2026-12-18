@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Intake and plan gate: units that share code are ordered or stacked; overlap with in-flight work is recorded.
+
+Usage: overlap-check --task-dir DIR [--unit U]   (exit 0 pass, 1 fail, 3 uncomputable)
+
+Grounding. This gate does not query codebase-memory-mcp: its only route is the npx CLI over an index at
+the right commit, and one daemon per machine refuses a second cache root, so there is no cheap offline
+path. It is grounded instead on the plan's scope globs expanded over `git ls-files` at the task's
+repo_root, a `git grep` for the export of each symbol a unit traces, and the Prisma schemas' models.
+What a unit touches, each a repo path:
+
+  file       every tracked file a scope glob matches. A glob that matches nothing (new code) stands for
+             its literal stem, and counts only when the stem has a directory: a bare basename never counts
+  symbol     a backticked identifier in the unit's `Callers checked` whose export `git grep` finds in
+             exactly one tracked file; it overlaps a unit tracing the same symbol or changing that file
+  table      a Prisma model, or its @@map table, named in backticks in the unit's text (one schema only)
+  migration  the `migrations` directory any of its globs or files lies under
+  lockfile   pnpm-lock.yaml (when tracked), if the unit's scope holds it or any package.json
+  generated  a shared path matching params.json generated_paths
+
+Checks:
+  a. two open units of this task that share a touch are ordered by depends_on (either direction,
+     transitively, from the plan and state.json) or marked stacked in the plan's ## Overlaps;
+  b. a unit sharing a touch with an open unit of another task under the same delivery root (the task
+     dir's parent), or with an open PR ($DELIVERY_GH pr list), is recorded in ## Overlaps with a reason;
+  c. another active task delivering the same source slug is duplicate work (no exemption: the operator
+     says which task owns it).
+
+## Overlaps lines:
+  - U2 ~ U3: stacked — <reason>
+  - U1 ~ PR #3: <reason>
+  - U1 ~ task ISS-9: <reason>
+
+With no plan recorded (intake), only units that already have a brief, and the sources, are compared.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import plan as P  # noqa: E402
+
+TERMINAL = ("reconciled", "abandoned", "superseded")
+LOCKFILE = "pnpm-lock.yaml"
+IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
+OVERLAP_LINE = re.compile(r"^-\s+(U\d+[a-z]?)\s+~\s+(U\d+[a-z]?|PR #(\d+)|task (\S+?)):\s*(.*)$")
+PR_LIMIT = 200
+PR_FILES_PAGE = 100  # gh pr list returns at most this many files per PR; past it, gh pr diff --name-only
+RANK = {"lockfile": 0, "migration": 1, "generated": 2, "table": 3, "symbol": 4, "file": 5}
+
+
+def stem(glob):
+    """The literal part of a glob before its first wildcard, without a trailing slash."""
+    m = re.search(r"[*?\[]", glob)
+    return (glob[:m.start()] if m else glob).rstrip("/")
+
+
+def migration_dir(path):
+    parts = path.split("/")
+    return "/".join(parts[:parts.index("migrations") + 1]) if "migrations" in parts[:-1] or (
+        parts[-1] == "migrations" and len(parts) > 1) else None
+
+
+# lc-debt: overlap is grounded on scope globs over `git ls-files` (O(globs x tracked files) regex matches), a
+# TypeScript-only `export <keyword> <name>` grep for traced symbols, and Prisma `model`/`@@map` names for tables;
+# re-exports, default-export aliases and tables named only in raw SQL are invisible to it. Upgrade path: query
+# codebase-memory-mcp (search_graph / trace_path on the unit's indexed worktree) once an offline, daemon-free
+# query path exists, and keep this as the fallback.
+class Repo:
+    """The tracked tree at repo_root, and what this gate grounds on in it."""
+
+    def __init__(self, root, generated):
+        self.root = root
+        self.files = [p for p in c.git(root, "ls-files", "-z").split("\0") if p]
+        self.tracked = set(self.files)
+        self.generated = [c.glob_re(g) for g in generated]
+        self.lockfile = LOCKFILE if LOCKFILE in self.tracked else None
+        self._tables = None
+
+    def expand(self, globs):
+        """(tracked files matched, stems of globs that match nothing)."""
+        files, stems = set(), set()
+        for g in globs:
+            pat = c.glob_re(g)
+            hit = {p for p in self.files if pat.match(p)}
+            files |= hit
+            if not hit:
+                stems.add(stem(g))
+        return files, stems
+
+    def is_generated(self, path):
+        return any(p.match(path) for p in self.generated)
+
+    def exports(self, names):
+        """{name: path} for each name exported by exactly one tracked file."""
+        if not names:
+            return {}
+        alt = "|".join(n.replace("$", "\\$") for n in sorted(names))
+        pattern = (r"export[[:space:]]+(default[[:space:]]+)?(declare[[:space:]]+)?(abstract[[:space:]]+)?"
+                   r"(async[[:space:]]+)?(function\*?|const|let|var|class|interface|type|enum)[[:space:]]+"
+                   rf"({alt})([^A-Za-z0-9_$]|$)")
+        out = c.git(self.root, "grep", "-I", "-o", "-E", "-e", pattern, ok=(0, 1))
+        found = {}
+        for line in out.splitlines():
+            path, _, match = line.partition(":")
+            m = re.search(r"([A-Za-z_$][\w$]*)[^A-Za-z0-9_$]?$", match)
+            if m and m.group(1) in names:
+                found.setdefault(m.group(1), set()).add(path)
+        return {n: next(iter(p)) for n, p in found.items() if len(p) == 1}
+
+    def tables(self):
+        """{model or mapped table name: (model, schema path)} for names defined in exactly one schema."""
+        if self._tables is None:
+            seen = {}
+            for path in (p for p in self.files if p.endswith(".prisma")):
+                with open(os.path.join(self.root, path), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                for m in re.finditer(r"^model\s+(\w+)\s*\{(.*?)^\}", text, re.M | re.S):
+                    names = {m.group(1)} | set(re.findall(r'@@map\(\s*"([^"]+)"', m.group(2)))
+                    for n in names:
+                        seen.setdefault(n, set()).add((m.group(1), path))
+            self._tables = {n: next(iter(v)) for n, v in seen.items() if len(v) == 1}
+        return self._tables
+
+
+class Touch:
+    """What one unit, task unit or PR touches."""
+
+    def __init__(self, repo, label, globs=(), files=(), text="", symbols=None):
+        self.label = label
+        self.pats = [c.glob_re(g) for g in globs]
+        tracked, stems = repo.expand(globs)
+        self.files = tracked | set(files)
+        # A stem without a directory is a bare basename: no repo path behind it, so it never overlaps.
+        self.stems = {s for s in stems if "/" in s}
+        self.keys = {}
+        for p in self.files | self.stems:
+            m = migration_dir(p)
+            if m:
+                self.keys[("migration", m)] = m
+            if repo.lockfile and (p == repo.lockfile or p.split("/")[-1] == "package.json"):
+                self.keys[("lockfile", repo.lockfile)] = repo.lockfile
+        tables = repo.tables() if text else {}
+        for tok in set(P.BACKTICK.findall(text)):
+            if tok in tables:
+                model, schema = tables[tok]
+                self.keys[("table", model)] = f"{model} ({schema})"
+        self.symbols = symbols or {}
+
+    def shared(self, other, repo):
+        """[(kind, what)] this and other both touch, most binding kind first."""
+        out = {}
+
+        def classify(path):
+            if path == repo.lockfile:
+                return "lockfile"
+            if repo.is_generated(path):
+                return "generated"
+            return "migration" if migration_dir(path) else "file"
+
+        for f in self.files & other.files:
+            out[f] = classify(f)
+        for a, b in ((self, other), (other, self)):
+            for s in a.stems:
+                if any(p.match(s) for p in b.pats) or any(s == t or s.startswith(t + "/") or t.startswith(s + "/")
+                                                          for t in b.stems):
+                    out[s] = classify(s)
+            for name, path in a.symbols.items():
+                if path in b.files or b.symbols.get(name) == path:
+                    out[f"{name} ({path})"] = "symbol"
+        for key in self.keys.keys() & other.keys.keys():
+            out[self.keys[key]] = key[0]
+        return sorted(((k, w) for w, k in out.items()), key=lambda kw: (RANK[kw[0]], kw[1]))
+
+
+def describe(shared):
+    head = ", ".join(f"{kind} {what}" for kind, what in shared[:3])
+    return head + (f" (+{len(shared) - 3} more)" if len(shared) > 3 else "")
+
+
+def unit_texts(text):
+    """{unit id: its block of ## Tasks}."""
+    out, cur = {}, None
+    for line in P.section(text, "Tasks") or []:
+        m = P.H3_UNIT.match(line)
+        if m:
+            cur = m.group(1)
+            out[cur] = []
+        elif cur:
+            out[cur].append(line)
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def recorded(text):
+    """[(unit, other, reason)] from the plan's ## Overlaps; other is a unit id, 'PR #n' or 'task ID'."""
+    out = []
+    for line in P.section(text, "Overlaps") or []:
+        m = OVERLAP_LINE.match(line.strip())
+        if m:
+            other = m.group(2) if not (m.group(3) or m.group(4)) else (
+                f"PR #{m.group(3)}" if m.group(3) else f"task {m.group(4)}")
+            out.append((m.group(1), other, m.group(5).strip()))
+    return out
+
+
+def pr_number(value):
+    m = re.search(r"(\d+)/?$", str(value or ""))
+    return int(m.group(1)) if m else None
+
+
+def read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+    except ValueError as e:
+        raise c.Uncomputable(f"{path} is not JSON: {e}")
+
+
+def unit_scope(task_dir, st, unit, plan_units):
+    """(globs, files) a unit of a task claims: its brief and widenings, else its plan unit, else its diff."""
+    udir = os.path.join(task_dir, "units", unit["id"])
+    brief = read_json(os.path.join(udir, "brief.json"))
+    if brief and brief.get("files_in_scope"):
+        verdict = read_json(os.path.join(udir, "verdict.json")) or {}
+        return list(brief["files_in_scope"]), [w["path"] for w in verdict.get("scope_widenings", [])]
+    pu = plan_units().get(unit["id"])
+    if pu:
+        return pu["scope"], []
+    if unit.get("worktree") and unit.get("base") and os.path.isdir(unit["worktree"]):
+        diff = c.git(unit["worktree"], "diff", "--name-only", "--no-renames", "-z", f"{unit['base']}...HEAD")
+        return [], [p for p in diff.split("\0") if p]
+    return None
+
+
+def lazy_plan_units(task_dir, st):
+    cache = {}
+
+    def get():
+        if "u" not in cache:
+            has_plan = st["plan"].get("path") or st["plan"].get("slug")
+            text = c.plan_text(st, task_dir)[0] if has_plan else ""
+            cache["u"] = {u["id"]: u for u in P.units(text)}
+        return cache["u"]
+    return get
+
+
+def other_tasks(task_dir, st):
+    """[(task_dir, state)] of the other active tasks under the same delivery root, on the same repository."""
+    root = os.path.dirname(os.path.abspath(task_dir))
+    me = os.path.realpath(task_dir)
+    out = []
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if os.path.realpath(d) == me or not os.path.isfile(os.path.join(d, "state.json")):
+            continue
+        other = read_json(os.path.join(d, "state.json"))
+        if not isinstance(other, dict) or "units" not in other:
+            raise c.Uncomputable(f"{d}/state.json is not a task state")
+        if other.get("status") == "abandoned" or other.get("stage") == "closed":
+            continue
+        if os.path.realpath(other.get("repo_root", "")) != os.path.realpath(st["repo_root"]):
+            continue
+        out.append((d, other))
+    return out
+
+
+def open_prs(repo_root):
+    gh = shlex.split(os.environ.get("DELIVERY_GH", "gh"))
+
+    def run(*argv):
+        try:
+            out = subprocess.run([*gh, *argv], capture_output=True, text=True, cwd=repo_root, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise c.Uncomputable(f"gh {' '.join(argv[:2])}: {e}")
+        if out.returncode != 0:
+            raise c.Uncomputable(f"gh {' '.join(argv[:2])} exited {out.returncode}: {out.stderr.strip()[:300]}")
+        return out.stdout
+
+    try:
+        prs = json.loads(run("pr", "list", "--state", "open", "--limit", str(PR_LIMIT),
+                             "--json", "files,headRefName,number"))
+        assert isinstance(prs, list)
+    except (ValueError, AssertionError):
+        raise c.Uncomputable("gh pr list did not return a JSON list")
+    if len(prs) >= PR_LIMIT:
+        raise c.Uncomputable(f"{len(prs)} open PRs: the list may be cut off at {PR_LIMIT}")
+    for pr in prs:
+        files = [f["path"] for f in pr.get("files") or []]
+        if len(files) >= PR_FILES_PAGE:
+            # The REST file list pages to 3,000 files; `gh pr diff` refuses a diff past 20,000 lines
+            # ("PullRequest.diff too_large"), which made one huge PR block every plan's overlap check.
+            files = [p for p in run("api", "--paginate", f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/files",
+                                    "--jq", ".[].filename").splitlines() if p]
+        pr["paths"] = files
+    return prs
+
+
+def closure(deps):
+    """{unit: every unit it depends on, transitively}."""
+    out = {}
+
+    def walk(u, seen):
+        for d in deps.get(u, ()):
+            if d not in seen:
+                seen.add(d)
+                walk(d, seen)
+        return seen
+    for u in deps:
+        out[u] = walk(u, set())
+    return out
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    prm = c.params()
+    repo = Repo(st["repo_root"], prm.get("generated_paths", []))
+    has_plan = bool(st["plan"].get("path") or st["plan"].get("slug"))
+    text = c.plan_text(st, a.task_dir)[0] if has_plan else ""
+    plan_units = {u["id"]: u for u in P.units(text)}
+    texts = unit_texts(text)
+    by_id = {u["id"]: u for u in st["units"]}
+    problems = []
+
+    # This task's open units: every plan unit and every state unit, less the finished ones.
+    ids = [i for i in list(plan_units) + [u for u in by_id if u not in plan_units]
+           if by_id.get(i, {}).get("status") not in TERMINAL]
+    traced = {i: [t for t in P.BACKTICK.findall(plan_units[i]["callers"] or "") if IDENT.match(t)]
+              for i in ids if i in plan_units}
+    exports = repo.exports({t for ts in traced.values() for t in ts})
+    mine = {}
+    for i in ids:
+        if i in plan_units:
+            mine[i] = Touch(repo, i, globs=plan_units[i]["scope"], text=texts.get(i, ""),
+                            symbols={t: exports[t] for t in traced.get(i, []) if t in exports})
+        else:
+            scope = unit_scope(a.task_dir, st, by_id[i], dict)
+            if scope:
+                mine[i] = Touch(repo, i, globs=scope[0], files=scope[1])
+    if a.unit:
+        if a.unit not in mine:
+            c.finish([], f"unit {a.unit} is finished or has no scope to compare")
+        focus = [a.unit]
+    else:
+        focus = list(mine)
+
+    rec = recorded(text)
+    stacked = {frozenset((u, o)) for u, o, why in rec if o.startswith("U") and "stacked" in why.lower()}
+    noted = {(u, o) for u, o, why in rec if not o.startswith("U") and why.strip(" —-:")}
+    deps = {i: set(plan_units.get(i, {}).get("depends_on", [])) | set(by_id.get(i, {}).get("depends_on", []))
+            for i in set(plan_units) | set(by_id)}
+    before = closure(deps)
+
+    # a. pairs of this task's units
+    ordered = 0
+    names = list(mine)
+    for x, u in enumerate(names):
+        for v in names[x + 1:]:
+            if a.unit and a.unit not in (u, v):
+                continue
+            shared = mine[u].shared(mine[v], repo)
+            if not shared:
+                continue
+            if v in before.get(u, ()) or u in before.get(v, ()) or frozenset((u, v)) in stacked:
+                ordered += 1
+                continue
+            problems.append(f"{u} and {v} both touch {describe(shared)}, and neither depends on the other nor "
+                            f"is marked stacked in ## Overlaps (`- {u} ~ {v}: stacked — <reason>`)")
+
+    # c. duplicate work, and b. other tasks' open units
+    others = other_tasks(a.task_dir, st)
+    claimed_prs, claimed_branches = set(), set()
+    for u in st["units"]:
+        claimed_prs.add(pr_number(u.get("pr")))
+        claimed_branches.add(u.get("branch"))
+    for d, other in others:
+        tid = other.get("task_id", os.path.basename(d))
+        for slug in sorted(set(st["source"]) & set(other.get("source", []))):
+            problems.append(f"task {tid} also delivers {slug}: duplicate work; the operator says which task owns it")
+        theirs = lazy_plan_units(d, other)
+        for ou in other["units"]:
+            claimed_prs.add(pr_number(ou.get("pr")))
+            claimed_branches.add(ou.get("branch"))
+            if ou["status"] in TERMINAL or not focus:
+                continue
+            scope = unit_scope(d, other, ou, theirs)
+            if not scope:
+                continue
+            t = Touch(repo, f"{tid}/{ou['id']}", globs=scope[0], files=scope[1])
+            for u in focus:
+                shared = mine[u].shared(t, repo)
+                if shared and (u, f"task {tid}") not in noted:
+                    problems.append(f"{u} overlaps task {tid} unit {ou['id']} ({ou['status']}) on {describe(shared)}; "
+                                    f"record it in ## Overlaps (`- {u} ~ task {tid}: <reason>`) or order the work")
+
+    # b. open pull requests not opened for a unit of any task here
+    prs = []
+    if focus and any(mine[u].files or mine[u].stems for u in focus):
+        prs = [p for p in open_prs(st["repo_root"])
+               if p.get("number") not in claimed_prs and p.get("headRefName") not in claimed_branches]
+    for pr in prs:
+        t = Touch(repo, f"PR #{pr['number']}", files=pr["paths"])
+        for u in focus:
+            shared = mine[u].shared(t, repo)
+            if shared and (u, f"PR #{pr['number']}") not in noted:
+                problems.append(f"{u} overlaps open PR #{pr['number']} ({pr.get('headRefName')}) on {describe(shared)}; "
+                                f"record it in ## Overlaps (`- {u} ~ PR #{pr['number']}: <reason>`) or order the work")
+
+    what = (f"{len(mine)} open unit(s), {ordered} overlapping pair(s) ordered or stacked" if has_plan or mine
+            else "no plan recorded and no unit scope yet: sources compared only; units are compared when the plan "
+                 "is set")
+    c.finish(problems, f"no unrecorded overlap: {what}; {len(others)} in-flight task(s), {len(prs)} open PR(s) "
+                       f"compared; {len(noted)} recorded overlap(s)")
+
+
+if __name__ == "__main__":
+    c.run(main)

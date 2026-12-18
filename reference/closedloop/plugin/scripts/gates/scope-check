@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Build gate: every changed file is in the unit's scope, generated, or a recorded widening; no protected path."""
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+
+def unit_ctx():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
+    if u is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
+    if not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    return a, u, u["worktree"], u["base"]
+
+
+def git(wt, *args):
+    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
+    return out.stdout
+
+
+def dirty(wt):
+    lines = git(wt, "status", "--porcelain").splitlines()
+    if not lines:
+        return []
+    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
+            "evidence binds to commits: commit or discard them"]
+
+
+def load(task_dir, unit, kind):
+    path = os.path.join(task_dir, "units", unit, f"{kind}.json")
+    if not os.path.isfile(path):
+        raise c.Uncomputable(f"no units/{unit}/{kind}.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+    except json.JSONDecodeError as e:
+        raise c.Uncomputable(f"{kind}.json is not JSON: {e}")
+    errors, _ = validate(kind, doc)
+    if errors:
+        raise c.Uncomputable(f"{kind}.json invalid: " + "; ".join(errors[:3]))
+    return doc
+
+
+def matcher(globs):
+    pats = [c.glob_re(g) for g in globs]
+    return lambda path: any(p.match(path) for p in pats)
+
+
+def main():
+    a, _, wt, base = unit_ctx()
+    brief = load(a.task_dir, a.unit, "brief")
+    verdict = load(a.task_dir, a.unit, "verdict")
+    prm = c.params()
+    problems = dirty(wt)
+    changed = [p for p in git(wt, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD").split("\0") if p]
+    in_scope = matcher(brief["files_in_scope"])
+    generated = matcher(prm["generated_paths"])
+    protected = matcher(prm["protected_paths"])
+    widened = {w["path"] for w in verdict["scope_widenings"] if w["reason"].strip()}
+    unreasoned = {w["path"] for w in verdict["scope_widenings"]} - widened
+    used = set()
+    for path in changed:
+        if path in widened:
+            used.add(path)
+            continue
+        note = " (its widening has no reason)" if path in unreasoned else ""
+        if protected(path):
+            problems.append(f"{path} is a protected path and not a recorded scope widening{note}")
+        elif not (in_scope(path) or generated(path)):
+            problems.append(f"{path} is outside files_in_scope and not a recorded scope widening{note}")
+    c.finish(problems, f"scope ok: {len(changed)} files, {len(used)} widening(s)")
+
+
+if __name__ == "__main__":
+    c.run(main)

@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Review gate: the acceptance ledger reconciles with the brief and with the review, and every assumption is ruled on.
+
+Passes when verdict.json has exactly one row per brief.json criterion and none extra; every row is
+`met` or `not_applicable` with evidence that names a test, a file:line, or an observed output; and
+review.json agrees with every row: its claim for the criterion is the same, or one of its findings
+names the criterion id (in the finding's id or text) and so is a finding against the row.
+
+A criterion's id is the text before the first colon of its brief line ("AC-n: <verbatim text>").
+
+Bare-path heuristic. Evidence is a bare file path, and fails, when after stripping whitespace it is
+one token (no other words), that token carries no line reference (`:12`, `#L12`), and the token,
+with any surrounding backticks or quotes removed, is path-like: it contains `/` or ends in a file
+extension. A quoted test name that is not itself path-like, a file:line, or any evidence with more
+than one word passes this check. Empty evidence fails.
+
+Leaving review (the unit's status is `review`), a row that is not met passes when the review agrees: a
+finding of severity medium or higher names the criterion. That finding sends the unit to rework through
+triage; the gate only refuses an unmet row nobody has flagged. Everywhere else (leaving polish, and
+triage -> merge or polish, which transition.py gates with this script) every row must be met.
+
+Assumptions. Each `assumptions` row of verdict.json needs exactly one ruling in review.json's `assumptions`: `holds`,
+with evidence that is not empty or a bare path; `false`, with a finding of severity medium or higher that names its
+id; or `unproven`, with a finding that names it (in a delta or acceptance review, evidence is enough: the full
+review's finding was triaged). ISS-15 U2 recorded a false assumption about a concurrent writer, the review read it,
+and nothing made it say so.
+
+Missing brief.json is uncomputable (the brief defines the criteria); missing verdict.json or
+review.json fails; a file that does not match its schema is uncomputable.
+"""
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+CRITERION_ID = re.compile(r"^\s*([^:\s]+)\s*:")
+OK_CLAIMS = ("met", "not_applicable")
+BLOCKING = ("medium", "high", "critical", "blocking")
+
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def load(task_dir, uid, name, kind):
+    path = os.path.join(task_dir, "units", uid, name)
+    if not os.path.exists(path):
+        return None
+    with open(path) as fh:
+        doc = json.load(fh)
+    errors, _ = validate(kind, doc)
+    if errors:
+        raise c.Uncomputable(f"{name} invalid: " + "; ".join(errors[:3]))
+    return doc
+
+
+bare_path, names = c.bare_path, c.names
+
+
+def assumption_problems(verdict, review):
+    rulings = {}
+    for r in review.get("assumptions") or []:
+        rulings.setdefault(r["id"], []).append(r)
+    problems = []
+    for a in verdict.get("assumptions") or []:
+        aid, got = a["id"], rulings.get(a["id"], [])
+        if len(got) != 1:
+            problems.append(f"{aid}: {len(got)} rulings in review.json, expected one: the reviewer checks every "
+                            "assumption the implementer recorded")
+            continue
+        claim, ev = got[0]["claim"], got[0]["evidence"].strip()
+        if not ev or bare_path(ev):
+            problems.append(f"{aid}: ruled {claim} without evidence; name a file:line or an observed output")
+        flagged = [f for f in review["findings"] if names(f, aid)]
+        if claim == "false" and not any(f.get("severity") in BLOCKING for f in flagged):
+            problems.append(f"{aid}: ruled false, and no finding of severity medium or higher names it")
+        if claim == "unproven" and review.get("mode") == "full" and not flagged:
+            problems.append(f"{aid}: ruled unproven, and no finding names it")
+    return problems
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    leaving_review = unit_of(st, a.unit)["status"] == "review"
+    brief = load(a.task_dir, a.unit, "brief.json", "brief")
+    if brief is None:
+        raise c.Uncomputable("no brief.json: the unit has no acceptance criteria to reconcile")
+    ids = []
+    for line in brief["acceptance_criteria"]:
+        m = CRITERION_ID.match(line)
+        if not m:
+            raise c.Uncomputable(f"brief.json criterion has no 'AC-n:' id: {line[:80]!r}")
+        ids.append(m.group(1))
+    if len(set(ids)) != len(ids):
+        raise c.Uncomputable(f"brief.json repeats a criterion id: {ids}")
+    verdict = load(a.task_dir, a.unit, "verdict.json", "verdict")
+    review = load(a.task_dir, a.unit, "review.json", "review")
+    problems = []
+    if verdict is None:
+        problems.append("no verdict.json: the implementer has not written the acceptance ledger")
+    if review is None:
+        problems.append("no review.json: the reviewer has not checked the criteria")
+    if problems:
+        c.finish(problems, "")
+
+    rows = {}
+    for r in verdict["criteria"]:
+        rows.setdefault(r["id"], []).append(r)
+    for rid in rows:
+        if rid not in ids:
+            problems.append(f"{rid}: verdict.json row matches no brief.json criterion")
+    review_rows = {r["id"]: r for r in review["criteria"]}
+    for cid in ids:
+        got = rows.get(cid, [])
+        if not got:
+            problems.append(f"{cid}: no row in verdict.json")
+            continue
+        if len(got) > 1:
+            problems.append(f"{cid}: {len(got)} rows in verdict.json, expected one")
+            continue
+        row = got[0]
+        if row["claim"] not in OK_CLAIMS:
+            flagged = [f for f in review["findings"] if names(f, cid) and f.get("severity") in BLOCKING]
+            if leaving_review and flagged:
+                continue  # the review's finding routes it to rework
+            problems.append(f"{cid}: claimed {row['claim']}" + ("" if leaving_review else ": every criterion must be met before merge"))
+        ev = row["evidence"].strip()
+        if not ev:
+            problems.append(f"{cid}: no evidence")
+        elif bare_path(ev):
+            problems.append(f"{cid}: evidence {ev!r} is a bare file path; name a test, a file:line or an observed output")
+        rr = review_rows.get(cid)
+        if rr and rr["claim"] == row["claim"]:
+            continue
+        if any(names(f, cid) for f in review["findings"]):
+            continue
+        if rr:
+            problems.append(f"{cid}: review.json claims {rr['claim']}, verdict.json claims {row['claim']}, "
+                            f"and no review finding names {cid}")
+        else:
+            problems.append(f"{cid}: review.json has no row for it and no finding names it")
+    problems += assumption_problems(verdict, review)
+    c.finish(problems, f"acceptance reconciled: {len(ids)} criteria, {len(verdict.get('assumptions') or [])} assumption(s)")
+
+
+if __name__ == "__main__":
+    c.run(main)

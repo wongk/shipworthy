@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Merged gate: the PR merged onto the default branch, and what merged is what was reviewed.
+
+Passes when `gh pr view <pr> --json state,mergeCommit,headRefOid` reports MERGED; the merge commit
+(and the unit's `merge_commit`, when set) is reachable from origin/<repo.default_branch> after a
+fetch; and the merged change's patch id equals the unit's `reviewed_patch`. A squash merge (one
+parent) is identified by `git show <merge_commit> | git patch-id --stable`, a merge commit (two
+parents) by `git diff <merge_commit>^1 <merge_commit> | git patch-id --stable`. On a mismatch the
+gate prints each file whose diff differs between the reviewed commit (review.json `base...commit`)
+and the merge.
+
+The gh binary is $DELIVERY_GH, default `gh`. Git runs in the unit worktree, or the task's repo_root
+when the worktree is gone.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+GH = os.environ.get("DELIVERY_GH", "gh")
+GH_TIMEOUT = 120
+DIFF_FLAGS = ("--no-color", "--no-ext-diff")
+
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def git(repo, *argv, stdin=None, check=True):
+    p = subprocess.run(["git", "-C", repo, *argv], capture_output=True, input=stdin)
+    if check and p.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(argv)}: {p.stderr.decode(errors='replace').strip()[:300]}")
+    return p
+
+
+def patch_id(repo, diff):
+    out = git(repo, "patch-id", "--stable", stdin=diff).stdout.decode().split()
+    return out[0] if out else ""
+
+
+def same_sha(a, b):
+    a, b = (a or "").lower(), (b or "").lower()
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def per_file(diff):
+    """{path: normalised hunks} of a diff, ignoring index lines, hunk line numbers and whitespace."""
+    files, cur = {}, None
+    for line in diff.decode(errors="replace").splitlines():
+        m = re.match(r"diff --git a/(.*) b/(.*)$", line)
+        if m:
+            cur = m.group(2)
+            files[cur] = []
+            continue
+        if cur is None or line.startswith("index "):
+            continue
+        files[cur].append("@@" if line.startswith("@@") else "".join(line.split()))
+    return {f: "\n".join(v) for f, v in files.items()}
+
+
+def differing_files(repo, task_dir, uid, merged_diff):
+    path = os.path.join(task_dir, "units", uid, "review.json")
+    if not os.path.exists(path):
+        return ["cannot list the differing files: no review.json to name the reviewed commit"]
+    with open(path) as fh:
+        review = json.load(fh)
+    p = git(repo, "diff", *DIFF_FLAGS, f"{review['base']}...{review['commit']}", check=False)
+    if p.returncode != 0:
+        return [f"cannot list the differing files: {p.stderr.decode(errors='replace').strip()[:200]}"]
+    reviewed, merged = per_file(p.stdout), per_file(merged_diff)
+    out = []
+    for f in sorted(set(reviewed) | set(merged)):
+        if f not in merged:
+            out.append(f"  {f}: reviewed, not merged")
+        elif f not in reviewed:
+            out.append(f"  {f}: merged, never reviewed")
+        elif reviewed[f] != merged[f]:
+            out.append(f"  {f}: merged diff differs from the reviewed diff")
+    return out or ["  no per-file difference found; the patch ids still differ"]
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit = unit_of(st, a.unit)
+    pr, reviewed = unit.get("pr"), unit.get("reviewed_patch")
+    if not pr:
+        raise c.Uncomputable(f"unit {a.unit} has no pr")
+    if not reviewed:
+        raise c.Uncomputable(f"unit {a.unit} has no reviewed_patch: it never left review with gates passing")
+    repo = unit.get("worktree") if unit.get("worktree") and os.path.isdir(unit["worktree"]) else st["repo_root"]
+    branch = c.params()["repo"]["default_branch"]
+
+    try:
+        p = subprocess.run([GH, "pr", "view", pr, "--json", "state,mergeCommit,headRefOid"],
+                           capture_output=True, text=True, timeout=GH_TIMEOUT)
+        view = json.loads(p.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        raise c.Uncomputable(f"gh pr view {pr}: {e}")
+    if view.get("state") != "MERGED":
+        c.finish([f"PR {pr} is {view.get('state')}, not MERGED"], "")
+    mc = (view.get("mergeCommit") or {}).get("oid")
+    if not mc:
+        raise c.Uncomputable(f"gh reports PR {pr} merged with no merge commit")
+    problems = []
+    if unit.get("merge_commit") and not same_sha(unit["merge_commit"], mc):
+        problems.append(f"state.json merge_commit {unit['merge_commit'][:12]} is not the PR's merge commit {mc[:12]}")
+
+    git(repo, "fetch", "-q", "origin", branch)
+    if git(repo, "cat-file", "-e", f"{mc}^{{commit}}", check=False).returncode != 0:
+        problems.append(f"merge commit {mc[:12]} is not in the repository after fetching origin/{branch}")
+        c.finish(problems, "")
+    anc = git(repo, "merge-base", "--is-ancestor", mc, f"origin/{branch}", check=False).returncode
+    if anc == 1:
+        problems.append(f"merge commit {mc[:12]} is not on origin/{branch}")
+    elif anc != 0:
+        raise c.Uncomputable(f"git merge-base --is-ancestor {mc[:12]} origin/{branch} exited {anc}")
+
+    parents = git(repo, "rev-list", "--parents", "-n", "1", mc).stdout.decode().split()[1:]
+    if len(parents) == 1:
+        merged_pid = patch_id(repo, git(repo, "show", *DIFF_FLAGS, mc).stdout)
+    elif len(parents) == 2:
+        merged_pid = patch_id(repo, git(repo, "diff", *DIFF_FLAGS, f"{mc}^1", mc).stdout)
+    else:
+        raise c.Uncomputable(f"merge commit {mc[:12]} has {len(parents)} parents")
+    if merged_pid != reviewed:
+        problems.append(f"merged patch {merged_pid[:12] or '(empty)'} is not the reviewed patch {reviewed[:12]}"
+                        f" (PR head {str(view.get('headRefOid'))[:12]})")
+        merged_diff = git(repo, "diff", *DIFF_FLAGS, f"{mc}^1", mc).stdout
+        problems.extend(differing_files(repo, a.task_dir, a.unit, merged_diff))
+    c.finish(problems, f"PR {pr} merged as {mc[:12]} on origin/{branch}; patch {reviewed[:12]} is the reviewed one")
+
+
+if __name__ == "__main__":
+    c.run(main)

@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Build gate: the change does not weaken tests: no removed assertion, no skip/only, no snapshot or config edit."""
+import fnmatch
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+# An assertion is a call, not a word: `shouldRender` or an it('should ...') title is not one. Only test files
+# carry assertions; production code that happens to say "assert" or "should" is the build's business.
+ASSERTION = re.compile(r"\bexpect(\.\w+)?\(|\bassert\w*\(|\.to(Be|Equal|StrictEqual|Match|Throw|HaveBeenCalled|Contain|HaveLength|HaveProperty)\w*\("
+                       r"|\.should\b")
+TEST_FILE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/")
+# Word boundaries keep `process.exit(` from reading as `xit(`.
+DISABLED = re.compile(r"\.skip\(|\.only\(|\bit\.todo\(|\bxit\(|\bxdescribe\(")
+SNAPSHOT = re.compile(r"(^|/)__snapshots__/|\.snap$|fixture|golden", re.IGNORECASE)
+CONFIG_NAMES = ("biome.json*", "tsconfig*.json", "vitest*.config.*", "playwright*.config.*")
+
+
+def unit_ctx():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
+    if u is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
+    if not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    return a, u, u["worktree"], u["base"]
+
+
+def git(wt, *args):
+    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True, encoding="utf-8",
+                         errors="replace")
+    if out.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
+    return out.stdout
+
+
+def dirty(wt):
+    lines = git(wt, "status", "--porcelain").splitlines()
+    if not lines:
+        return []
+    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
+            "evidence binds to commits: commit or discard them"]
+
+
+def load(task_dir, unit, kind):
+    path = os.path.join(task_dir, "units", unit, f"{kind}.json")
+    if not os.path.isfile(path):
+        raise c.Uncomputable(f"no units/{unit}/{kind}.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+    except json.JSONDecodeError as e:
+        raise c.Uncomputable(f"{kind}.json is not JSON: {e}")
+    errors, _ = validate(kind, doc)
+    if errors:
+        raise c.Uncomputable(f"{kind}.json invalid: " + "; ".join(errors[:3]))
+    return doc
+
+
+def statuses(wt, rng):
+    """[(status letter, path at base or None, path at HEAD or None)] for every changed file."""
+    parts = git(wt, "diff", "--name-status", "-M", "-z", rng).split("\0")
+    out, i = [], 0
+    while i < len(parts) and parts[i]:
+        st = parts[i][0]
+        if st in "RC":
+            out.append((st, parts[i + 1] if st == "R" else None, parts[i + 2]))
+            i += 3
+        else:
+            out.append((st, None if st == "A" else parts[i + 1], None if st == "D" else parts[i + 1]))
+            i += 2
+    return out
+
+
+def unquote(p):
+    p = p.rstrip("\t")
+    if p.startswith('"') and p.endswith('"'):
+        p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8")
+    return p
+
+
+def hunks(wt, rng):
+    """[{old, new, removed, added}] per file, from a zero-context patch."""
+    text = git(wt, "-c", "core.quotePath=false", "diff", "-U0", "-M", "--no-color", "--no-ext-diff",
+               "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", rng)
+    files, cur, in_hunk = [], None, False
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            cur, in_hunk = {"old": None, "new": None, "removed": [], "added": []}, False
+            files.append(cur)
+        elif cur is None:
+            continue
+        elif not in_hunk:
+            if line.startswith("--- ") or line.startswith("+++ "):
+                p = unquote(line[4:])
+                key, prefix = ("old", "a/") if line[0] == "-" else ("new", "b/")
+                cur[key] = None if p == "/dev/null" else p[len(prefix):] if p.startswith(prefix) else p
+            elif line.startswith("@@"):
+                in_hunk = True
+        elif line.startswith("-"):
+            cur["removed"].append(line[1:])
+        elif line.startswith("+"):
+            cur["added"].append(line[1:])
+    return files
+
+
+def has_assertion(line):
+    return bool(ASSERTION.search(line))
+
+
+def assertions_in(wt, rev, path):
+    if path is None:
+        return 0
+    text = git(wt, "show", f"{rev}:{path}")
+    return sum(1 for line in text.splitlines() if has_assertion(line))
+
+
+def is_config(path):
+    return path is not None and any(fnmatch.fnmatchcase(posixpath.basename(path), g) for g in CONFIG_NAMES)
+
+
+def main():
+    a, _, wt, base = unit_ctx()
+    verdict = load(a.task_dir, a.unit, "verdict")
+    problems = dirty(wt)
+    mb = git(wt, "merge-base", base, "HEAD").strip()
+    rng = f"{base}...HEAD"
+    listed = {e["file"] for e in verdict["test_edits"]}
+    with_criterion = {e["file"] for e in verdict["test_edits"] if e["criterion"].strip()}
+    widened = {w["path"] for w in verdict["scope_widenings"] if w["reason"].strip()}
+
+    for f in hunks(wt, rng):
+        where = f["new"] or f["old"]
+        for line in f["added"]:
+            m = DISABLED.search(line)
+            if m:
+                problems.append(f"{where}: added `{m.group(0)}`: {line.strip()[:160]}")
+        if f["old"] is None or not TEST_FILE.search(f["old"]):
+            continue
+        gone = [line for line in f["removed"] if has_assertion(line)]
+        if not gone:
+            continue
+        sample = gone[0].strip()[:160]
+        if not ({f["old"], f["new"]} & with_criterion):
+            problems.append(f"{where}: {len(gone)} removed line(s) hold an assertion (e.g. `{sample}`) and the file "
+                            "is not in verdict.json test_edits with a criterion")
+            continue
+        before, after = assertions_in(wt, mb, f["old"]), assertions_in(wt, "HEAD", f["new"])
+        if after < before:
+            problems.append(f"{where}: assertions decrease from {before} to {after} (removed e.g. `{sample}`); "
+                            "a test edit may rewrite assertions, not drop them")
+
+    changed = statuses(wt, rng)
+    for st, old, new in changed:
+        if old is not None and SNAPSHOT.search(old) and not ({old, new} & listed):
+            problems.append(f"{old}: a pre-existing snapshot, fixture or golden file changed ({st}) "
+                            "and is not in verdict.json test_edits")
+        for p in {old, new} - {None}:
+            if is_config(p) and p not in widened:
+                problems.append(f"{p}: lint, type or test config changed ({st}) and is not a recorded scope widening")
+    c.finish(problems, f"tamper ok: {len(changed)} files, {len(listed)} test edit(s)")
+
+
+if __name__ == "__main__":
+    c.run(main)

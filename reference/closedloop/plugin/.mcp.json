@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "cbm": {
+      "command": "npx",
+      "args": ["-y", "codebase-memory-mcp@0.12.1", "--ui=false"],
+      "env": {"CBM_CACHE_DIR": "${HOME}/.cache/delivery/cbm"}
+    }
+  }
+}

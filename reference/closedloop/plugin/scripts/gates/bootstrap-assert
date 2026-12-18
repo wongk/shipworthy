@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Build gate: the unit worktree is bootstrapped like the main checkout (deps, env files, Prisma client)."""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+ENV_FILES = ("apps/app/.env.local", "packages/database/.env")
+GENERATED = "packages/database/generated"
+SHARE = 0.9
+
+
+def unit_ctx():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
+    if u is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
+    if not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    return a, u, u["worktree"], u["base"]
+
+
+def dirty(wt):
+    out = subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise c.Uncomputable(f"git status: {out.stderr.strip()[:300]}")
+    lines = out.stdout.splitlines()
+    if not lines:
+        return []
+    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
+            "evidence binds to commits: commit or discard them"]
+
+
+def pnpm_entries(root):
+    d = os.path.join(root, "node_modules", ".pnpm")
+    return set(os.listdir(d)) if os.path.isdir(d) else None
+
+
+def main():
+    _, _, wt, _ = unit_ctx()
+    main_root = os.environ.get("DELIVERY_MAIN_CHECKOUT") or os.path.expanduser(c.params()["repo"]["root"])
+    want = pnpm_entries(main_root)
+    if not want:
+        raise c.Uncomputable(f"main checkout {main_root} has no node_modules/.pnpm entries to compare against")
+    problems = dirty(wt)
+    have = pnpm_entries(wt) or set()
+    held = len(want & have)
+    if held < SHARE * len(want):
+        problems.append(f"node_modules/.pnpm holds {held} of the main checkout's {len(want)} entries "
+                        f"(need {SHARE:.0%}); run the bootstrap ({c.params()['repo']['bootstrap']})")
+    for f in ENV_FILES:
+        if not os.path.isfile(os.path.join(wt, f)):
+            problems.append(f"missing {f}")
+    if not os.path.isdir(os.path.join(wt, GENERATED)):
+        problems.append(f"missing {GENERATED}: the Prisma client was not generated")
+    c.finish(problems, f"bootstrap ok: {held}/{len(want)} .pnpm entries, env files and Prisma client present")
+
+
+if __name__ == "__main__":
+    c.run(main)

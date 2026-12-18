@@ -1,0 +1,19 @@
+{
+  "task_id": "<task id>",
+  "plan": "<plan file path or PLN slug>",
+  "plan_sha256": "<sha256 of the plan text reviewed>",
+  "summary": "<three sentences at most>",
+  "findings": [
+    {
+      "id": "F-1",
+      "grade": "<blocking|should_fix|note>",
+      "kind": "<remaining_caller|unit_order|size|criteria_coverage|missing_veto|hidden_tradeoff|record_conflict|second_mechanism|missed_prior_art|ungrounded_claim|false_assumption|scope|other>",
+      "where": "<U2 / D-3 / A-1 / Architecture Fit / ...>",
+      "text": "<what is wrong and what would fix it>",
+      "evidence": ["<repo-relative path, qualified symbol, or trace result>"]
+    }
+  ],
+  "assumptions": [
+    {"id": "A-1", "claim": "<holds|false|unproven>", "evidence": "<symbol, file:line or trace result; for unproven, the finding or the task T-n.n that proves it>"}
+  ]
+}

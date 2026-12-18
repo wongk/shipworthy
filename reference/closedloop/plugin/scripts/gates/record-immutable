@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Plan gate: every approved record is still at the version recorded when it was approved."""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+APPROVAL = re.compile(r"^(DOC-\d+)@v(\d+)$")
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    approved = [m.groups() for ap in st["approvals"] for m in [APPROVAL.match(ap["what"])] if m]
+    if not approved:
+        c.finish([], "no approved records relied on")
+    import closedloop
+    cl = closedloop.Client()
+    problems = []
+    for slug, version in approved:
+        doc = cl.call("get-document", documentId=slug)
+        if doc.get("latestVersion") != int(version):
+            problems.append(f"{slug} was approved at v{version} and is now v{doc.get('latestVersion')}; "
+                            "an approved record is never edited: supersede it with a new record")
+        if doc.get("status") != "APPROVED":
+            problems.append(f"{slug} was approved and is now {doc.get('status')}")
+    c.finish(problems, f"{len(approved)} approved record(s) unchanged")
+
+
+if __name__ == "__main__":
+    c.run(main)

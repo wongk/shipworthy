@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Build gate: whitespace, Biome, typecheck, the repo's own push checks and the related unit tests all pass at
+the unit's HEAD.
+
+The repo's push checks are the `pnpm check:*` lines of `scripts/verify.ts --scope=push --list`, the checks its
+pre-push hook runs (under a minute): ISS-1 U3 passed every gate and was refused at push, after review, by a
+stale `check:source-gates` allowlist entry. One that also fails at the unit's base is pre-existing, not a problem.
+
+A related vitest command that fails is rerun with a JSON report, and its failing files are rerun at the unit's
+base (the worktree is checked out there and back). When every test failing at HEAD also fails at the base, the
+failure is pre-existing: reported, not a problem. A test that fails in the whole set and passes on a rerun of its
+file alone is flaky (a timeout under load): also reported, not a problem, unless the unit changed that file. A
+failure the base does not share, a file the base lacks, or a command whose failures cannot be named stays a problem.
+
+When config/params.json has repo.unit_database, related tests run only against the unit database at the
+branch's migrations: `prisma migrate status` reporting pending migrations (or no answer) is uncomputable.
+"""
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+TIMEOUT = 900
+TAIL = 20
+BIOME_EXT = (".ts", ".tsx", ".js", ".jsx", ".json")
+RELATED = os.path.join(c.SCRIPTS, "related-tests.py")
+PENDING = re.compile(r"have not yet been applied", re.I)
+
+
+def unit_ctx():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
+    if u is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
+    if not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    return a, u, u["worktree"], u["base"]
+
+
+def git(wt, *args, ok=(0,)):
+    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True, encoding="utf-8",
+                         errors="replace")
+    if out.returncode not in ok:
+        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
+    return out
+
+
+def dirty(wt):
+    lines = git(wt, "status", "--porcelain").stdout.splitlines()
+    if not lines:
+        return []
+    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
+            "evidence binds to commits: commit or discard them"]
+
+
+def tail(text):
+    return "\n".join("    " + line for line in text.rstrip().splitlines()[-TAIL:])
+
+
+def execute(cmd, wt, shell):
+    """(exit code or None on timeout, combined output); a timeout kills the command's whole process group."""
+    try:
+        p = subprocess.Popen(cmd, cwd=wt, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except FileNotFoundError as e:
+        raise c.Uncomputable(f"cannot run {cmd if shell else cmd[0]}: {e}")
+    try:
+        out, _ = p.communicate(timeout=TIMEOUT)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        code = None
+    return code, out.decode("utf-8", "replace")
+
+
+def check(label, cmd, wt, shell=False, output=None):
+    """Run one command from the worktree root; return a problem string, or None when it passed. Its whole output is
+    appended to the list `output` when one is given."""
+    code, out = execute(cmd, wt, shell)
+    if output is not None:
+        output.append(re.sub(r"\x1b\[[0-9;]*m", "", out))
+    shown = cmd if shell else " ".join(cmd)
+    if code is None:
+        return f"{label}: timed_out after {TIMEOUT}s: {shown}\n{tail(out)}"
+    if code == 0:
+        return None
+    return f"{label}: failed (exit {code}): {shown}\n{tail(out)}"
+
+
+VALUED = {"--config", "-c", "--project", "-t", "--testNamePattern", "--root", "--dir"}
+
+
+def vitest_parts(cmd):
+    """(argv before the test files, run dir relative to the worktree, test files) of a `vitest run` command,
+    or None when it is not one."""
+    try:
+        parts = shlex.split(cmd)
+    except ValueError:
+        return None
+    if "vitest" not in parts or "run" not in parts[parts.index("vitest"):]:
+        return None
+    start = parts.index("run", parts.index("vitest")) + 1
+    head, files, skip = parts[:start], [], False
+    for tok in parts[start:]:
+        if skip or tok.startswith("-"):
+            head.append(tok)
+            skip = not skip and tok in VALUED
+        else:
+            files.append(tok)
+    run_dir = parts[parts.index("-C") + 1] if "-C" in parts[:start] else "."
+    return head, run_dir, files
+
+
+def failing(head, run_dir, files, wt):
+    """{(file relative to the worktree, test full name)} failing when `head files` runs with a JSON report;
+    a file that fails with no failing test (a suite error) counts as (file, ''). None when no report."""
+    fd, report = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        execute(" ".join(shlex.quote(p) for p in [*head, *files, "--reporter=json", f"--outputFile={report}"]),
+                wt, True)
+        with open(report) as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    finally:
+        os.remove(report)
+    out, root = set(), os.path.realpath(wt)
+    for res in data.get("testResults") or []:
+        name = os.path.realpath(os.path.join(wt, run_dir, res.get("name") or ""))
+        rel = os.path.relpath(name, root)
+        bad = {(rel, t.get("fullName") or "") for t in res.get("assertionResults") or []
+               if t.get("status") == "failed"}
+        out |= bad or ({(rel, "")} if res.get("status") == "failed" else set())
+    return out
+
+
+def at_base(wt, base, fn):
+    """fn() with the worktree checked out at base, then back on the branch (or commit) it was on."""
+    back = git(wt, "symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1)).stdout.strip() or \
+        git(wt, "rev-parse", "HEAD").stdout.strip()
+    git(wt, "checkout", "-q", "--detach", base)
+    try:
+        return fn()
+    finally:
+        git(wt, "checkout", "-q", back)
+
+
+FAIL_LINE = re.compile(r"^\s*FAIL\s+(?:\|[^|\n]*\|\s+)?(\S+\.(?:test|spec)\.\w+)(?:\s+>\s+(.*\S))?\s*$", re.M)
+
+
+def excused(cmd, output, wt, base):
+    """(pre-existing failures, flaky failures) of a failed related-test command when those are all its failures;
+    else None. The base is judged on the failing files alone, so HEAD is too: a test that only times out beside the
+    whole set is not a regression (ISS-15 U1: 25 s of a 30 s limit, at the base as well)."""
+    parsed = vitest_parts(cmd)
+    if not parsed:
+        return None
+    head, run_dir, files = parsed
+    now = failing(head, run_dir, files, wt)
+    if now is None:
+        return None
+    # Nothing failed the second time: the first run's own output names what did.
+    seen = now or {(os.path.normpath(os.path.join(run_dir, f)), t) for f, t in FAIL_LINE.findall(output)}
+    if not seen:
+        return None
+    if now:
+        now = failing(head, run_dir, [os.path.relpath(p, os.path.normpath(run_dir)) for p in
+                                      sorted({f for f, _ in now})], wt)
+        if now is None:
+            return None
+    flaky = sorted(seen - now)
+    if any(git(wt, "diff", "--quiet", f"{base}...HEAD", "--", f, ok=(0, 1)).returncode for f, _ in flaky):
+        return None
+    if not now:
+        return [], flaky
+    shared = pre_existing(head, run_dir, now, wt, base)
+    return None if shared is None else (shared, flaky)
+
+
+def pre_existing(head, run_dir, now, wt, base):
+    """The failures `now` when the base fails every one of them too; else None."""
+    paths = sorted({f for f, _ in now})
+    on_base = [os.path.relpath(p, os.path.normpath(run_dir)) for p in paths
+               if git(wt, "cat-file", "-e", f"{base}:{p}", ok=(0, 1, 128)).returncode == 0]
+    if len(on_base) != len(paths):
+        return None
+    then = at_base(wt, base, lambda: failing(head, run_dir, on_base, wt))
+    return sorted(now) if then is not None and now <= then else None
+
+
+def related(wt, base):
+    try:
+        out = subprocess.run([sys.executable, RELATED, "select", "--base", base, "--json"], cwd=wt,
+                             capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise c.Uncomputable(f"related-tests.py select timed out after {TIMEOUT}s")
+    if out.returncode != 0:
+        raise c.Uncomputable(f"related-tests.py select failed: {(out.stderr or out.stdout).strip()[:300]}")
+    try:
+        plan = json.loads(out.stdout)
+        return [p["command"] for p in plan["commands"]], list(plan["unplaced"])
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        raise c.Uncomputable(f"related-tests.py select printed no usable plan: {e}")
+
+
+def schema_current(a, wt):
+    """Uncomputable unless the unit database has every migration of the branch, so integration tests never run
+    against a stale schema. Silent when params has no repo.unit_database."""
+    db = c.params()["repo"].get("unit_database")
+    if not db:
+        return
+    prisma_dir = os.path.join(wt, db["prisma_dir"])
+    fix = f"run `unit-run.py database --task-dir {a.task_dir} --unit {a.unit}`"
+    if not os.path.isdir(prisma_dir):
+        raise c.Uncomputable(f"no {db['prisma_dir']} in the worktree: cannot check the unit database's migrations")
+    code, out = execute(["pnpm", "exec", "prisma", "migrate", "status"], prisma_dir, False)
+    if code == 0:
+        return
+    if PENDING.search(out):
+        raise c.Uncomputable(f"the unit database has pending migrations; {fix}, then rerun:\n{tail(out)}")
+    raise c.Uncomputable(f"prisma migrate status: {'timed out' if code is None else f'exit {code}'}; "
+                         f"cannot tell whether the unit database is at the branch's migrations ({fix}):\n{tail(out)}")
+
+
+def push_checks(wt):
+    """[argv] of the repo's own fast push checks (`pnpm check:*` from scripts/verify.ts --scope=push --list)."""
+    if not os.path.isfile(os.path.join(wt, "scripts", "verify.ts")):
+        return []
+    code, out = execute(["node", "--import", "tsx/esm", "scripts/verify.ts", "--scope=push", "--list"], wt, False)
+    if code != 0:
+        raise c.Uncomputable(f"scripts/verify.ts --scope=push --list failed (exit {code})\n{tail(out)}")
+    return [shlex.split(line) for line in out.splitlines() if re.match(r"^pnpm check:[\w:-]+$", line.strip())]
+
+
+def main():
+    a, _, wt, base = unit_ctx()
+    problems = dirty(wt)
+    if problems:
+        c.finish(problems, "")
+    rng = f"{base}...HEAD"
+    ws = git(wt, "diff", "--check", rng, ok=(0, 1, 2))
+    if ws.returncode != 0:
+        if not ws.stdout.strip():
+            raise c.Uncomputable(f"git diff --check: {ws.stderr.strip()[:300]}")
+        problems.append(f"git diff --check: whitespace errors\n{tail(ws.stdout)}")
+
+    commands, unplaced = related(wt, base)
+    if commands:
+        # Before the slow checks, so a stale schema stops the gate before a typecheck it would throw away.
+        schema_current(a, wt)
+
+    changed = [p for p in git(wt, "diff", "--name-only", "--diff-filter=d", "-z", rng).stdout.split("\0") if p]
+    lintable = [p for p in changed if p.endswith(BIOME_EXT) and os.path.isfile(os.path.join(wt, p))]
+    if lintable:
+        problems.append(check("biome", ["npx", "biome", "check", "--no-errors-on-unmatched", *lintable], wt))
+    problems.append(check("typecheck", ["pnpm", "typecheck:affected"], wt))
+    repo_known = []
+    for cmd in push_checks(wt):
+        problem = check("repo push check", cmd, wt)
+        if problem and at_base(wt, base, lambda cmd=cmd: check("repo push check", cmd, wt)):
+            repo_known.append(" ".join(cmd))
+        else:
+            problems.append(problem)
+
+    known, flaky = [], []
+    for cmd in commands:
+        output = []
+        problem = check("related tests", cmd, wt, shell=True, output=output)
+        why = excused(cmd, output[0], wt, base) if problem and not problem.startswith("related tests: timed_out") \
+            else None
+        if why:
+            known += why[0]
+            flaky += why[1]
+        else:
+            problems.append(problem)
+    problems = [p for p in problems if p]
+    if unplaced and not problems:
+        # No vitest config could be chosen for these, so no command here can prove them; running whole lanes
+        # (`test:lanes --exec`) is the full-suite run the delivery loop never makes. A human runs or waives them.
+        raise c.Uncomputable(f"{len(unplaced)} related test file(s) have no runnable config: {', '.join(unplaced[:5])}")
+    if not problems:
+        # The selection passed on a clean tree at HEAD: record it, as the repo's push rule asks (`related-tests.py
+        # check` before any push). The release engineer's preflight reads that mark.
+        mark = subprocess.run([sys.executable, RELATED, "mark"], cwd=wt, capture_output=True, text=True)
+        if mark.returncode != 0:
+            raise c.Uncomputable(f"related-tests.py mark failed: {(mark.stderr or mark.stdout).strip()[:300]}")
+    if repo_known:
+        known = known + [(f"repo push check {c_}", None) for c_ in repo_known]
+    note = "".join(f"; {len(found)} failure(s) {what}: " + "; ".join(f"{f} > {t}" if t else f for f, t in found)
+                   for what, found in ((f"pre-existing at base {base[:12]}", known),
+                                       ("flaky (passed on a rerun)", flaky)) if found)
+    c.finish(problems, f"quality ok: {len(lintable)} linted, typecheck, {len(commands)} related test command(s)"
+             + note)
+
+
+if __name__ == "__main__":
+    c.run(main)

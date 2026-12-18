@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Plan gate: structure, unit metadata, criteria coverage, decisions, cited paths and records."""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import plan as P  # noqa: E402
+from schemas import bad_path  # noqa: E402
+
+
+def exists(repo_root, path):
+    """In the checkout, or on the remote default branch the planner plans against: a re-plan cites files that earlier
+    units merged, which the operator's checkout lacks until they pull (ISS-1: U2's files after its merge)."""
+    if os.path.exists(os.path.join(repo_root, path)):
+        return True
+    import subprocess
+    for ref in ("origin/HEAD", "origin/main"):
+        if subprocess.run(["git", "-C", repo_root, "cat-file", "-e", f"{ref}:{path}"],
+                          capture_output=True).returncode == 0:
+            return True
+    return False
+
+
+def check(text, repo_root, hard_limit, record_status):
+    problems = []
+    secs = [t for t, _ in P.sections(text)]
+    if not secs or secs[0] != "Outline":
+        problems.append("the first section is not ## Outline")
+    fields = P.outline_fields(P.section(text, "Outline") or [])
+    for f in P.OUTLINE_FIELDS:
+        if not fields.get(f, "").strip():
+            problems.append(f"outline: missing **{f}:**")
+
+    acs = P.criteria(text)
+    if not acs:
+        problems.append("no acceptance criteria rows")
+    units = P.units(text)
+    if not units:
+        problems.append("no units (### U<n>: under ## Tasks)")
+    ids = [u["id"] for u in units]
+    covered = set()
+    for u in units:
+        for field in ("Scope", "Criteria", "Depends on", "Size", "Introduces", "Callers checked"):
+            if field not in u["has"]:
+                problems.append(f"{u['id']}: missing **{field}:**")
+        if not u["scope"]:
+            problems.append(f"{u['id']}: empty scope")
+        for g in u["scope"]:
+            why = bad_path(g, glob=True)
+            if why:
+                problems.append(f"{u['id']}: scope {g!r} {why}")
+        if not u["criteria"]:
+            problems.append(f"{u['id']}: no criteria")
+        for a in u["criteria"]:
+            if a not in acs:
+                problems.append(f"{u['id']}: criterion {a} is not in the table")
+        covered.update(u["criteria"])
+        for d in u["depends_on"]:
+            if d not in ids:
+                problems.append(f"{u['id']}: depends on unknown {d}")
+            elif ids.index(d) > ids.index(u["id"]):
+                problems.append(f"{u['id']}: depends on {d}, which is ordered after it")
+        if u["size"] is None:
+            problems.append(f"{u['id']}: no size estimate")
+        elif u["size"] > hard_limit:
+            problems.append(f"{u['id']}: size {u['size']} exceeds the {hard_limit}-line hard limit")
+    for a in acs:
+        if a not in covered:
+            problems.append(f"criterion {a} is in no unit")
+
+    decs = set(P.decisions(text))
+    veto = set(P.D_ID.findall(fields.get("Decisions for veto", "")))
+    for d in sorted(decs - veto):
+        problems.append(f"{d} is not in the outline's veto list")
+    for d in sorted(veto - decs):
+        problems.append(f"outline lists {d}, which ## Decisions does not define")
+
+    assumed, malformed = P.assumptions(text)
+    for line in malformed:
+        problems.append(f"## Assumptions: {line[:80]!r} is not `- **A-n** (material|low): <claim>`")
+    ids = [x["id"] for x in assumed]
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"## Assumptions defines {dup} more than once")
+    material = {x["id"] for x in assumed if x["impact"] == "material"}
+    listed = set(P.A_ID.findall(fields.get("Assumptions for veto", "")))
+    for x in sorted(material - listed):
+        problems.append(f"{x} is material and not in the outline's **Assumptions for veto:**")
+    for x in sorted(listed - material):
+        problems.append(f"outline lists {x} for veto, which ## Assumptions does not define as material")
+
+    for path, is_new in P.fit_paths(text):
+        if not is_new and not exists(repo_root, path.rstrip("/*")):
+            problems.append(f"Architecture Fit: {path} does not exist and is not marked (new)")
+
+    relied = fields.get("Records relied on", "")
+    # "none" relies on nothing, whatever the line goes on to say ("none. ADR-1 was rejected", ISS-14).
+    relied = "" if re.match(r"\s*none\b", relied, re.I) else relied
+    # Each entry's id leads it; ids inside its parenthetical note are aliases ("DOC-1 (ADR-1, approved: ...)").
+    relied = re.sub(r"\([^)]*\)", "", relied)
+    for rec in sorted(set(P.RECORD_ID.findall(relied))):
+        status = record_status(rec)
+        if status != "APPROVED":
+            problems.append(f"record {rec} is {status}, not APPROVED")
+    return problems, len(units), len(acs)
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    text, _ = c.plan_text(st, a.task_dir)
+    hard = c.params()["budgets"]["pr_hard_lines"]
+
+    def record_status(rec):
+        if not rec.startswith("DOC-"):
+            return "a local draft"
+        import closedloop
+        return closedloop.Client().call("get-document", documentId=rec).get("status")
+
+    problems, n_units, n_acs = check(text, st["repo_root"], hard, record_status)
+    c.finish(problems, f"plan valid: {n_units} units, {n_acs} criteria")
+
+
+if __name__ == "__main__":
+    c.run(main)

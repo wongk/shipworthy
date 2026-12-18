@@ -1,0 +1,15 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id, the pull request>",
+  "role": "<orchestrator|requirements-analyst|planner|plan-critic|test-engineer|implementer|reviewer|security-reviewer|triage|pr-shepherd|release-engineer|ops-investigator|explorer>",
+  "track": "<fix|change|capability|operate>",
+  "goal": "<one sentence>",
+  "base_commit": "<sha>",
+  "acceptance_criteria": ["AC-1"],
+  "read_first": ["<repo-relative path>"],
+  "files_in_scope": ["<repo-relative glob>"],
+  "out_of_scope": ["<explicit exclusion>"],
+  "constraints": ["<approved record, convention or limit>"],
+  "output_skeleton": "<the literal skeleton this role fills in, e.g. skeletons/verdict.json>",
+  "plan_version": "<state.json plan.version the brief was written from, or null when none is recorded>"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "delivery",
+  "version": "0.1.0",
+  "description": "Agentic delivery system: roles, gates and state for planning and shipping work at scale. Reference adaptation for product-repo.",
+  "author": {"name": "Kris Wong"}
+}

@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Architecture gate: a workstream's architecture.md is a well-formed fit note or technical investigation, and
+agrees with verdict.json (references/architecture.md). An investigation is two files: architecture.md, the short
+document the human reads and approves, and evidence.md (triggers, mechanisms with where they live, coverage,
+assumptions), which the critic and the planners read. --task-dir is the workstream directory."""
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+HEADER = re.compile(r"^\*\*PRD:\*\*\s*(\S+)\s+v(\d+)\s*\|\s*\*\*Classification:\*\*\s*(\w+)\s*\|\s*"
+                    r"\*\*Base commit:\*\*\s*`?([0-9a-f]{7,40})`?", re.M)
+SECTIONS = {
+    "fit": ("Builds on", "Triggers checked", "Constraints on planning", "Assumptions"),
+    "investigation": ("Summary", "What exists today", "Recommended architecture", "Questions", "Risks and spikes"),
+}
+EVIDENCE_SECTIONS = ("Triggers checked", "Capabilities", "Mechanisms", "Integration with the platform",
+                     "Constraints on planning", "Requirements coverage", "Assumptions")
+LIMITS = {"fit": 80, "investigation": 150}
+# The approver reads the investigation in one sitting (operator, PRD-3: "I do not want to read a 10+ page
+# architecture document"). About three pages; each question fits on a screen.
+WORDS = 1800
+QUESTION_WORDS = 170
+MAX_QUESTIONS = 8
+SUMMARY_LINES = 8
+TRIGGER = re.compile(r"^- \*\*T(\d)\*\*\s+(yes|no)\s+—\s+(\S.*)$")
+ASSUMPTION = re.compile(r"^- \*\*(A-\d+)\*\*\s+\((material|minor)\):\s+\S")
+OPTION = re.compile(r"^- \*\*([A-Z]) — [^*]+:\*\*.*\*\*Cost:\*\*\s*\S")
+RECOMMEND = re.compile(r"^\*\*Recommendation:\*\*\s+([A-Z])\b")
+# Evidence: a repo path with an extension (optionally :line), or a backticked qualified symbol.
+CITE = re.compile(r"[\w\[\]().@-]+(?:/[\w\[\]().@-]+)+\.[A-Za-z]{1,5}(?::\d+)?|`[\w$]+(?:[.#:][\w$]+)+`")
+PATH_OR_LINE = re.compile(r"[\w\[\]().@-]+(?:/[\w\[\]().@-]+)+\.[A-Za-z]{1,5}|:\d+\b|\bL\d+\b")
+
+
+def sections(text):
+    """{## heading: [lines]} in order."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        m = re.match(r"^## (.+?)\s*$", line)
+        if m:
+            cur = m.group(1)
+            out[cur] = []
+        elif cur is not None:
+            out[cur].append(line)
+    return out
+
+
+def blocks(lines, prefix):
+    """[(id, [lines])] for each `### <prefix>-n: ...` block."""
+    out = []
+    for line in lines:
+        m = re.match(rf"^### ({prefix}-\d+):", line)
+        if m:
+            out.append((m.group(1), []))
+        elif out:
+            out[-1][1].append(line)
+    return out
+
+
+def words(lines):
+    return len(" ".join(lines).split())
+
+
+def check(text, verdict, evidence=None):
+    problems = []
+    m = HEADER.search(text)
+    if not m:
+        return ["no header line: **PRD:** <slug> v<n> | **Classification:** fit|investigation | **Base commit:** <sha>"]
+    prd, _, kind, base = m.groups()
+    if kind not in SECTIONS:
+        return [f"classification {kind!r} is neither fit nor investigation"]
+    errors, _ = validate("arch_verdict", verdict)
+    problems += [f"verdict.json: {e}" for e in errors]
+    if not errors:
+        if verdict["classification"] != kind:
+            problems.append(f"verdict.json classification {verdict['classification']} is not the document's {kind}")
+        if verdict["prd"] != prd:
+            problems.append(f"verdict.json prd {verdict['prd']} is not the document's {prd}")
+        if not (verdict["base_commit"].startswith(base) or base.startswith(verdict["base_commit"])):
+            problems.append(f"verdict.json base_commit {verdict['base_commit'][:12]} is not the document's {base[:12]}")
+        if verdict["status"] == "needs_decision" and not verdict["questions"]:
+            problems.append("verdict.json needs_decision with no question")
+        for q in verdict["questions"]:
+            if len(q["options"]) < 2:
+                problems.append(f"verdict question {q['id']}: fewer than two options")
+    n = len(text.splitlines())
+    if n > LIMITS[kind]:
+        problems.append(f"{kind} is {n} lines; limit {LIMITS[kind]}")
+    secs = sections(text)
+    problems += [f"no ## {s} section" for s in SECTIONS[kind] if s not in secs]
+    ev = secs
+    if kind == "investigation":
+        if evidence is None:
+            return problems + ["no evidence.md: an investigation's triggers, mechanisms and assumptions go there"]
+        ev = sections(evidence)
+        problems += [f"evidence.md: no ## {s} section" for s in EVIDENCE_SECTIONS if s not in ev]
+
+    found = {}
+    for line in ev.get("Triggers checked", []):
+        t = TRIGGER.match(line.strip())
+        if t:
+            found.setdefault(int(t.group(1)), []).append(t.group(2))
+    for i in range(1, 8):
+        if len(found.get(i, [])) != 1:
+            problems.append(f"T{i}: answer it once as `- **T{i}** yes|no — <reason>`")
+    yes = sorted(i for i, v in found.items() if v == ["yes"])
+    if kind == "fit" and yes:
+        problems.append(f"a fit note with trigger(s) {', '.join(f'T{i}' for i in yes)} holding: write an investigation")
+    if kind == "investigation" and len(found) == 7 and not yes:
+        problems.append("an investigation where no trigger holds: write a fit note")
+
+    ids = set()
+    alines = [x.strip() for x in ev.get("Assumptions", []) if x.strip()]
+    if not (len(alines) == 1 and alines[0].lstrip("- ").lower().startswith("none")):
+        for line in alines:
+            a = ASSUMPTION.match(line)
+            if a:
+                ids.add(a.group(1))
+            elif line.startswith("- "):
+                problems.append(f"assumption line is not `- **A-n** (material|minor): <claim>`: {line[:80]}")
+    if not errors and set(verdict["assumptions"]) != ids:
+        problems.append(f"verdict.json assumptions {sorted(verdict['assumptions'])} are not the document's {sorted(ids)}")
+
+    if kind == "fit":
+        built = [x.strip() for x in secs.get("Builds on", []) if x.strip().startswith("- ")]
+        if not built:
+            problems.append("## Builds on names no mechanism")
+        problems += [f"Builds on: no path or symbol cited: {x[:80]}" for x in built if not CITE.search(x)]
+        return problems
+
+    mechs = blocks(ev.get("Mechanisms", []), "M")
+    if not mechs:
+        problems.append("evidence.md: ## Mechanisms has no ### M-n: mechanism")
+    for mid, body in mechs:
+        where = [x for x in body if x.startswith("**Where:**")]
+        if not where or not CITE.search(where[0]):
+            problems.append(f"{mid}: **Where:** cites no path or qualified symbol")
+    qs = blocks(secs.get("Questions", []), "Q")
+    if yes and not qs:
+        problems.append("## Questions has no ### Q-n: question")
+    if len(qs) > MAX_QUESTIONS:
+        problems.append(f"{len(qs)} questions; at most {MAX_QUESTIONS}: keep the ones that decide the structure, "
+                        "and move functional choices to the analyst (evidence.md ## Constraints on planning)")
+    for qid, body in qs:
+        if words(body) > QUESTION_WORDS:
+            problems.append(f"{qid} is {words(body)} words; limit {QUESTION_WORDS}")
+        if not any(x.startswith("**Why it matters:**") for x in body):
+            problems.append(f"{qid}: no **Why it matters:**")
+        letters = [o.group(1) for o in (OPTION.match(x.strip()) for x in body) if o]
+        if len(letters) < 2:
+            problems.append(f"{qid}: fewer than two options of the form `- **A — <name>:** ... **Cost:** ...`")
+        rec = [r.group(1) for r in (RECOMMEND.match(x.strip()) for x in body) if r]
+        if len(rec) != 1:
+            problems.append(f"{qid}: one **Recommendation:** <letter>, because ...")
+        elif rec[0] not in letters:
+            problems.append(f"{qid}: recommends {rec[0]}, which is not one of its options")
+    summary = [x for x in secs.get("Summary", []) if x.strip()]
+    if len(summary) > SUMMARY_LINES:
+        problems.append(f"## Summary is {len(summary)} lines; limit {SUMMARY_LINES}")
+    w = len(text.split())
+    if w > WORDS:
+        problems.append(f"architecture.md is {w} words; limit {WORDS}: detail belongs in evidence.md or the plans")
+    hits = PATH_OR_LINE.findall(text.split("\n", 3)[-1])
+    if hits:
+        problems.append(f"architecture.md is for the approver: no paths or line numbers ({', '.join(hits[:3])}); "
+                        "they go in evidence.md")
+    return problems
+
+
+def main():
+    a = c.args()
+    path = os.path.join(a.task_dir, "architecture.md")
+    if not os.path.exists(path):
+        c.finish(["no architecture.md"], "")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    try:
+        with open(os.path.join(a.task_dir, "verdict.json")) as fh:
+            verdict = json.load(fh)
+    except FileNotFoundError:
+        c.finish(["no verdict.json"], "")
+    except ValueError as e:
+        c.finish([f"verdict.json is not JSON: {e}"], "")
+    evidence = None
+    if os.path.exists(os.path.join(a.task_dir, "evidence.md")):
+        with open(os.path.join(a.task_dir, "evidence.md"), encoding="utf-8") as fh:
+            evidence = fh.read()
+    m = HEADER.search(text)
+    c.finish(check(text, verdict, evidence), f"architecture ok: {m.group(3) if m else '?'}, {len(text.splitlines())} lines")
+
+
+if __name__ == "__main__":
+    c.run(main)

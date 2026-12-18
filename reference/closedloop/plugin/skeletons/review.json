@@ -1,0 +1,15 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "round": 1,
+  "commit": "<HEAD the review read>",
+  "base": "<unit base>",
+  "patch_id": "<git diff base...commit | git patch-id --stable>",
+  "cr_dir": "<the code-review run directory>",
+  "verdict": "<approve|changes_requested>",
+  "mode": "<full|delta|acceptance>",
+  "prior_commit": "<delta: the commit the archived full review covered; acceptance: HEAD, the commit it re-checks; full: null>",
+  "criteria": [{"id": "AC-1", "claim": "<met|not_met|not_applicable>", "evidence": "<what the reviewer checked>"}],
+  "assumptions": [{"id": "A-1", "claim": "<holds|false|unproven>", "evidence": "<the code or output that settles it>"}],
+  "findings": [{"id": "F-1", "severity": "<blocking|high|medium|low>", "file": "<path>", "line": 0, "text": "<defect and its consequence>", "source": "<code-review finding id | acceptance | reviewer>"}]
+}

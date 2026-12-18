@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Review gate: the review covers the unit's current commit, all of it, read from the unit worktree.
+
+A `full` review (`mode: full`) passes when units/<unit>/review.json exists and is valid; its `commit` is
+the worktree HEAD; its `patch_id` equals `git diff <base>...HEAD | git patch-id --stable`; its `cr_dir`
+(relative paths resolve against the worktree) exists, holds the code-review findings output
+(`review_result.json`, or a fallback `findings_verified.json`, `findings_validated.json`, `hygiene.json`),
+and `validate-phase.py coverage <cr_dir>` reports no uncovered partition; and `cr_dir/scope.json`
+`review_root` resolves to the worktree and `review_root_sha` is HEAD.
+
+A `delta` review (`mode: delta`, the review of a polish commit) runs no code-review fleet of its own. It
+passes when its `commit` is HEAD and its `patch_id` is the diff's, as above; its `prior_commit` is an
+ancestor of HEAD; and an archived review of the unit (`review-r<n>.json`) is a `full` review of exactly
+`prior_commit` that passes every full-review check at `prior_commit`, whose `cr_dir` the delta names as its
+own. A delta never chains to another delta: the interdiff it read sits on a fully reviewed commit.
+
+A review **carried over a rebase** (`carried_from`, `carried_base`: unit-run.py writes it when a rebase left the
+change identical) passes when its `commit` is HEAD and its `patch_id` the diff's, `carried_from` is a commit, and
+the change `carried_base...carried_from` equals `base...HEAD` line for line (patches.change_id: no context, no
+line numbers). The review it carries passed this gate at `carried_from` before the rebase.
+
+An `acceptance` re-check (`mode: acceptance`, a unit back from rework whose HEAD is still the reviewed commit:
+only evidence changed) re-judges the criteria and runs no code-review fleet. It passes when its `commit` is HEAD
+and its `patch_id` the diff's; its `prior_commit` is that same commit; and an archived `full` review of exactly
+that commit (so of the same patch) passes every full-review check, with the same `cr_dir`.
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import _common as c  # noqa: E402
+from schemas import validate  # noqa: E402
+
+VALIDATE_PHASE = os.path.join(os.path.dirname(HERE), "validate-phase.py")
+FINDINGS_FILES = ("review_result.json", "findings_verified.json", "findings_validated.json", "hygiene.json")
+
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def git(wt, *argv, stdin=None):
+    p = subprocess.run(["git", "-C", wt, *argv], capture_output=True, input=stdin)
+    if p.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(argv)}: {p.stderr.decode(errors='replace').strip()[:300]}")
+    return p.stdout
+
+
+def patch_id(wt, base, commit):
+    diff = git(wt, "diff", "--no-color", "--no-ext-diff", f"{base}...{commit}")
+    if not diff.strip():
+        raise c.Uncomputable(f"empty diff {base[:12]}...{commit[:12]}: nothing to review")
+    out = git(wt, "patch-id", "--stable", stdin=diff).decode().split()
+    if not out:
+        raise c.Uncomputable("git patch-id produced no id")
+    return out[0]
+
+
+def same_sha(a, b):
+    a, b = (a or "").lower(), (b or "").lower()
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def is_ancestor(wt, a, b):
+    p = subprocess.run(["git", "-C", wt, "merge-base", "--is-ancestor", a, b], capture_output=True)
+    if p.returncode not in (0, 1):
+        raise c.Uncomputable(f"git merge-base --is-ancestor {a[:12]} {b[:12]}: "
+                             f"{p.stderr.decode(errors='replace').strip()[:300]}")
+    return p.returncode == 0
+
+
+def read_review(path):
+    """(review, None) or (None, why)."""
+    name = os.path.basename(path)
+    try:
+        with open(path) as fh:
+            review = json.load(fh)
+    except ValueError as e:
+        return None, f"{name} is not JSON: {e}"
+    errors, _ = validate("review", review)
+    if errors:
+        return None, "; ".join(f"{name} invalid: {e}" for e in errors[:5])
+    return review, None
+
+
+def cr_dir_of(wt, review):
+    cr = review["cr_dir"]
+    return cr if os.path.isabs(cr) else os.path.join(wt, cr)
+
+
+def full_problems(wt, base, review, commit, label):
+    """Problems with a full review as the record of `commit`, its code-review run included."""
+    problems = []
+    if not same_sha(review["commit"], commit):
+        problems.append(f"{label} reviewed {review['commit'][:12]}, not {commit[:12]}: review the current commit")
+    pid = patch_id(wt, base, commit)
+    if review["patch_id"] != pid:
+        problems.append(f"{label} patch_id {review['patch_id'][:12]} is not the diff's {pid[:12]}")
+
+    cr = cr_dir_of(wt, review)
+    if not os.path.isdir(cr):
+        return problems + [f"{label} cr_dir {cr} does not exist"]
+    if not any(os.path.exists(os.path.join(cr, f)) for f in FINDINGS_FILES):
+        problems.append(f"{label} cr_dir {cr} holds no findings file ({', '.join(FINDINGS_FILES)})")
+    cov = subprocess.run([sys.executable, VALIDATE_PHASE, "coverage", cr], capture_output=True, text=True)
+    if cov.returncode == 1:
+        lines = [ln for ln in (cov.stdout + cov.stderr).splitlines() if ln.strip() and not ln.startswith("NOTE")]
+        problems.extend(lines or ["validate-phase coverage reports an uncovered partition"])
+    elif cov.returncode != 0:
+        raise c.Uncomputable(f"validate-phase coverage exited {cov.returncode}: {cov.stderr.strip()[:300]}")
+
+    scope_path = os.path.join(cr, "scope.json")
+    if not os.path.exists(scope_path):
+        problems.append(f"no scope.json in {cr}: which tree the review read is unproven")
+    else:
+        with open(scope_path) as fh:
+            scope = json.load(fh)
+        root = scope.get("review_root") or ""
+        if not root or os.path.realpath(root) != os.path.realpath(wt):
+            problems.append(f"scope.json review_root {root!r} is not the unit worktree {wt}")
+        if not same_sha(scope.get("review_root_sha"), commit):
+            problems.append(f"scope.json review_root_sha {scope.get('review_root_sha')!r} is not {commit[:12]}")
+    return problems
+
+
+def acceptance_problems(wt, base, units_dir, review, head):
+    """Problems with an acceptance re-check as the record of HEAD: it reviewed no new code, so it rests on an
+    archived full review of the very commit (and patch) it re-checks."""
+    if not same_sha(review["prior_commit"], review["commit"]):
+        return [f"acceptance review.json prior_commit {(review['prior_commit'] or 'null')[:12]} is not its commit "
+                f"{review['commit'][:12]}: an acceptance re-check covers only an unchanged commit; new code gets a "
+                "full (or, on a polish, delta) review"]
+    return delta_problems(wt, base, units_dir, review, head)
+
+
+def delta_problems(wt, base, units_dir, review, head):
+    """Problems with a delta (or acceptance) review as the record of HEAD: its own binding, then the full review it
+    rests on."""
+    kind = review["mode"]
+    problems = []
+    if not same_sha(review["commit"], head):
+        problems.append(f"review.json reviewed {review['commit'][:12]}, HEAD is {head[:12]}: review the current commit")
+    pid = patch_id(wt, base, head)
+    if review["patch_id"] != pid:
+        problems.append(f"review.json patch_id {review['patch_id'][:12]} is not the diff's {pid[:12]}")
+    prior = review["prior_commit"]
+    if not prior:
+        return problems + ["delta review.json has no prior_commit: a delta reviews the interdiff from a full review"]
+    if not is_commit(wt, prior):
+        return problems + [f"{kind} prior_commit {prior[:12]} is not a commit in the worktree"]
+    if not is_ancestor(wt, prior, head):
+        return problems + [f"{kind} prior_commit {prior[:12]} is not an ancestor of HEAD {head[:12]}: "
+                           "the interdiff it reviewed is not what HEAD adds"]
+    archived, unreadable = [], []
+    for path in sorted(glob.glob(os.path.join(units_dir, "review-r*.json"))):
+        doc, why = read_review(path)
+        if why:
+            unreadable.append(why)
+        elif same_sha(doc["commit"], prior):
+            archived.append((os.path.basename(path), doc))
+    fulls = [(n, d) for n, d in archived if d["mode"] == "full"]
+    if not fulls:
+        if archived:
+            return problems + [f"{archived[0][0]} reviews prior_commit {prior[:12]} as {an(archived[0][1]['mode'])}: "
+                               f"{an(kind)} must rest on a full review"]
+        return problems + [f"no full review of prior_commit {prior[:12]} is archived as review-r<n>.json"
+                           + (f" ({unreadable[0]})" if unreadable else "")]
+    why = []
+    for name, doc in fulls:
+        why = full_problems(wt, base, doc, prior, name)
+        if not why and os.path.realpath(cr_dir_of(wt, doc)) != os.path.realpath(cr_dir_of(wt, review)):
+            why = [f"{kind} review.json cr_dir {review['cr_dir']!r} is not {name}'s {doc['cr_dir']!r}"]
+        if not why:
+            return problems
+    return problems + why
+
+
+def an(word):
+    return ("an " if word[:1] in "aeiou" else "a ") + word
+
+
+def is_commit(wt, sha):
+    p = subprocess.run(["git", "-C", wt, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True)
+    return p.returncode == 0
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit = unit_of(st, a.unit)
+    wt, base = unit.get("worktree"), unit.get("base")
+    if not wt or not os.path.isdir(wt):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk ({wt})")
+    if not base:
+        raise c.Uncomputable(f"unit {a.unit} has no base commit")
+    head = git(wt, "rev-parse", "HEAD").decode().strip()
+
+    units_dir = os.path.join(a.task_dir, "units", a.unit)
+    path = os.path.join(units_dir, "review.json")
+    if not os.path.exists(path):
+        c.finish(["no review.json: the reviewer has not run"], "")
+    review, why = read_review(path)
+    if why:
+        c.finish(why.split("; "), "")
+
+    if review.get("carried_from"):
+        import patches
+        problems = []
+        if not same_sha(review["commit"], head):
+            problems.append(f"review.json reviewed {review['commit'][:12]}, HEAD is {head[:12]}: review the current commit")
+        if review["patch_id"] != patch_id(wt, base, head):
+            problems.append("review.json patch_id is not the diff's")
+        if not is_commit(wt, review["carried_from"]) or not review.get("carried_base"):
+            problems.append(f"the carried review's commit {review['carried_from'][:12]} is not in the repository")
+        elif not patches.same_change(wt, review["carried_base"], review["carried_from"], base, head):
+            problems.append("the rebase changed the change: it is not the one reviewed; review it")
+        c.finish(problems, f"review of {review['carried_from'][:12]} carries over the rebase to {head[:12]}: "
+                           "the same change, line for line")
+    if review["mode"] == "acceptance":
+        problems = acceptance_problems(wt, base, units_dir, review, head)
+        c.finish(problems, f"acceptance re-check covers {head[:12]}, unchanged since its full review")
+    if review["mode"] == "delta":
+        problems = delta_problems(wt, base, units_dir, review, head)
+        c.finish(problems, f"delta review covers {head[:12]} over full review of {(review['prior_commit'] or '')[:12]}")
+    problems = full_problems(wt, base, review, head, "review.json")
+    c.finish(problems, f"review covers {head[:12]}, patch {patch_id(wt, base, head)[:12]}")
+
+
+if __name__ == "__main__":
+    c.run(main)

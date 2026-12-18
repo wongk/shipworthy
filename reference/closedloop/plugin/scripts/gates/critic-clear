@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Plan gate: the critic reviewed this exact plan text, left no blocking finding, and ruled on every assumption.
+
+Each `- **A-n** (material|low)` line of the plan's ## Assumptions needs exactly one ruling in findings.json's
+`assumptions`, with evidence that is not empty or a bare path: `holds`; `false`, with a blocking finding that names
+its id; or `unproven`, which for a material assumption also needs a finding that names it or evidence naming the
+task that proves it (T-n.n). ISS-15's plan recorded three material assumptions and nothing read them.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import plan as P  # noqa: E402
+from schemas import validate  # noqa: E402
+
+TASK_ID = re.compile(r"\bT-\d+\.\d+\b")
+
+
+def assumption_problems(assumed, doc):
+    rulings = {}
+    for r in doc.get("assumptions") or []:
+        rulings.setdefault(r["id"], []).append(r)
+    problems = []
+    for a in assumed:
+        aid, got = a["id"], rulings.pop(a["id"], [])
+        if len(got) != 1:
+            problems.append(f"{aid}: {len(got)} rulings in findings.json, expected one: the critic rules on every "
+                            "assumption the plan records")
+            continue
+        claim, ev = got[0]["claim"], got[0]["evidence"].strip()
+        if not ev or c.bare_path(ev):
+            problems.append(f"{aid}: ruled {claim} without evidence; name a symbol, a file:line or a trace result")
+        flagged = [f for f in doc["findings"] if c.names(f, aid)]
+        if claim == "false" and not any(f["grade"] == "blocking" for f in flagged):
+            problems.append(f"{aid}: ruled false, and no blocking finding names it")
+        if claim == "unproven" and a["impact"] == "material" and not flagged and not TASK_ID.search(ev):
+            problems.append(f"{aid}: material and ruled unproven, with no finding and no task (T-n.n) that proves it")
+    for extra in sorted(rulings):
+        problems.append(f"findings.json rules on {extra}, which the plan's ## Assumptions does not define")
+    return problems
+
+
+def bookkeeping_only(task_dir, reviewed_sha, text):
+    """The text the critic reviewed (critic/reviewed-plan.md, kept by plan-run.py critic) differs from `text` only
+    in record bookkeeping (plan.bookkeeping_form)."""
+    path = os.path.join(task_dir, "critic", "reviewed-plan.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            reviewed = fh.read()
+    except FileNotFoundError:
+        return False
+    if hashlib.sha256(reviewed.encode()).hexdigest() != reviewed_sha:
+        return False
+    return P.bookkeeping_form(reviewed) == P.bookkeeping_form(text)
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    text, sha = c.plan_text(st, a.task_dir)
+    path = os.path.join(a.task_dir, "critic", "findings.json")
+    if not os.path.exists(path):
+        c.finish(["no critic/findings.json: the plan critic has not run"], "")
+    with open(path) as fh:
+        doc = json.load(fh)
+    errors, _ = validate("findings", doc)
+    if errors:
+        raise c.Uncomputable("findings.json invalid: " + "; ".join(errors[:3]))
+    problems = []
+    note = ""
+    if doc["plan_sha256"] != sha:
+        if bookkeeping_only(a.task_dir, doc["plan_sha256"], text):
+            note = "; the plan changed since review only in record bookkeeping"
+            sha = doc["plan_sha256"]  # the review holds for this text
+        else:
+            problems.append("the critic reviewed a different plan text; run the critic on the current plan")
+    for f in doc["findings"]:
+        if f["grade"] == "blocking":
+            problems.append(f"blocking {f['id']} ({f['kind']}, {f['where']}): {f['text'][:200]}")
+    assumed, _ = P.assumptions(text)
+    if doc["plan_sha256"] == sha:
+        problems += assumption_problems(assumed, doc)
+    grades = {g: sum(1 for f in doc["findings"] if f["grade"] == g) for g in ("should_fix", "note")}
+    c.finish(problems, f"critic clear: {grades['should_fix']} should-fix, {grades['note']} notes, "
+                       f"{len(assumed)} assumption(s) ruled on{note}")
+
+
+if __name__ == "__main__":
+    c.run(main)

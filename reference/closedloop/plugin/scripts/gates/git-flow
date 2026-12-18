@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Merge gate: the unit's branch and pull request follow the git flow.
+
+The unit is stacked when one of its `depends_on` units has not merged (status other than merged or
+reconciled): its parent is that unit. It fails on each of these:
+
+- unstacked, the branch carries commits of another unit's unmerged branch (cut from the wrong branch); main
+  moving on is not a failure: a squash merge never leaves main an ancestor of the branch, and staleness shows
+  up as a merge conflict, which the poller reports. Stacked, the branch is not on the head of its parent's
+  branch (origin/<parent branch>, after a fetch): the stack must be rebased (`gh stack rebase`);
+- a stacked PR is not registered with gh-stack: GitHub's `PullRequest.stack` (what `gh stack link` writes)
+  must hold the parent's PR directly below this one;
+- there is a merge commit on the branch (between that base and HEAD);
+- another unit shares its branch or its PR;
+- the PR's base disagrees with `depends_on`: stacked on an unmerged dependency it must be the parent's
+  branch; with no dependency, or once the dependency has merged, the default branch. Its head must be the
+  unit's branch.
+
+More than one unmerged dependency fails: a stack has one parent. Uncomputable: no worktree, branch or PR, a
+parent with no branch or PR, a failed fetch, or a GitHub read that fails (the stack field included).
+The gh binary is $DELIVERY_GH, default `gh`.
+"""
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import _common as c  # noqa: E402
+import github  # noqa: E402  (scripts/, on the path through _common)
+
+MERGED = ("merged", "reconciled")
+GONE = ("abandoned", "superseded")
+PR_QUERY = """query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number baseRefName headRefName state%s
+    }
+  }
+}"""
+STACK_FIELDS = """
+      stack { number entries(first: 100) { pageInfo { hasNextPage } nodes { position pullRequest { number } } } }"""
+
+
+def git(wt, *argv, check=True):
+    p = subprocess.run(["git", "-C", wt, *argv], capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise c.Uncomputable(f"git {' '.join(argv)}: {p.stderr.strip()[:300]}")
+    return p
+
+
+def ancestor(wt, a, b):
+    code = git(wt, "merge-base", "--is-ancestor", a, b, check=False).returncode
+    if code not in (0, 1):
+        raise c.Uncomputable(f"git merge-base --is-ancestor {a} {b} exited {code}")
+    return code == 0
+
+
+def pr_key(pr):
+    """A comparable identity for a unit's `pr`: (owner, repo, number) from a URL, else (None, None, number)."""
+    m = github.PR_URL.match((pr or "").strip())
+    if m:
+        return m.group(1).lower(), m.group(2).lower(), int(m.group(3))
+    n = github.pr_number(pr)
+    return (None, None, n) if n is not None else (None, None, (pr or "").strip())
+
+
+def same_pr(a, b):
+    ka, kb = pr_key(a), pr_key(b)
+    if ka[0] and kb[0]:
+        return ka == kb
+    return ka[2] == kb[2]
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    units = st["units"]
+    unit = next((u for u in units if u["id"] == a.unit), None) if a.unit else None
+    if unit is None:
+        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
+    wt, branch, pr = unit.get("worktree"), unit.get("branch"), unit.get("pr")
+    if not wt or not os.path.isdir(wt):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk ({wt})")
+    if not branch:
+        raise c.Uncomputable(f"unit {a.unit} has no branch")
+    if not pr:
+        raise c.Uncomputable(f"unit {a.unit} has no pr")
+    default = c.params()["repo"]["default_branch"]
+    problems = []
+
+    by_id = {u["id"]: u for u in units}
+    unmerged = [by_id[d] for d in unit.get("depends_on") or [] if d in by_id and by_id[d]["status"] not in MERGED]
+    if len(unmerged) > 1:
+        problems.append(f"stacked on {len(unmerged)} unmerged dependencies "
+                        f"({', '.join(u['id'] for u in unmerged)}): a stack has one parent")
+    parent = unmerged[0] if len(unmerged) == 1 else None
+    if parent and not parent.get("branch"):
+        raise c.Uncomputable(f"unit {a.unit} is stacked on {parent['id']}, which has no branch")
+    if parent and not parent.get("pr"):
+        raise c.Uncomputable(f"unit {a.unit} is stacked on {parent['id']}, which has no pr")
+    base_branch = parent["branch"] if parent else default
+
+    for other in units:
+        if other["id"] == unit["id"] or other["status"] in GONE:
+            continue
+        if other.get("branch") == branch:
+            problems.append(f"unit {other['id']} is on the same branch {branch}: one unit, one branch")
+        if other.get("pr") and same_pr(other["pr"], pr):
+            problems.append(f"unit {other['id']} has the same PR {pr}: one unit, one PR")
+
+    git(wt, "fetch", "-q", "origin", f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}")
+    base_ref = f"origin/{base_branch}"
+    tip = git(wt, "rev-parse", base_ref).stdout.strip()
+    if parent and not ancestor(wt, base_ref, "HEAD"):
+        problems.append(f"branch {branch} is not based on the head of {parent['id']}'s branch {base_branch} "
+                        f"({tip[:12]}): rebase the stack onto it")
+    if not parent:
+        mine = set(git(wt, "rev-list", "HEAD", f"^{base_ref}").stdout.split())
+        for other in units:
+            ob = other.get("branch")
+            if other["id"] == unit["id"] or other["status"] in GONE or not ob or ob == branch:
+                continue
+            fetched = git(wt, "fetch", "-q", "origin", f"+refs/heads/{ob}:refs/remotes/origin/{ob}", check=False)
+            if fetched.returncode != 0:
+                continue  # a branch not pushed yet cannot have been merged into this one
+            theirs = set(git(wt, "rev-list", f"origin/{ob}", f"^{base_ref}").stdout.split())
+            if mine & theirs:
+                problems.append(f"branch {branch} carries {len(mine & theirs)} commit(s) of unit {other['id']}'s "
+                                f"unmerged branch {ob}: cut it from {base_ref}, or stack it on {other['id']}")
+    merges = git(wt, "rev-list", "--merges", f"{base_ref}..HEAD").stdout.split()
+    if merges:
+        problems.append(f"{len(merges)} merge commit(s) on branch {branch} ({', '.join(m[:12] for m in merges[:3])}): "
+                        "rebase instead of merging")
+
+    try:
+        owner, repo, number = github.pr_ref(pr, wt)
+        data = github.graphql(PR_QUERY % (STACK_FIELDS if parent else ""), wt, owner=owner, repo=repo, number=number)
+        pull = (data.get("repository") or {}).get("pullRequest")
+        if not pull:
+            raise c.Uncomputable(f"no pull request {owner}/{repo}#{number} visible")
+        base_name, head_name = pull["baseRefName"], pull["headRefName"]
+    except github.GhError as e:
+        raise c.Uncomputable(str(e))
+    except (KeyError, TypeError) as e:
+        raise c.Uncomputable(f"unexpected pullRequest shape ({type(e).__name__}: {e})")
+    if head_name != branch:
+        problems.append(f"PR #{number} head is {head_name}, the unit's branch is {branch}")
+    if base_name != base_branch:
+        why = (f"stacked on unmerged {parent['id']}, so its base is {base_branch}" if parent else
+               f"its dependencies have merged, so its base is {default}" if unit.get("depends_on") else
+               f"it depends on nothing, so its base is {default}")
+        problems.append(f"PR #{number} base is {base_name}, but {why}")
+
+    if parent:
+        parent_number = pr_key(parent["pr"])[2]
+        stack = pull.get("stack")
+        if stack is None:
+            problems.append(f"PR #{number} is stacked on #{parent_number} ({parent['id']}) but is not registered with "
+                            f"gh-stack: gh stack link {parent_number} {number}")
+        else:
+            try:
+                entries = stack["entries"]
+                if entries["pageInfo"]["hasNextPage"]:
+                    raise c.Uncomputable(f"stack #{stack['number']} has more than 100 entries")
+                pos = {e["pullRequest"]["number"]: e["position"] for e in entries["nodes"] if e.get("pullRequest")}
+            except (KeyError, TypeError) as e:
+                raise c.Uncomputable(f"unexpected stack shape ({type(e).__name__}: {e})")
+            if number not in pos or pos.get(parent_number) != pos[number] - 1:
+                problems.append(f"gh-stack stack #{stack['number']} does not hold #{parent_number} ({parent['id']}) "
+                                f"directly below #{number}: gh stack link {parent_number} {number}")
+
+    shape = f"stacked on {parent['id']} ({base_branch})" if parent else f"on {base_ref}"
+    c.finish(problems, f"branch {branch} and PR #{number} {shape}, no merge commits, one unit per branch and PR")
+
+
+if __name__ == "__main__":
+    c.run(main)
