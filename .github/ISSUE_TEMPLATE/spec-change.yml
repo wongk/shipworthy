@@ -1,0 +1,33 @@
+name: Specification change
+description: Propose a change to the specification, with the failure it fixes and the evidence for it.
+labels: ["spec"]
+body:
+  - type: input
+    id: section
+    attributes:
+      label: Section
+      description: The specification section that changes.
+      placeholder: Lifecycle stages and gates
+    validations:
+      required: true
+  - type: textarea
+    id: failure
+    attributes:
+      label: The failure
+      description: What goes wrong when a team follows the specification as written.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: The evidence
+      description: Run history, a measured result, or a concrete scenario.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: The proposed change
+      description: What the section should say instead.
+    validations:
+      required: true

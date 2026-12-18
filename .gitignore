@@ -1,0 +1,18 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local agent settings
+.claude/settings.local.json
+
+# Secrets
+.env
+.env.*
+
+# Language caches from reference code
+__pycache__/
+*.pyc
+node_modules/
