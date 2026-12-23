@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Merge gate: nothing the unit depends on changed on its base since the review, or it was re-reviewed.
+
+Revision 5.1's Merge exit: "no change since review in the patch or in what it depends on, or re-review done".
+review-coverage binds the review to HEAD's verbatim patch; this gate covers the base. It fetches the branch the
+pull request merges into (origin/<repo.default_branch>, or origin/<parent branch> for a unit stacked on an unmerged
+dependency) and passes when no file changed there since the base the review read (review.json `base`) is one the
+unit depends on: the files its change touches, the files those import by a relative path (resolved at HEAD), the
+brief's `read_first`, and the review's `depends_on` (scripts/patches.py dependencies). A dependency that changed
+fails, naming the files: rebase the unit, whose build gates then run on the new base. A base that moved only elsewhere passes; the merge queue
+tests the merged result and ci-green confirms it.
+
+Once the pull request has merged (the unit's `merge_commit`, else `gh pr view --json state,mergeCommit`), the base
+it merged onto is the merge commit's first parent: what the target branch held, the queue's earlier entries
+included, when this change landed. Before that it is the fetched branch tip.
+
+Runs at merge, and before the PR watch labels a pull request ready to queue (watch.py, `config/gates.json`
+`ready`), so the human is never told to queue a unit whose review is stale. A missing review, worktree or base,
+or a fetch that fails, is uncomputable.
+"""
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import stacking  # noqa: E402
+import patches  # noqa: E402
+
+GH = os.environ.get("DELIVERY_GH", "gh")
+
+
+def read(task_dir, uid, name):
+    try:
+        with open(os.path.join(task_dir, "units", uid, name)) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+    except ValueError as e:
+        raise c.Uncomputable(f"{name} is not JSON: {e}")
+
+
+def merged_onto(unit, wt):
+    """The first parent of the unit's merge commit when its PR has merged, else None."""
+    mc = unit.get("merge_commit")
+    if not mc and unit.get("pr"):
+        try:
+            p = subprocess.run([GH, "pr", "view", str(unit["pr"]), "--json", "state,mergeCommit"], cwd=wt,
+                               capture_output=True, text=True, timeout=120)
+            view = json.loads(p.stdout) if p.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            raise c.Uncomputable(f"gh pr view {unit['pr']}: {e}")
+        if p.returncode != 0:
+            raise c.Uncomputable(f"gh pr view {unit['pr']}: {(p.stderr or p.stdout).strip()[:300]}")
+        if view.get("state") == "MERGED":
+            mc = (view.get("mergeCommit") or {}).get("oid")
+    if not mc:
+        return None
+    return c.git(wt, "rev-parse", f"{mc}^1").strip()
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    if not a.unit:
+        raise c.Uncomputable("no --unit given")
+    unit = c.unit_of(st, a.unit)
+    wt = unit.get("worktree")
+    if not wt or not os.path.isdir(wt):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk ({wt})")
+    review = read(a.task_dir, a.unit, "review.json")
+    if review is None:
+        raise c.Uncomputable("no review.json: nothing reviewed to be stale")
+    reviewed_base = review.get("base")
+    if not reviewed_base:
+        raise c.Uncomputable("review.json records no base")
+    brief = read(a.task_dir, a.unit, "brief.json") or {}
+    branch = stacking.stacked_target(st, unit, c.params()["repo"]["default_branch"])
+    c.git(wt, "fetch", "-q", "origin", branch)
+    onto = merged_onto(unit, wt)
+    target = onto or c.git(wt, "rev-parse", f"origin/{branch}").strip()
+    where = f"the base the unit merged onto ({target[:12]})" if onto else f"origin/{branch}"
+    head = c.git(wt, "rev-parse", "HEAD").strip()
+    try:
+        deps = patches.dependencies(wt, reviewed_base, head,
+                                    list(brief.get("read_first") or []) + list(review.get("depends_on") or []))
+        moved = patches.drift(wt, reviewed_base, target, deps)
+    except RuntimeError as e:
+        raise c.Uncomputable(str(e))
+    problems = []
+    if moved:
+        problems.append(f"{where} changed {len(moved)} file(s) the unit depends on since the review read "
+                        f"{reviewed_base[:12]}: {', '.join(moved[:10])}{' ...' if len(moved) > 10 else ''}")
+        problems.append("rebase the unit onto its base and run its build gates and reviewer again before it merges")
+    c.finish(problems, f"no dependency of the unit ({len(deps)} file(s)) changed on {where} since the "
+                       f"reviewed base {reviewed_base[:12]}")
+
+
+if __name__ == "__main__":
+    c.run(main)

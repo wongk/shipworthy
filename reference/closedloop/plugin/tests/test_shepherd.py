@@ -108,6 +108,16 @@ class Evidence(Repo):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.get("ci-evidence.json")[-1]["cwd"], self.base)
 
+    def test_a_command_given_as_argv_keeps_each_tokens_quoting(self):
+        # `-- pytest -k "foo and bar" x.py` must run with "foo and bar" as one argument, not three.
+        code, out = self.shepherd("evidence", "--event", "41", "--file", "a.test.ts", "--at", "head", "--",
+                                  "test", "a b", "=", "a b", "-a", "-f", "a.test.ts")
+        self.assertEqual(code, 0, out)
+        (rec,) = self.get("ci-evidence.json")
+        self.assertEqual((rec["command"], rec["result"]), ("test 'a b' = 'a b' -a -f a.test.ts", "pass"))
+        self.assertEqual(self.evidence("head", "test -f a.test.ts && true")[0], 0)  # one string runs as written
+        self.assertEqual(self.get("ci-evidence.json")[-1]["command"], "test -f a.test.ts && true")
+
     def test_a_run_that_does_not_name_the_file_is_refused(self):
         code, out = self.evidence("head", "pnpm test")
         self.assertEqual(code, 1)
@@ -221,7 +231,7 @@ class Check(Repo):
         self.assertCheck(1, "with no escalation", escalations=[])
 
     def test_a_pr_metadata_failure_goes_to_the_release_engineer(self):
-        # ISS-19 PR #4: a PR Metadata Gates failure is not a code finding; the orchestrator fixed it outside the loop.
+        # ISS-11 PR #14: a PR Metadata Gates failure is not a code finding; the orchestrator fixed it outside the loop.
         self.runs(head="fail", base="pass")
         with open(self.events, "a") as fh:
             fh.write(json.dumps({"unit": "U1", "kind": "ci_failure", "id": "42", "metadata": True,
@@ -271,7 +281,7 @@ class Check(Repo):
                                                 body="Declined: null is excluded by the zod schema at the route.")])
 
     def test_a_reply_to_a_review_is_a_pr_comment_known_by_its_id(self):
-        # ISS-15 attempt 3 PR #6: a review has no thread, so the reply was a PR comment recorded with reply_id
+        # ISS-12 attempt 3 PR #4: a review has no thread, so the reply was a PR comment recorded with reply_id
         # null (this check refused the id without an in_reply_to_id to verify), and the next wait woke on it.
         self.runs(head="fail", base="pass")
         threads = self.get("pr-threads.json")
@@ -363,6 +373,19 @@ class ShepherdRole(unittest.TestCase):
         self.assertEqual((msg["mode"], msg["pr"], msg["branch"]), ("route", PR, "feature"))
         with open(os.path.join(self.task, msg["events"])) as fh:
             self.assertEqual([json.loads(line)["id"] for line in fh], ["T1:11"])
+
+    def test_the_base_checkout_is_brought_to_the_tip_before_the_shepherd_runs(self):
+        # ISS-6 U6: a base run's fetch failed, the checkout stayed at the old base, and the shepherd escalated.
+        self.launcher()
+        moved = []
+        self.ur.cmd_base = lambda a: moved.append(a.unit)
+        self.run_role()
+        self.assertEqual(moved, [], "no base checkout recorded: nothing to move")
+        with open(os.path.join(self.dir, "base.json"), "w") as fh:
+            json.dump({"worktree": self.wt, "ref": "origin/main", "commit": "c" * 40}, fh)
+        open(self.log, "w").close()
+        self.run_role()
+        self.assertEqual(moved, ["U1"])
 
     def test_permissions_route_without_fixing(self):
         self.launcher()

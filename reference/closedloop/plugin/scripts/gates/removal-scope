@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Hygiene and rework gate: the test engineer changed only test code, and removed only test code and comments this
+change added; tests it wrote before the build were not weakened afterwards.
+
+Revision 5.1 narrows the test engineer's removal scope from "lines this change added, anywhere" to "test code and
+comments this change added". unit-run.py records the span of commits each test-engineer session made
+(units/<unit>/test-engineer-runs.json: `mode`, `from`, `to`; written by unit-run.py only). For each span with
+commits, this gate passes when:
+
+- every file the span changed is a test file (`.test.`/`.spec.`), except that in other files it may only remove
+  comment lines (`//`, `/*`, `*`, `#`), adding nothing;
+- every line it removed is one the unit added: the file holds more copies of that line at the span's start than at
+  the unit's base, at least as many more as the span removed (a file new in the unit has no pre-existing line, and a
+  `});` the unit added may go while the base's own stay).
+
+Tests first (`mode: first`). The tests the test engineer wrote before the build stand for the criteria
+independently of the implementer: after their span, no assertion line they added may be removed from its file
+unless verdict.json `test_edits` lists the file with the criterion that requires the change.
+
+No test-engineer-runs.json: no session recorded, nothing to check. A span whose commits are gone (a rebase rewrote
+them) is reported and skipped: the rebased unit is re-reviewed whole.
+"""
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import testcode as tc  # noqa: E402
+from testcode import ASSERTION, is_commit, is_test_file  # noqa: E402
+
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def first_problems(wt, run, head, edits):
+    """Assertions a tests-first span added that a later commit removed."""
+    problems = []
+    for path, (added, _) in tc.file_diffs(wt, run["from"], run["to"]).items():
+        if not is_test_file(path) or path in edits:
+            continue
+        p = subprocess.run(["git", "-C", wt, "show", f"{head}:{path}"], capture_output=True)
+        now = set(p.stdout.decode("utf-8", "replace").split("\n")) if p.returncode == 0 else set()
+        gone = [ln for ln in added if ASSERTION.search(ln) and ln not in now]
+        if gone:
+            problems.append(f"{path}: {len(gone)} assertion(s) the test engineer wrote before the build are gone at "
+                            f"HEAD, e.g. {gone[0].strip()[:80]!r}: tests-first tests are changed only through "
+                            "verdict.json test_edits, with the criterion")
+    return problems
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit = unit_of(st, a.unit)
+    wt, base = unit.get("worktree"), unit.get("base")
+    if not wt or not os.path.isdir(wt) or not base:
+        raise c.Uncomputable(f"unit {a.unit} has no worktree or base")
+    d = os.path.join(a.task_dir, "units", a.unit)
+    try:
+        with open(os.path.join(d, "test-engineer-runs.json")) as fh:
+            runs = json.load(fh)
+    except FileNotFoundError:
+        c.finish([], "no test-engineer session recorded: nothing to check")
+    except ValueError as e:
+        raise c.Uncomputable(f"test-engineer-runs.json is not JSON: {e}")
+    try:
+        with open(os.path.join(d, "verdict.json")) as fh:
+            edits = {e["file"] for e in json.load(fh).get("test_edits") or []}
+    except (OSError, ValueError):
+        edits = set()
+    head = c.git(wt, "rev-parse", "HEAD").strip()
+    problems, checked, skipped = [], 0, 0
+    for run in runs:
+        if not run.get("from") or not run.get("to") or run["from"] == run["to"]:
+            continue
+        if not (is_commit(wt, run["from"]) and is_commit(wt, run["to"])):
+            skipped += 1
+            continue
+        checked += 1
+        try:
+            problems += tc.span_problems(wt, base, run)
+            if run.get("mode") == "first":
+                problems += first_problems(wt, run, head, edits)
+        except tc.GitError as e:
+            raise c.Uncomputable(str(e))
+    c.finish(problems, f"{checked} test-engineer span(s) changed only test code and comments the unit added"
+                       + (f"; {skipped} span(s) rewritten by a rebase, not checked" if skipped else ""))
+
+
+if __name__ == "__main__":
+    c.run(main)

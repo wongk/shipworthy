@@ -1,0 +1,9 @@
+{
+  "task_id": "<task id>",
+  "summary": "<one sentence: how many met, dropped, out of scope>",
+  "rows": [
+    {"requirement": "R-1", "status": "met", "evidence": [{"unit": "U1", "criterion": "AC-2", "proof": "<test name, file:line, or observed output from the unit's verdict or review>"}]},
+    {"requirement": "R-2", "status": "dropped", "evidence": [], "reason": "<what the operator approved: the waiver drop-requirement:R-2>"},
+    {"requirement": "R-3", "status": "out_of_scope", "evidence": [], "reason": "<the trace's out_of_scope reason>"}
+  ]
+}

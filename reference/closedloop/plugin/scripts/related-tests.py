@@ -149,7 +149,8 @@ def changed_files(base, since_verified):
             why = f"a merge since {sha[:10]}, so the branch diff against {base}"
         else:
             start, why = sha, f"changes since verified {sha[:10]}"
-    tracked = git("diff", "--name-only", start).split()
+    # A rename counts as both paths: a test still importing the old one is what it breaks.
+    tracked = git("diff", "--name-only", "--no-renames", start).split()
     untracked = git("ls-files", "--others", "--exclude-standard").split()
     return sorted(set(tracked) | set(untracked)), why
 

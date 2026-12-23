@@ -1,0 +1,15 @@
+{
+  "task_id": "<task id>",
+  "sources": [
+    {"slug": "<PRD-n or ISS-n>", "version": 1, "file": "<path the brief gave>", "sha256": "<shasum -a 256 of the file as you read it>"}
+  ],
+  "requirements": [
+    {"id": "R-1", "source": "<slug and section, e.g. PRD-6 §2.1>", "quote": "<the statement, verbatim or nearly>"}
+  ],
+  "scenarios": [
+    {"id": "S-1", "dimension": "<scale|concurrency|change_during_operation|permission_change|data_sensitivity|partial_failure|expiry_cleanup>", "requirements": ["R-1"], "text": "<what the user must see, keep or be refused when this happens>"}
+  ],
+  "not_applicable": {
+    "<a dimension with no scenario>": "<one sentence: why nothing in these sources can meet it>"
+  }
+}

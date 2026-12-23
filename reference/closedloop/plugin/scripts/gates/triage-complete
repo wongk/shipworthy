@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""Triage gate: every review finding has one disposition, and every decline is argued.
+"""Triage gate: every review finding is accepted by the implementer or ruled on by triage, no blocking finding is
+declined, and each push-back on a blocking finding is withdrawn or upheld by the reviewer.
 
-Passes when triage.json `review_commit` equals review.json `commit`; every finding in review.json
-has exactly one item (by id) and no item names a finding the review does not hold; every `decline`
-and `duplicate` has a reason and evidence; and a `blocking` or `high` finding is never declined
-unless its evidence names a path or a test.
+The accept/contest contract (Revision 5.1; units/<unit>/responses.json present). A finding is an argument: the
+implementer accepts or contests each one, and triage rules only on contests. Passes when responses.json and
+triage.json are of the review (`review_commit` equals review.json `commit`); responses.json has exactly one item
+per finding in review.json and none for a finding it does not hold; every `contest` has a reason and evidence;
+triage.json has exactly one ruling per contested finding and none for an accepted one (triage does not re-judge what
+the author agreed to fix); every `push_back`, `decline` and `duplicate` ruling has a reason and evidence; no
+`blocking` finding is declined; and every `push_back` on a `blocking` finding has the reviewer's answer in
+units/<unit>/rebuttals.json (of the same review): `withdrawn` passes, `upheld` passes only once the human sided
+with the push-back (the waiver `rebuttal:<finding id>` for the unit), and is otherwise a blocking question for the
+human. A unit with no contested finding needs no triage session: unit-run.py writes a triage.json with no items.
+
+Before Revision 5.1 (no responses.json), triage disposed of every finding itself, and the gate holds that record
+to the old rule: one disposition per finding; every `decline` and `duplicate` argued; a `blocking` or `high`
+finding never declined unless its evidence names a path or a test.
 
 Evidence names a path when it holds a token with a `/` or a file extension (`a/b.ts`, `x.py:12`);
 it names a test when it holds a quoted or backticked name or a `.test.`/`.spec.` file.
@@ -12,17 +23,17 @@ it names a test when it holds a quoted or backticked name or a `.test.`/`.spec.`
 Missing review.json is uncomputable (there is nothing to triage); missing triage.json fails; a file
 that does not match its schema is uncomputable.
 """
-import json
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
-from schemas import validate  # noqa: E402
+from support import same_sha  # noqa: E402
 
 PATH_TOKEN = re.compile(r"[\w.-]*/[\w./-]+|\b[\w-]+\.[A-Za-z]{1,8}\b")
 TEST_NAME = re.compile(r"\"[^\"]+\"|'[^']+'|`[^`]+`|\.(test|spec)\.")
+ARGUED = ("push_back", "decline", "duplicate")
 
 
 def unit_of(st, uid):
@@ -34,41 +45,24 @@ def unit_of(st, uid):
     raise c.Uncomputable(f"no unit {uid!r} in state.json")
 
 
-def load(task_dir, uid, name, kind):
-    path = os.path.join(task_dir, "units", uid, name)
-    if not os.path.exists(path):
-        return None
-    with open(path) as fh:
-        doc = json.load(fh)
-    errors, _ = validate(kind, doc)
-    if errors:
-        raise c.Uncomputable(f"{name} invalid: " + "; ".join(errors[:3]))
-    return doc
+def by_finding(items):
+    out = {}
+    for it in items:
+        out.setdefault(it["finding"], []).append(it)
+    return out
 
 
-def same_sha(a, b):
-    a, b = (a or "").lower(), (b or "").lower()
-    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+def argued(fid, it, problems):
+    if it["disposition"] in ARGUED:
+        if not it["reason"].strip():
+            problems.append(f"{fid}: {it['disposition']} with no reason")
+        if not it["evidence"].strip():
+            problems.append(f"{fid}: {it['disposition']} with no evidence")
 
 
-def main():
-    a = c.args()
-    st = c.state(a.task_dir)
-    unit_of(st, a.unit)
-    review = load(a.task_dir, a.unit, "review.json", "review")
-    if review is None:
-        raise c.Uncomputable("no review.json: nothing to triage")
-    triage = load(a.task_dir, a.unit, "triage.json", "triage")
-    if triage is None:
-        c.finish(["no triage.json: triage has not run"], "")
-    problems = []
-    if not same_sha(triage["review_commit"], review["commit"]):
-        problems.append(f"triage.json review_commit {triage['review_commit'][:12]} is not review.json commit "
-                        f"{review['commit'][:12]}: triage the current review")
+def legacy(review, triage, problems):
     findings = {f["id"]: f for f in review["findings"]}
-    items = {}
-    for it in triage["items"]:
-        items.setdefault(it["finding"], []).append(it)
+    items = by_finding(triage["items"])
     for fid in items:
         if fid not in findings:
             problems.append(f"{fid}: triaged but not a finding in review.json")
@@ -81,11 +75,9 @@ def main():
             problems.append(f"{fid}: {len(got)} dispositions, expected one")
             continue
         it = got[0]
-        if it["disposition"] in ("decline", "duplicate"):
-            if not it["reason"].strip():
-                problems.append(f"{fid}: {it['disposition']} with no reason")
-            if not it["evidence"].strip():
-                problems.append(f"{fid}: {it['disposition']} with no evidence")
+        if it["disposition"] == "push_back":
+            problems.append(f"{fid}: push_back is a ruling on a contest; this triage has no responses.json")
+        argued(fid, it, problems)
         if it.get("late") and triage["round"] < 2:
             problems.append(f"{fid}: marked late in round {triage['round']}: no earlier review to be late against")
         if it["disposition"] == "decline" and f["severity"] in ("blocking", "high"):
@@ -93,8 +85,86 @@ def main():
             if ev.strip() and not (PATH_TOKEN.search(ev) or TEST_NAME.search(ev)):
                 problems.append(f"{fid}: {f['severity']} finding declined without evidence naming a path or test")
     counts = {d: sum(1 for i in triage["items"] if i["disposition"] == d) for d in ("fix", "decline", "duplicate")}
-    c.finish(problems, f"triage complete: {len(findings)} findings, {counts['fix']} fix, "
-                       f"{counts['decline']} decline, {counts['duplicate']} duplicate")
+    return (f"triage complete: {len(findings)} findings, {counts['fix']} fix, {counts['decline']} decline, "
+            f"{counts['duplicate']} duplicate")
+
+
+def contested(task_dir, uid, st, review, responses, triage, problems):
+    findings = {f["id"]: f for f in review["findings"]}
+    if not same_sha(responses["review_commit"], review["commit"]):
+        problems.append(f"responses.json review_commit {responses['review_commit'][:12]} is not review.json commit "
+                        f"{review['commit'][:12]}: the implementer answers the current review")
+        return ""
+    answers = by_finding(responses["items"])
+    for fid in answers:
+        if fid not in findings:
+            problems.append(f"{fid}: answered in responses.json but not a finding in review.json")
+    contests = []
+    for fid, f in findings.items():
+        got = answers.get(fid, [])
+        if len(got) != 1:
+            problems.append(f"{fid} ({f['severity']}): {len(got)} responses, expected one (accept or contest)")
+            continue
+        if got[0]["response"] == "contest":
+            contests.append(fid)
+            if not got[0]["reason"].strip() or not got[0]["evidence"].strip():
+                problems.append(f"{fid}: contested without a reason and evidence")
+    rulings = by_finding(triage["items"])
+    for fid in rulings:
+        if fid not in contests:
+            problems.append(f"{fid}: triage ruled on a finding the implementer did not contest")
+    rebuttals = c.unit_doc(task_dir, uid, "rebuttals", missing_ok=True)
+    if rebuttals and not same_sha(rebuttals["review_commit"], review["commit"]):
+        rebuttals = None
+    answered = by_finding((rebuttals or {}).get("items") or [])
+    sided = c.sided(st, uid, review["commit"])
+    counts = {"accept": len(findings) - len(contests), "fix": 0, "push_back": 0, "decline": 0, "duplicate": 0}
+    for fid in contests:
+        got = rulings.get(fid, [])
+        if len(got) != 1:
+            problems.append(f"{fid}: contested, and {len(got)} triage rulings, expected one")
+            continue
+        it, sev = got[0], findings[fid]["severity"]
+        counts[it["disposition"]] += 1
+        argued(fid, it, problems)
+        if it.get("late") and triage["round"] < 2:
+            problems.append(f"{fid}: marked late in round {triage['round']}: no earlier review to be late against")
+        if it["disposition"] == "decline" and sev == "blocking":
+            problems.append(f"{fid}: a blocking finding is never declined: fix it, or push back if it is wrong")
+        if it["disposition"] == "push_back" and sev == "blocking":
+            back = answered.get(fid, [])
+            if not back:
+                problems.append(f"{fid}: push-back on a blocking finding goes back to the reviewer once "
+                                "(unit-run.py role --role reviewer --mode rebuttal)")
+            elif back[0]["ruling"] == "upheld" and fid not in sided:
+                problems.append(f"{fid}: the reviewer upholds the blocking finding after the push-back: a blocking "
+                                f"question for the human (their side with the push-back is the waiver rebuttal:{fid})")
+    return (f"triage complete: {len(findings)} findings, {counts['accept']} accepted, {len(contests)} contested "
+            f"({counts['fix']} fix, {counts['push_back']} push back, {counts['decline']} decline, "
+            f"{counts['duplicate']} duplicate)")
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit_of(st, a.unit)
+    review = c.unit_doc(a.task_dir, a.unit, "review", missing_ok=True)
+    if review is None:
+        raise c.Uncomputable("no review.json: nothing to triage")
+    responses = c.unit_doc(a.task_dir, a.unit, "responses", missing_ok=True)
+    triage = c.unit_doc(a.task_dir, a.unit, "triage", missing_ok=True)
+    if triage is None:
+        c.finish(["no triage.json: triage has not run"], "")
+    problems = []
+    if not same_sha(triage["review_commit"], review["commit"]):
+        problems.append(f"triage.json review_commit {triage['review_commit'][:12]} is not review.json commit "
+                        f"{review['commit'][:12]}: triage the current review")
+        c.finish(problems, "")
+    if responses is None:
+        ok = legacy(review, triage, problems)
+    else:
+        ok = contested(a.task_dir, a.unit, st, review, responses, triage, problems)
+    c.finish(problems, ok)
 
 
 if __name__ == "__main__":

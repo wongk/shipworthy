@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -130,6 +131,17 @@ class GitFlow(unittest.TestCase):
         self.assertGate(0)
         self.assertGate(1, "its dependencies have merged, so its base is main", base="dep")
 
+    def test_a_parent_abandoned_after_the_child_started_leaves_it_on_main(self):
+        # The rebase already falls back to main; the PR base followed the dead parent, whose branch never merges.
+        self.state(u1={"depends_on": ["U0"]}, u0={"status": "abandoned"})
+        self.assertGate(0)
+        self.assertGate(1, "its dependencies are merged or closed, so its base is main", base="dep")
+        sys.path.insert(0, os.path.join(os.path.dirname(GATE), ".."))
+        import stacking
+        st = {"units": [{"id": "U0", "status": "superseded", "branch": "dep"},
+                        {"id": "U1", "status": "merge", "depends_on": ["U0"], "branch": "feature"}]}
+        self.assertEqual(stacking.pr_base(st, st["units"][1], "main"), "main")
+
     def test_main_moving_on_is_not_a_failure(self):
         other = os.path.join(self.tmp.name, "other")
         subprocess.run(["git", "clone", "-q", self.origin, other], check=True, env=GIT_ENV, capture_output=True)
@@ -141,6 +153,13 @@ class GitFlow(unittest.TestCase):
         git(self.wt, "checkout", "-q", "stacked")
         self.state(u1={"branch": "stacked"}, u0={"status": "merge"})
         self.assertGate(1, "of unit U0's unmerged branch dep", head="stacked")
+
+    def test_a_stack_parent_is_not_failed_for_its_childs_commits(self):
+        git(self.wt, "checkout", "-q", "dep")
+        child = {"id": "U2", "title": "child", "status": "build", "depends_on": ["U1"], "branch": "stacked",
+                 "worktree": None, "pr": None}
+        self.state(u1={"branch": "dep"}, u0={"status": "abandoned"}, extra=[child])
+        self.assertGate(0, head="dep")
 
     def test_merge_commit_on_the_branch(self):
         git(self.wt, "checkout", "-q", "-b", "side", "main")

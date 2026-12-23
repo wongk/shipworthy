@@ -2,6 +2,7 @@
 local origin. The fake launcher can play the role (FAKE_ACT=1): it writes the role's output where the brief says and
 runs the brief's check script, so the real gates show the outputs land where they read them."""
 import copy
+import fcntl
 import glob
 import hashlib
 import importlib.machinery
@@ -23,6 +24,7 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 GATES = os.path.join(SCRIPTS, "gates")
 sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, TESTS)
+import sessions  # noqa: E402
 import transition  # noqa: E402
 from test_transition import executable  # noqa: E402
 
@@ -55,12 +57,15 @@ log = os.environ["FAKE_LOG"]
 agent = argv[argv.index("--agent") + 1]
 brief = None if "--resume" in argv else json.loads(argv[-1].split("\n", 1)[1])
 gate = None
-if brief and os.environ.get("FAKE_ACT"):
+if agent == "delivery:requirements-critic" and os.environ.get("FAKE_ACT"):
+    from test_requirements_critique import act_critic
+    act_critic(json.loads(argv[-1].split("\n", 1)[1]), argv)
+elif brief and os.environ.get("FAKE_ACT"):
     if agent == "delivery:requirements-analyst":
         from test_requirements_gates import ISSUE, readiness
         os.makedirs(os.path.join(brief["out_dir"], "issues"), exist_ok=True)
         json.dump(readiness(), open(os.path.join(brief["out_dir"], "readiness.json"), "w"))
-        open(os.path.join(brief["out_dir"], "issues", "ISS-22.md"), "w").write(
+        open(os.path.join(brief["out_dir"], "issues", "ISS-2.md"), "w").write(
             ISSUE.format(blocked="none", questions="- none"))
     elif agent == "delivery:planner":
         from test_plan_gates import PLAN
@@ -125,7 +130,7 @@ class PlanRun(unittest.TestCase):
         self.task = os.path.join(self.repo, ".closedloop-ai", "delivery", "T1")
         with redirect_stdout(io.StringIO()):
             transition.main(["init", self.task, "--task-id", "T1", "--track", "change", "--repo-root", self.repo,
-                             "--source", "PRD-7", "ISS-22"])
+                             "--source", "PRD-1", "ISS-2"])
         prm = json.load(open(os.path.join(ROOT, "config", "params.json")))
         prm["repo"]["root"] = self.repo
         self.params = prm
@@ -134,7 +139,7 @@ class PlanRun(unittest.TestCase):
         self.pr.WORKTREES = os.path.join(cache, "worktrees")
         self.pr.CBM_ROOT = os.path.join(cache, "cbm")
         self.pr.MCP_DIR = os.path.join(cache, "mcp")
-        self.pr.LOCK = os.path.join(cache, "plan-cbm.lock")
+        self.pr.LOCKS = os.path.join(cache, "locks")
         self.pr.TRANSCRIPTS = os.path.join(t, "transcripts")
         self.wt = os.path.join(self.pr.WORKTREES, "t1-plan")
         bin_dir = os.path.join(t, "bin")
@@ -157,6 +162,24 @@ class PlanRun(unittest.TestCase):
         os.environ.update(self.saved_env)
         subprocess.run(["git", "-C", self.repo, "worktree", "prune"], capture_output=True)
         self.tmp.cleanup()
+
+    def test_the_planning_lock_holds_one_task_not_the_machine(self):
+        run = self.pr.planning()
+
+        def free(task_id):
+            path = os.path.join(self.pr.LOCKS, f"{task_id.lower()}-plan.lock")
+            with open(path, "w") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+            return True
+        with self.pr.plan_lock(self.task, self.st()):
+            self.assertFalse(free("T1"), "a second session of the same task must wait")
+            self.assertTrue(free("T2"))
+            with run.lock(sessions.Workspace("/elsewhere", "T2")):  # would block for ever under one machine lock
+                self.assertFalse(free("T2"))
+        self.assertTrue(free("T1"))
 
     # helpers
 
@@ -205,7 +228,7 @@ class PlanRun(unittest.TestCase):
         req = os.path.join(self.task, "requirements")
         os.makedirs(os.path.join(req, "issues"), exist_ok=True)
         dump(os.path.join(req, "readiness.json"), readiness())
-        open(os.path.join(req, "issues", "ISS-22.md"), "w").write(ISSUE.format(blocked="none", questions="- none"))
+        open(os.path.join(req, "issues", "ISS-2.md"), "w").write(ISSUE.format(blocked="none", questions="- none"))
 
     def gate(self, name):
         p = subprocess.run([os.path.join(GATES, name), "--task-dir", self.task], capture_output=True, text=True,
@@ -234,11 +257,11 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.wt))
         self.assertEqual(git(self.wt, "rev-parse", "HEAD"), self.tip())
         self.assertEqual(git(self.wt, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD", "detached")
-        self.assertEqual(self.fetched, ["PRD-7", "ISS-22"])
+        self.assertEqual(self.fetched, ["PRD-1", "ISS-2"])
         req = os.path.join(self.task, "requirements")
         self.assertEqual(brief["sources"], [{"slug": s, "version": 3, "file": os.path.join(req, "sources", f"{s}.md")}
-                                            for s in ("PRD-7", "ISS-22")])
-        self.assertIn("The text of PRD-7", open(brief["sources"][0]["file"]).read())
+                                            for s in ("PRD-1", "ISS-2")])
+        self.assertIn("The text of PRD-1", open(brief["sources"][0]["file"]).read())
         self.assertEqual((brief["role"], brief["mode"], brief["focus"]), ("requirements-analyst", "review", "all"))
         self.assertEqual((brief["repo_root"], brief["base_commit"], brief["cbm_project"]),
                          (self.wt, self.tip(), "plan-proj"))
@@ -283,6 +306,69 @@ class PlanRun(unittest.TestCase):
             code, out = self.gate(g)
             self.assertEqual(code, 0, f"{g}: {out}")
 
+    def test_the_requirements_critic_derives_blind_then_compares_in_the_same_session(self):
+        self.set_state(stage="requirements")
+        self.refused("requirements/sources.json has no sources", "req-critic", "--phase", "derive")
+        os.environ["FAKE_ACT"] = "1"
+        self.run_pr("requirements")
+        self.run_pr("req-critic", "--phase", "derive")
+        call, argv, allow, deny, adds, brief = self.launch()
+        req = os.path.join(self.task, "requirements")
+        self.assertEqual(argv[2], "delivery:requirements-critic")
+        self.assertEqual((brief["phase"], brief["production_profile"]), ("derive", None))
+        self.assertEqual([s["slug"] for s in brief["sources"]], ["PRD-1", "ISS-2"])
+        self.assertNotIn("readiness", brief)
+        for r in (f"Read(/{req}/issues/**)", f"Read(/{req}/readiness.json)"):
+            self.assertIn(r, deny, "the analyst's output is closed to the blind phase")
+        self.assertIn(f"Write(/{req}/critic/expected.json)", allow)
+        self.assertNotIn(f"Write(/{req}/critic/findings.json)", allow)
+        self.run_pr("req-critic", "--phase", "compare")
+        call, argv, allow, deny, adds, _ = self.launch()
+        self.assertEqual(argv[argv.index("--resume") + 1], "sess-2", "the derive session resumes")
+        self.assertNotIn(f"Read(/{req}/readiness.json)", deny)
+        self.assertIn(f"Write(/{req}/critic/findings.json)", allow)
+        self.assertNotIn(f"Write(/{req}/critic/expected.json)", allow, "what it expected stands as written")
+        code, out = self.gate("requirements-critique")
+        self.assertEqual(code, 0, out)
+        # A second compare archives the first round for the re-review.
+        self.run_pr("req-critic", "--phase", "compare")
+        prior = json.load(open(sorted(glob.glob(os.path.join(self.task, "runs", "*compare-r2.brief.json")))[0]))
+        self.assertEqual(prior["previous_round"]["round"], 1)
+        self.assertTrue(os.path.exists(os.path.join(req, "critic", "findings.r1.json")))
+        self.assertTrue(os.path.exists(os.path.join(req, "critic", "readiness.r1.json")))
+
+    def test_a_blind_phase_that_touched_the_analysts_output_is_invalid(self):
+        self.set_state(stage="requirements")
+        os.environ["FAKE_ACT"] = "1"
+        self.run_pr("requirements")
+        os.environ.update(FAKE_TOUCH="1", FAKE_TRANSCRIPTS=self.pr.TRANSCRIPTS)
+        self.refused("INVALID: the blind phase touched the analyst's output", "req-critic", "--phase", "derive")
+        crit = os.path.join(self.task, "requirements", "critic")
+        self.assertFalse(os.path.exists(os.path.join(crit, "expected.json")))
+        self.assertTrue(os.path.exists(os.path.join(crit, "expected.json.invalid")))
+
+    def test_the_analyst_answers_a_blocking_critique_within_the_round_budget(self):
+        self.set_state(stage="requirements")
+        os.environ["FAKE_ACT"] = "1"
+        self.run_pr("requirements")
+        self.refused("no requirements/critic/findings.json", "requirements", "--critique")
+        self.run_pr("req-critic", "--phase", "derive")
+        os.environ["FAKE_GRADE"] = "blocking"
+        self.run_pr("req-critic", "--phase", "compare")
+        code, out = self.gate("requirements-critique")
+        self.assertEqual(code, 1)
+        self.assertIn("blocking F-1", out)
+        self.run_pr("requirements", "--critique")
+        _, _, _, _, _, brief = self.launch()
+        self.assertEqual(brief["focus"], "critique")
+        self.assertEqual(brief["critique"], os.path.join(self.task, "requirements", "critic", "findings.json"))
+        self.run_pr("req-critic", "--phase", "compare")
+        self.run_pr("req-critic", "--phase", "compare")
+        self.refused("3 critic rounds and still blocked", "requirements", "--critique")
+        self.run_pr("requirements", "--critique", "--extra-rounds", "1")
+        self.set_state(track="fix", source=["ISS-2"])
+        self.refused("no requirements critique", "req-critic", "--phase", "derive")
+
     def test_requirements_answers_apply_to_the_finished_output_without_refetching(self):
         self.set_state(stage="requirements")
         answers = os.path.join(self.tmp.name, "a.md")
@@ -307,10 +393,10 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(argv[2], "delivery:planner")
         self.assertEqual((brief["mode"], brief["track"], brief["out_dir"]), ("plan", "change", self.task))
         req = os.path.join(self.task, "requirements")
-        self.assertEqual(brief["requirements"], [os.path.join(req, "issues", "ISS-22.md"),
-                                                 os.path.join(req, "sources", "PRD-7.md")],
+        self.assertEqual(brief["requirements"], [os.path.join(req, "issues", "ISS-2.md"),
+                                                 os.path.join(req, "sources", "PRD-1.md")],
                          "the analyst's issues replace their raw source; the PRD stays")
-        self.assertEqual(brief["limits"], {"unit_soft_lines": 4000, "unit_hard_lines": 5000, "outline_lines": 40})
+        self.assertEqual(brief["limits"], {"unit_soft_lines": 2000, "unit_hard_lines": 4000, "outline_lines": 40})
         self.assertEqual(set(brief["skeletons"]), {"plan", "record", "verdict"})
         script = open(brief["gates"][0]).read()
         for g in ("set-plan", "validate-plan", "outline-length", "overlap-check"):
@@ -348,7 +434,7 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
     def test_should_fix_alone_is_not_worth_a_revise_round(self):
-        """ISS-3 revised twice for should_fix findings; they reach the implementer in the briefs."""
+        """ISS-8 revised twice for should_fix findings; they reach the implementer in the briefs."""
         self.planned()
         os.environ["FAKE_GRADE"] = "should_fix"
         self.run_pr("critic")
@@ -386,7 +472,7 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(argv[argv.index("--resume") + 1], "sess-5", "the latest planner session")
 
     def test_the_critic_rereads_the_last_round_and_revising_stops_at_the_budget(self):
-        """ISS-2 took 10 critic rounds; the critic now diffs against the last round, and round 4 escalates."""
+        """ISS-6 took 10 critic rounds; the critic now diffs against the last round, and round 4 escalates."""
         self.planned()
         os.environ["FAKE_GRADE"] = "blocking"
         crit = os.path.join(self.task, "critic")
@@ -404,6 +490,31 @@ class PlanRun(unittest.TestCase):
         self.refused("still blocked after 3 critic round(s)", "planner", "--mode", "revise")
         self.run_pr("planner", "--mode", "revise", "--extra-rounds", "1")
         self.assertTrue(os.path.exists(os.path.join(crit, "findings.r4.json")))
+        # ISS-10: the budget is per recorded plan version; a re-plan's first blocking finding is its round 1.
+        import time
+        time.sleep(1.1)
+        path = os.path.join(self.task, "state.json")
+        with open(path) as fh:
+            st = json.load(fh)
+        st["history"].append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "unit": None,
+                              "from": "plan v1", "to": "plan v2", "gates": {}})
+        with open(path, "w") as fh:
+            json.dump(st, fh)
+        os.environ["FAKE_TEXT"] = "round 5"
+        self.run_pr("critic")
+        self.run_pr("planner", "--mode", "revise")
+        self.assertTrue(os.path.exists(os.path.join(crit, "findings.r5.json")))
+
+    def test_a_refused_advance_or_replan_does_not_reset_the_critic_budget(self):
+        """Only a recorded plan version or entry into stage plan starts a new round budget."""
+        def entry(at, frm, to):
+            return {"at": at, "unit": None, "from": frm, "to": to, "gates": {}}
+        self.set_state(history=[entry("2026-12-01T10:00:00Z", "requirements", "plan"),
+                                entry("2026-12-01T11:00:00Z", "plan v1", "plan v2"),
+                                entry("2026-12-01T12:00:00Z", "plan", "plan"),
+                                entry("2026-12-01T13:00:00Z", "plan v2", "plan v2")])
+        import calendar
+        self.assertEqual(self.pr.version_recorded_at(self.task), calendar.timegm((2026, 12, 1, 11, 0, 0)))
 
     def test_planner_answers_resume_its_session(self):
         self.planned()
@@ -491,8 +602,23 @@ class PlanRun(unittest.TestCase):
         meta = json.load(open(os.path.join(self.task, "runs", "003-planner-replan.meta.json")))
         self.assertEqual(meta["merged_unit"], "U1")
 
+    def test_a_replan_with_answers_for_a_new_merge_is_a_new_session_not_a_resume(self):
+        # ISS-10: answers given to U2's replan resumed U1's, so the tree, the evidence and the archive were missed.
+        self.merged_fixture()
+        answers = os.path.join(self.task, "answers-replan.md")
+        with open(answers, "w") as fh:
+            fh.write("Add a follow-up unit for the lock order.\n")
+        self.run_pr("planner", "--mode", "replan", "--merged-unit", "U1", "--answers", answers)
+        call, argv, allow, deny, adds, brief = self.launch()
+        self.assertNotIn("--resume", argv)
+        self.assertEqual((brief["mode"], brief["merged_unit"]["id"]), ("replan", "U1"))
+        self.assertIn("answers", brief)
+        self.assertTrue(os.path.exists(os.path.join(self.task, "plan.v0.md")), "the recorded plan is archived")
+        self.run_pr("planner", "--mode", "replan", "--merged-unit", "U1", "--answers", answers)
+        self.assertIn("--resume", self.launch()[1], "answers to this replan's own questions resume it")
+
     def test_replan_brief_carries_the_findings_no_revise_answered(self):
-        # ISS-14: a should_fix folded into a brief, not the plan, came back on the next critic round.
+        # ISS-13: a should_fix folded into a brief, not the plan, came back on the next critic round.
         self.merged_fixture()
         os.environ["FAKE_GRADE"] = "should_fix"
         self.run_pr("critic")
@@ -504,7 +630,7 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(pr.unfixed_findings(self.task, plan), [], "findings on an older text were answered by revise")
 
     def test_the_code_index_is_never_a_deferred_tool(self):
-        # ISS-14 critic round 2: the cbm tools sat behind ToolSearch, and the critic never loaded them.
+        # ISS-13 critic round 2: the cbm tools sat behind ToolSearch, and the critic never loaded them.
         bin_dir, out = os.path.join(self.tmp.name, "fakebin"), os.path.join(self.tmp.name, "mcp.json")
         os.makedirs(bin_dir)
         with open(os.path.join(bin_dir, "claude"), "w") as fh:
@@ -526,10 +652,10 @@ class PlanRun(unittest.TestCase):
         self.refused("--mode plan runs in stage plan", "planner")
         self.set_state(stage="requirements", source=[])
         self.refused("no source slugs", "requirements")
-        self.set_state(source=["PRD-7"])
+        self.set_state(source=["PRD-1"])
         os.environ.pop("CLOSEDLOOP_API_KEY")
         self.pr.fetch = load_plan_run().fetch
-        self.refused("fetching PRD-7 from ClosedLoop: CLOSEDLOOP_API_KEY is not set", "requirements")
+        self.refused("fetching PRD-1 from ClosedLoop: CLOSEDLOOP_API_KEY is not set", "requirements")
         self.set_state(stage="plan")
         self.refused("no plan recorded in state.json", "critic")
         self.refused("no plan recorded in state.json", "planner", "--mode", "revise")
@@ -625,10 +751,10 @@ class ApprovedArchitecture(unittest.TestCase):
     def test_the_analyst_gets_an_approved_architecture_and_waits_for_an_unapproved_one(self):
         pr = load_plan_run()
         with tempfile.TemporaryDirectory() as root:
-            task, ws = os.path.join(root, "prd-5-issues"), os.path.join(root, "prd-5")
+            task, ws = os.path.join(root, "prd-9-issues"), os.path.join(root, "prd-9")
             os.makedirs(task)
             os.makedirs(ws)
-            st = {"source": ["PRD-5", "ISS-21"]}
+            st = {"source": ["PRD-9", "ISS-1"]}
             self.assertEqual(pr.approved_architecture(task, st), [])  # no workstream: nothing to follow
             for name in ("architecture.md", "evidence.md"):
                 open(os.path.join(ws, name), "w").write("x")
@@ -644,7 +770,7 @@ class ApprovedArchitecture(unittest.TestCase):
 
 
 class CbmUsage(unittest.TestCase):
-    """ISS-1: the analyst had the index, grepped instead, and two valid runs were thrown away as 'no index'."""
+    """ISS-5: the analyst had the index, grepped instead, and two valid runs were thrown away as 'no index'."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

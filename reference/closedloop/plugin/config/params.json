@@ -45,6 +45,8 @@
     "_e2e": "One spec, one test (-g), never a suite. Prefer the host runner: no image build, about 3 minutes warm against an hour cold in Docker (product-repo #1), and worktrees run it side by side. It serves the chromium and local-trusted projects only and exits 2, naming the containerized command, for anything else (Clerk-gated projects, visual) or a missing prerequisite.",
     "e2e_host": "pnpm e2e:host -- --project=chromium --project=local-trusted <spec> -g '<test name>'",
     "e2e_containerized": "e2e/run-containerized.sh -- --project=<project> <spec> -g '<test name>'",
+    "e2e_desktop": "pnpm -C apps/desktop exec playwright test --config playwright.config.ts <spec> -g '<test name>'",
+    "_e2e_desktop": "Desktop specs: pass the spec path to playwright. Never narrow the lane with DESKTOP_E2E_CHANGED_SPECS: it narrows only together with DESKTOP_E2E_SMOKE_TAG, and alone `test:e2e` runs the whole lane, about 165 specs (ISS-6).",
     "typecheck": "pnpm typecheck:affected",
     "lint_changed": "pnpm lint:changed",
     "source_gates": "pnpm check:source-gates",
@@ -64,6 +66,15 @@
     "knip.jsonc",
     "packages/database/prisma/migrations/**",
     "apps/desktop/prisma/migrations/**"
+  ],
+  "_machinery_paths": "Revision 5.1 protected machinery: the repository's CI and hook configuration, team agent and skill definitions, and its own lint gates. A change to one needs the human at every autonomy level: gate machinery-check refuses it without a per-path waiver (transition.py waive --gate machinery:<path>, human only), and a recorded scope widening does not cover it. The plugin itself (gate scripts, schemas, agent and reference definitions, skeletons, hooks, config, evals) is protected by location: hook guard-machinery.py refuses any write inside it from a session where the plugin is enabled.",
+  "machinery_paths": [
+    ".github/**",
+    ".claude/**",
+    ".husky/**",
+    "lint-staged.config.js",
+    "biome-plugins/**",
+    "scripts/lint/**"
   ],
   "generated_paths": [
     "pnpm-lock.yaml",
@@ -89,27 +100,109 @@
     "apps/desktop/prisma/**",
     "apps/web/**"
   ],
+  "_components": "Component boundaries for scope-check (Revision 5.1): each glob's matched prefix is one component. A widening into a component the unit's scope does not reach returns the unit to the planner.",
+  "components": ["apps/*", "packages/*", "e2e", "containers", "ops", "docs", "scripts", ".github"],
+  "requirements_critique": {
+    "_comment": "Revision 5.1 chunk 4. The requirements critic runs on PRD sets and on standalone tasks of these tracks (never Fix): blind from the sources first (expected.json), then against the analyst's issues (findings.json); a blocking finding stops requirements (gate requirements-critique, enforced on the operator's ruling of December 21, 2026). production_profile: largest tenant sizes, peak concurrency and service limits; null until the operator binds it, and while null the critic lists scale as an assumption instead of judging it.",
+    "tracks": ["change", "capability"],
+    "production_profile": null
+  },
   "track_floor": {
-    "_initial": true,
+    "_comment": "Each rule raises the floor to the track whose list names it (spec Tracks: Fix has no interface or schema change; Capability is a new service, infrastructure, data store or external integration). Recalibrated December 21, 2026: every real Change task (ISS-11, 12, 5, 13, 8, 6) came out Capability, on a migration or a lint ledger entry. A migration rules out Fix but is Change; protected paths (lint ledgers, CI) are guarded by machinery-check and the human's approval, not by the track. The architect may still raise a task on judgment.",
     "capability_if": [
-      "a migration",
       "a new package or app",
-      "a new dependency",
-      "a new external integration",
-      "any protected path"
+      "a new external integration"
     ],
     "change_if": [
+      "a migration",
+      "a new dependency",
+      "infrastructure configuration",
       "an exported interface changes",
       "more than 300 changed lines"
-    ]
+    ],
+    "infrastructure_paths": [".github/workflows/**", ".github/actions/**", "containers/**", "ops/**", "docker-compose*.yml", "dagger.json", "**/Dockerfile*"]
+  },
+  "unit_loop": {
+    "_comment": "Revision 5.1 unit-loop contract. accept_contest: the implementer accepts or contests each review finding (unit-run.py role --role implementer --mode respond) and triage rules only on contests; off, triage disposes of every finding as before. Turned on once chunk 1 is proven.",
+    "accept_contest": true,
+    "_full_rereview": "When a rework of a full review gets another full review instead of a delta of its interdiff: at min_fixes findings accepted or ruled fix, over over_lines changed lines, at most per_unit times. Set 2026-12-22 from 19 past repeats after a rework: with 6 or more fixes, 8 led to 25 acted findings of medium or higher (10 in files the rework had not touched, which only a full review reads); with fewer, 11 led to 3 (none there). This rule would have run 4 of them and kept 5 of those 10; min_fixes 6 would have run 7 and kept 9. Lines alone predicted little. On trial: trial review-rules in config/trials.json.",
+    "full_rereview": {"min_fixes": 10, "over_lines": 200, "per_unit": 1}
+  },
+  "sandbox": {
+    "_comment": "Roles whose sessions run Bash in Claude Code's OS sandbox: any command runs unprompted (autoAllowBashIfSandboxed), writes reach only the worktree, the unit's own folder and temp, network only the listed hosts and localhost. 795 role runs had 1817 denials, ~93% shell syntax (cd &&, pipelines, $VAR); the sandbox replaces the command-shape allowlist. Content-scoped deny rules (git push, gh, rm) and the hooks still apply. Enabled one role at a time.",
+    "roles": ["test-engineer"],
+    "allowed_domains": ["registry.npmjs.org", "npm.pkg.github.com"],
+    "unix_sockets": ["~/.docker/run/docker.sock", "/var/run/docker.sock"]
   },
   "budgets": {
-    "pr_soft_lines": 4000,
-    "pr_hard_lines": 5000,
+    "_pr_size": "<PR size budget> (Revision 5.1): churn is reported against pr_target_lines and stops at pr_hard_lines; deleted files and generated_paths are not counted.",
+    "pr_target_lines": [1000, 2000],
+    "pr_hard_lines": 4000,
+    "_widening_limit": "Recorded scope widenings one unit may use before scope-check returns it to the planner (Revision 5.1).",
+    "widening_limit": 5,
     "outline_lines": 40,
     "max_units_in_review": 3,
     "rework_rounds": 2,
     "critic_rounds": 3
+  },
+  "limits": {
+    "_comment": "Revision 5.1 Limits, enforced between invocations by scripts/budget-check.py before every role session. Rework rounds, the critic round limit, the scope widening limit and the units-in-review cap stay in `budgets`; maxTurns per role is each agent definition's own `maxTurns` (agents/*.md), the one value Claude Code enforces. A task limit is {base, per_unit}: base plus per_unit for each planned unit. enforce false ships the check report-only: an over-limit run prints OVER (report-only) and still launches.",
+    "_basis": "Starting values (2026-12-18) from the role runs recorded under product-repo .closedloop-ai/delivery (scripts/usage-report.py). Unit cost: max $63.68 (ISS-5 U2), $61.04 (U5, after a rework-limit grant); next $41.47 (ISS-12 U2). Unit turns: max 950 (ISS-12 U2). Unit wall time: max 25.7h (ISS-5 U2, U5), most of it waiting on CI and the human. Task cost: $376.81 over 5 units (ISS-5, about $75 a unit), $120.49 over 2 (ISS-12), $88.17 over 1 (ISS-8), $49.79 over 2 (ISS-11); in flight, ISS-6 has $235.03 with 5 units planned and 3 runs on units. Task turns: 4,745 over 5 units (ISS-5). Task wall time: 69.2h over 5 units (ISS-5), 23.8h over 2 (ISS-13). Delegations of one role on one unit: at most 6 on a delivered unit (ISS-5 U5 test engineer and triage); planning reached 13 planner and 13 plan-critic runs on ISS-5 (with re-plans) and 12 each on ISS-6, the runs the operator called too many. Workstream: PRD-2 architecture alone cost $213.47 over 14 runs. Scope widenings: per unit p50 1, max 6 on a delivered unit (ISS-5 U2) and 11 on ISS-13 U2.",
+    "enforce": false,
+    "unit": {
+      "cost_usd": 100,
+      "turns": 1200,
+      "elapsed_hours": 48
+    },
+    "task": {
+      "cost_usd": {
+        "base": 100,
+        "per_unit": 80
+      },
+      "turns": {
+        "base": 1500,
+        "per_unit": 1000
+      },
+      "elapsed_hours": {
+        "base": 24,
+        "per_unit": 24
+      }
+    },
+    "workstream": {
+      "cost_usd": 1500,
+      "turns": 25000,
+      "elapsed_hours": 336
+    },
+    "delegation_cap": {
+      "default": 8
+    }
+  },
+  "triggers": {
+    "_comment": "Inputs to scripts/triggers.py beyond security_sensitive_paths and track_floor. An added file matching external_interface_paths is a new external interface: the security trigger fires (Revision 5.1 Tracks, Security review). Scanner findings are not an input.",
+    "external_interface_paths": [
+      "apps/api/app/**/route.ts",
+      "apps/app/app/**/route.ts",
+      "apps/web/app/**/route.ts",
+      "apps/realtime/src/**/routes/**",
+      "apps/mcp/src/**/tools/**",
+      "packages/webhooks/**",
+      "packages/realtime-contract/**"
+    ]
+  },
+  "holdout": {
+    "_comment": "Revision 5.1 holdout comparisons: skip a stage on a stable random share of low-risk units (track fix or change, security trigger absent), then compare downstream findings, rework and escapes in the stage ledger. Off: the finding records it needs start now, and a stage is judged only with enough units behind the result. Safety stages are never held out, and none is removed on holdout results.",
+    "enabled": false,
+    "share": "1/10",
+    "stages": [
+      "hygiene"
+    ],
+    "never": [
+      "security"
+    ]
+  },
+  "context_pack": {
+    "_comment": "Revision 5.1 one context pack per unit (scripts/context-pack.py): built before a unit's first role session and named in every role's message. Off until enabled; roles then read units/<U>/context-pack.md first.",
+    "enabled": false
   },
   "sampling": {
     "_initial": true,
@@ -119,47 +212,11 @@
     "fix_merges": "1/10"
   },
   "models": {
-    "_comment": "Pinned 2026-12-08 from the IDs in local transcripts. Gen-1 roles ran almost entirely on opus; the sonnet and haiku assignments below are a change to measure, not a carry-over.",
+    "_comment": "Pinned 2026-12-08 from the IDs in local transcripts; opus and sonnet moved from 5.5 to 5.6 on 2026-12-22. Gen-1 roles ran almost entirely on opus; the sonnet and haiku roles are a change to measure, not a carry-over. The implementer was measured and moved from sonnet to opus on 2026-12-22 (unit-run.py ROLE_TIER).",
     "fable": "claude-fable-5-2",
-    "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-6",
+    "sonnet": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5"
-  },
-  "max_turns": {
-    "_comment": "Max observed turns in gen-1 subagent transcripts x 1.25, rounded up to 10. Roles without a gen-1 analogue are marked initial.",
-    "implementer": 640,
-    "test-engineer": 60,
-    "reviewer": 140,
-    "triage": 270,
-    "requirements-analyst": 130,
-    "planner": {
-      "value": 200,
-      "initial": true
-    },
-    "plan-critic": {
-      "value": 120,
-      "initial": true
-    },
-    "security-reviewer": {
-      "value": 140,
-      "initial": true
-    },
-    "pr-shepherd": {
-      "value": 150,
-      "initial": true
-    },
-    "release-engineer": {
-      "value": 60,
-      "initial": true
-    },
-    "ops-investigator": {
-      "value": 150,
-      "initial": true
-    },
-    "explorer": {
-      "value": 40,
-      "initial": true
-    }
   },
   "gen1_turns": {
     "_source": "scripts/role-turns.py, 2026-12-08",
@@ -208,7 +265,7 @@
   },
   "decision_records": {
     "type": "DOC",
-    "project": "PRO-1",
+    "project": "PRO-90",
     "tag": "adr",
     "initial_status": "IN_REVIEW",
     "system_approved": [
@@ -231,5 +288,13 @@
     "_worktree_resolution": "Verified 2026-12-09: a path passed as `project` resolves to the indexed project whose root contains it, most specific first. An unindexed worktree under the main checkout (.claude/worktrees/) therefore answers from the MAIN index with no error, and repo-relative paths still resolve under the worktree, so the code-review plugin's path check cannot catch it. Only the active session's project auto-syncs; other indexes go stale until re-indexed (worktree index: 54 s). Before any role queries a worktree, git-flow must index it at the current head and confirm index_status root_path equals the worktree; delete it with the worktree. Unit worktrees should live outside the main checkout so an unindexed path fails loudly.",
     "_reindex": "Probed 2026-12-09 (evals/step-4-delivery.md 4.0): two worktrees index concurrently (155 s each, 1.8 GB each), queries answer during another index, re-index after a commit takes 69 s. git-flow re-indexes a unit worktree at stage boundaries only, never per commit.",
     "_one_cache_root": "One daemon serves the whole machine and refuses a second cache root while it runs (daemon.version_conflict reason=cache_root); the refused session silently gets no cbm tools. Every delivery session must use cache_dir. Only proof runs use their own roots, and they run one at a time."
+  },
+  "state": {
+    "_comment": "Revision 5.1 state hardening (scripts/records.py). lease_seconds: how long a wake-up's lease on a task or workstream lasts without a write renewing it. require_expected_version: when true, advance, rebased and plan-revised refuse a request that does not name the record version it was computed from (--expect-version); off until the orchestrator passes it everywhere. stuck_after_hours and in_flight_stale_minutes: what scripts/state-sweep.py reports as stuck work and as an intent left behind. sweep_schedule: unbound; the sweep runs on demand until a scheduler is chosen.",
+    "lease_seconds": 1800,
+    "require_expected_version": false,
+    "stuck_after_hours": 24,
+    "in_flight_stale_minutes": 15,
+    "sweep_schedule": null
   }
 }

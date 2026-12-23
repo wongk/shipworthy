@@ -24,16 +24,20 @@ Usage:
   arch-run.py approve   --dir DIR --by NAME --reason TEXT
       Records the human's approval (or, for a fit note, that the veto window was not used). Never run by a role.
   arch-run.py teardown  --dir DIR                    removes the planning worktree and its index
+  arch-run.py recover   --dir DIR                    finishes a publish or reply a stopped session left in in_flight
+
+workstream.json carries version, lease and in_flight (scripts/records.py). Every write checks that the record on disk
+is still the version this command read, and bumps it; a command refuses a record held under another holder's live
+lease (--holder, or $DELIVERY_LEASE_HOLDER; `transition.py lease --dir` takes one), and one written before these
+fields existed (`transition.py migrate`). Publishing and replying record their intent in in_flight before they
+write to ClosedLoop; a command that finds one left behind finishes or reverses it first, looking in ClosedLoop for
+what the stopped session may already have written, so nothing is created twice.
 
 The roles read a detached checkout of origin/<default> at ~/.cache/delivery/worktrees/<prd>-plan, indexed by
-codebase-memory-mcp, with the same isolation as the planning roles (scripts/plan-run.py). Each run leaves
+codebase-memory-mcp, with the same isolation as the planning roles (scripts/sessions.py Planning). Each run leaves
 runs/<nnn>-<role>-<mode>[-r<n>].{meta.json,brief.json,json,err} in the workstream dir.
 """
 import argparse
-import glob
-import importlib.machinery
-import importlib.util
-import json
 import os
 import re
 import shutil
@@ -41,30 +45,21 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import records as rc  # noqa: E402
+import sessions  # noqa: E402
 from schemas import validate  # noqa: E402
+from sessions import check_script, gate_cmd, keep_answers, last_session, need, now, outputs, sha256  # noqa: E402
+from support import plugin_params as params, read_json_or_exit as read_json, write_json  # noqa: E402
 
-
-def _plan_run():
-    loader = importlib.machinery.SourceFileLoader("plan_run", os.path.join(HERE, "plan-run.py"))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("plan_run", loader))
-    loader.exec_module(mod)
-    return mod
-
-
-pr = _plan_run()
-pr.ROLE_TIER.update({"architect": "opus", "architecture-critic": "opus"})
-pr.MUST_CALL_CBM = tuple(pr.MUST_CALL_CBM) + ("architect", "architecture-critic")
-need, read_json, write_json, sha256, now = pr.need, pr.read_json, pr.write_json, pr.sha256, pr.now
-RULES = os.path.join(pr.REFERENCES, "architecture.md")
-SKELETONS = {"investigation": os.path.join(pr.SKELETONS, "architecture.md"),
-             "evidence": os.path.join(pr.SKELETONS, "evidence.md"),
-             "fit_note": os.path.join(pr.SKELETONS, "fit-note.md"),
-             "verdict": os.path.join(pr.SKELETONS, "arch-verdict.json"),
-             "findings": os.path.join(pr.SKELETONS, "arch-findings.json")}
+ROLES = sessions.Roles({"architect": "opus", "architecture-critic": "opus"},
+                       must_call_cbm=("architect", "architecture-critic"))
+RULES = os.path.join(sessions.REFERENCES, "architecture.md")
+SKELETONS = {"investigation": os.path.join(sessions.SKELETONS, "architecture.md"),
+             "evidence": os.path.join(sessions.SKELETONS, "evidence.md"),
+             "fit_note": os.path.join(sessions.SKELETONS, "fit-note.md"),
+             "verdict": os.path.join(sessions.SKELETONS, "arch-verdict.json"),
+             "findings": os.path.join(sessions.SKELETONS, "arch-findings.json")}
 DOC_REF = re.compile(r"\bDOC-\d+\b")
-# After this many critic rounds, should_fix findings no longer send the document back: they go to the human with it,
-# as notes for planning (PRD-3: each round found new inventory gaps that changed no recommendation, $20 a revision).
-CRITIC_ROUNDS = 3
 
 
 def ws_path(d):
@@ -77,14 +72,60 @@ def workstream(d):
     return ws
 
 
-def as_state(ws):
-    """The fields of a task state plan-run's worktree, index and launch read."""
-    return {"task_id": ws["prd"], "source": [s["slug"] for s in ws["sources"] if s.get("slug")]}
+def planning():
+    return sessions.Planning(ROLES, params=params)
+
+
+def workspace(d, ws):
+    """The planning sessions' record of the workstream: its planning worktree is <prd>-plan."""
+    return sessions.Workspace(d, ws["prd"])
+
+
+HOLDER = []  # the lease holder writable() read the record for: put() holds every later write of this command to it
+
+
+def put(d, ws):
+    """Write ws if the record on disk is still the version it was read at and not leased to another holder since;
+    renew the writer's own lease; bump the version."""
+    who = HOLDER[0] if HOLDER else rc.holder()
+    with rc.ws_lock(d):
+        if os.path.exists(ws_path(d)):
+            disk = rc.ws_load(d)
+            need(rc.migrated(ws) and rc.migrated(disk), f"workstream.json predates the concurrency fields: "
+                 f"{rc.migrate_hint(d)}")
+            need(disk["version"] == ws["version"], f"stale: workstream.json moved to version {disk['version']} "
+                 f"since this command read version {ws['version']}; run it again")
+            try:
+                rc.check_lease(disk, who)
+            except rc.Conflict as e:
+                sys.exit(str(e))
+        rc.renew(ws, who)
+        rc.ws_save(d, ws)
 
 
 def log(d, ws, event, **kw):
     ws.setdefault("history", []).append(dict({"at": now(), "event": event}, **kw))
-    write_json(ws_path(d), ws)
+    put(d, ws)
+
+
+def writable(d, a):
+    """The workstream record for a command that writes: migrated, not leased to another holder, and with any intent
+    left behind finished first. The holder named here is the one every later put() of the command checks and
+    renews."""
+    who = rc.holder(getattr(a, "holder", None))
+    HOLDER[:] = [who]
+    ws = workstream(d)
+    try:
+        rc.require_migrated(ws, d, "workstream.json")
+        rc.check_lease(ws, who)
+    except rc.Conflict as e:
+        sys.exit(str(e))
+    if ws.get("in_flight"):
+        recover_in_flight(d, ws)
+        ws = workstream(d)
+    need(getattr(a, "cmd", None) in ("teardown", "recover") or not (ws.get("close") or {}).get("closed"),
+         f"{ws['prd']} is closed (prd-close.py)")
+    return ws
 
 
 def arch_file(d):
@@ -98,7 +139,7 @@ def evidence_file(d):
 def gate(d):
     """(passed, output) of validate-architecture on the workstream dir."""
     import subprocess
-    p = subprocess.run([os.path.join(pr.GATES, "validate-architecture"), "--task-dir", os.path.abspath(d)],
+    p = subprocess.run([os.path.join(sessions.GATES, "validate-architecture"), "--task-dir", os.path.abspath(d)],
                        capture_output=True, text=True)
     return p.returncode == 0, (p.stdout + p.stderr).strip()
 
@@ -134,7 +175,10 @@ def cleared(d):
     if not doc["classification_agrees"]:
         return False, "the critic disagrees with the classification: revise"
     left = [f["id"] for f in open_findings(d, doc)]
-    if left and rounds(d) < CRITIC_ROUNDS:
+    # After budgets.critic_rounds critic rounds, should_fix findings no longer send the document back: they go to the
+    # human with it, as notes for planning (PRD-2: each round found new inventory gaps that changed no
+    # recommendation, $20 a revision).
+    if left and rounds(d) < sessions.critic_budget(params):
         return False, f"should_fix finding(s) {', '.join(left)} neither fixed nor disputed: revise"
     if left:
         return True, f"cleared after {rounds(d)} revision rounds; should_fix {', '.join(left)} go to planning as notes (critic/findings.json)"
@@ -143,26 +187,27 @@ def cleared(d):
 
 def rounds(d):
     """Revision rounds so far: the critic findings archived by revise."""
-    return len(glob.glob(os.path.join(d, "critic", "findings.r*.json")))
+    return sessions.critic_rounds(os.path.join(d, "critic"))
 
 
 # Commands
 
 def cmd_init(a):
     prd = a.prd.upper()
-    d = a.dir or os.path.join(os.path.expanduser(pr.params()["repo"]["root"]), ".closedloop-ai", "delivery",
+    d = a.dir or os.path.join(os.path.expanduser(params()["repo"]["root"]), ".closedloop-ai", "delivery",
                               prd.lower())
     need(not os.path.exists(ws_path(d)), f"{ws_path(d)} exists: this workstream is already set up")
     src = os.path.join(d, "sources")
     os.makedirs(src, exist_ok=True)
     snap, todo, seen = [], [prd] + [s.upper() for s in a.source or []], set()
+    import closedloop
     while todo:
         slug = todo.pop(0)
         if slug in seen:
             continue
         seen.add(slug)
         try:
-            text, version, sha = pr.fetch(slug)
+            text, version, sha = closedloop.Client().content(slug)
         except (RuntimeError, OSError, ValueError) as e:
             sys.exit(f"fetching {slug} from ClosedLoop: {e}")
         path = os.path.join(src, f"{slug}.md")
@@ -178,7 +223,7 @@ def cmd_init(a):
         snap.append({"slug": None, "file": os.path.abspath(dest), "sha256": sha256(dest), "from": os.path.abspath(f)})
     first = open(snap[0]["file"], encoding="utf-8").readline()
     ws = {"prd": prd, "title": first.lstrip("# ").strip(), "created_at": now(), "sources": snap,
-          "architecture": {}, "history": []}
+          "architecture": {}, "history": [], "version": 0, "lease": None, "in_flight": None}
     log(d, ws, "init")
     print(f"workstream {d}: " + ", ".join(f"{s['slug']} v{s['version']}" if s.get("slug") else
                                          os.path.basename(s["file"]) for s in snap))
@@ -191,25 +236,20 @@ def critic_round(d):
     need(open_findings(d, doc) or not doc["classification_agrees"],
          "nothing to revise: no blocking or should_fix finding is open and the critic agrees with the classification")
     c = os.path.join(d, "critic")
-    n = len(glob.glob(os.path.join(c, "findings.r*.json")))
-    if n and read_json(os.path.join(c, f"findings.r{n}.json")) == doc:
-        return n
-    n += 1
-    shutil.copy(os.path.join(c, "findings.json"), os.path.join(c, f"findings.r{n}.json"))
-    shutil.copy(arch_file(d), os.path.join(c, f"architecture.r{n}.md"))
-    return n
+    return sessions.archived_round(c, doc) or sessions.keep_critic_round(c, sessions.critic_rounds(c) + 1,
+                                                                        arch_file(d), "architecture")
 
 
 def cmd_architect(a):
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
+    ws = writable(d, a)
     need(not ws["architecture"].get("approved_at"), "the architecture is approved: a change is a new workstream step")
-    st = as_state(ws)
-    check = pr.check_script(d, f"architect-{a.mode}", [pr.gate_cmd("validate-architecture", d)])
+    run, space = planning(), workspace(d, ws)
+    check = check_script(d, f"architect-{a.mode}", [gate_cmd("validate-architecture", d)])
     writes = [(arch_file(d), False), (evidence_file(d), False), (os.path.join(d, "verdict.json"), False)]
     resume, rnd = None, None
     if a.mode == "revise":
-        sid = pr.last_session(d, "architect")
+        sid = last_session(d, "architect")
         need(sid, "no architect session to resume: run architect --mode write first")
         rnd = critic_round(d)
         resume = (sid, f"The architecture critic reviewed your document. Its findings are in "
@@ -217,23 +257,23 @@ def cmd_architect(a):
                        "finding, or dispute it by id in the verdict's disputes with evidence. Run the gates again "
                        f"({check}) and rewrite the verdict.")
     elif a.answers:
-        sid = pr.last_session(d, "architect")
+        sid = last_session(d, "architect")
         need(sid, "no architect session to resume with answers")
-        answers = pr.keep_answers(d, "architect", a.answers)
+        answers = keep_answers(d, "architect", a.answers)
         resume = (sid, f"The human answered your questions in {answers}. Treat the answers as requirements, finish "
                        f"the document, run the gates again ({check}), and write the verdict again.")
-    with pr.cbm_lock():
-        rec = pr.prepare(d, st)
+    with run.lock(space):
+        rec = run.prepare(space)
         if resume:
-            pr.launch(d, st, rec, "architect", a.mode if a.mode == "revise" else "answers", writes=writes,
-                      check=check, model=a.model, resume=resume, rnd=rnd)
+            run.launch(space, rec, "architect", a.mode if a.mode == "revise" else "answers", writes=writes,
+                       check=check, model=a.model, resume=resume, rnd=rnd)
         else:
             brief = {"prd": ws["prd"], "role": "architect", "requirements": [s["file"] for s in ws["sources"]],
                      "repo_root": rec["worktree"], "base_commit": rec["base"], "cbm_project": rec["cbm_project"],
                      "rules": RULES, "skeletons": {k: SKELETONS[k] for k in ("investigation", "evidence", "fit_note", "verdict")},
                      "out_dir": d, "gates": check}
-            pr.launch(d, st, rec, "architect", a.mode, writes=writes, check=check, model=a.model, brief=brief)
-    pr.outputs(d, "architecture.md", "verdict.json")
+            run.launch(space, rec, "architect", a.mode, writes=writes, check=check, model=a.model, brief=brief)
+    outputs(d, "architecture.md", "verdict.json")
     ok, out = gate(d)
     verdict = read_json(os.path.join(d, "verdict.json")) or {}
     ws = workstream(d)
@@ -248,14 +288,14 @@ def cmd_architect(a):
 
 def cmd_critic(a):
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
+    ws = writable(d, a)
     ok, out = gate(d)
     need(ok, f"validate-architecture fails; the architect fixes that before any review:\n{out}")
     os.makedirs(os.path.join(d, "critic"), exist_ok=True)
     out_file = os.path.join(d, "critic", "findings.json")
-    st = as_state(ws)
-    with pr.cbm_lock():
-        rec = pr.prepare(d, st)
+    run, space = planning(), workspace(d, ws)
+    with run.lock(space):
+        rec = run.prepare(space)
         n = rounds(d)
         brief = {"prd": ws["prd"], "role": "architecture-critic", "round": n + 1,
                  "prior_findings": [os.path.join(d, "critic", f"findings.r{i}.json") for i in range(1, n + 1)],
@@ -263,12 +303,13 @@ def cmd_critic(a):
                  "verdict": os.path.join(d, "verdict.json"), "requirements": [s["file"] for s in ws["sources"]],
                  "repo_root": rec["worktree"], "base_commit": rec["base"], "cbm_project": rec["cbm_project"],
                  "rules": RULES, "skeletons": {"findings": SKELETONS["findings"]}, "out_file": out_file}
-        pr.launch(d, st, rec, "architecture-critic", "review", writes=[(out_file, False)], check=None,
-                  model=a.model, brief=brief)
-    pr.outputs(d, "critic/findings.json")
+        run.launch(space, rec, "architecture-critic", "review", writes=[(out_file, False)], check=None,
+                   model=a.model, brief=brief)
+    outputs(d, "critic/findings.json")
     doc = findings(d)
     need(doc is not None, "critic/findings.json carries an architecture_sha256 that is not architecture.md's: rerun")
     grades = {g: sum(f["grade"] == g for f in doc["findings"]) for g in ("blocking", "should_fix", "note")}
+    ws = workstream(d)  # the session ran for minutes: write onto the record as it stands, as architect does
     log(d, ws, "critic", **grades, classification_agrees=doc["classification_agrees"])
     print(f"critic: {grades}, classification_agrees={doc['classification_agrees']}; {cleared(d)[1]}")
 
@@ -295,9 +336,13 @@ def body(d, ws):
                             "checked by the architecture critic. Approve it, or comment, in ClosedLoop.\n")
 
 
+def doc_title(ws):
+    return f"Architecture: {ws['title']}"
+
+
 def cmd_publish(a):
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
+    ws = writable(d, a)
     arch = ws["architecture"]
     ok, why = cleared(d)
     need(ok, why)
@@ -305,22 +350,86 @@ def cmd_publish(a):
     need(not arch.get("approved_at"), "already approved")
     import closedloop
     cl = closedloop.Client(write=True)
-    text = body(d, ws)
+    text, sha = body(d, ws), sha256(arch_file(d))
     if arch.get("doc"):
-        need(arch.get("published_sha256") != sha256(arch_file(d)), f"{arch['doc']} already holds this text")
+        need(arch.get("published_sha256") != sha, f"{arch['doc']} already holds this text")
+    # The intent goes on record before ClosedLoop is written: a stopped session leaves it for recover_publish.
+    rc.begin(ws, f"{ws['prd']}:publish:{sha[:12]}", "publish", doc=arch.get("doc"), sha256=sha)
+    put(d, ws)
+    if arch.get("doc"):
         cl.call("create-document-version", documentId=arch["doc"], content=text)
         doc = arch["doc"]
     else:
-        r = cl.call("create-document", type="DOC", title=f"Architecture: {ws['title']}", content=text,
-                    status="IN_REVIEW")
+        r = cl.call("create-document", type="DOC", title=doc_title(ws), content=text, status="IN_REVIEW")
         doc = r.get("slug") or (r.get("document") or {}).get("slug")
         need(doc, f"create-document returned no slug: {str(r)[:300]}")
-        cl.call("create-artifact-link", sourceId=ws["prd"], targetId=doc, linkType="PRODUCES")
         arch["doc"] = doc
         arch["web_url"] = r.get("webUrl")
-    arch["published_sha256"] = sha256(arch_file(d))
+        put(d, ws)
+        cl.call("create-artifact-link", sourceId=ws["prd"], targetId=doc, linkType="PRODUCES")
+    arch["published_sha256"] = sha
+    rc.clear(ws)
     log(d, ws, "publish", doc=doc)
     print(f"published {doc} {arch.get('web_url') or ''}")
+
+
+def find_docs(cl, title):
+    """Slugs of DOC documents titled exactly `title`, from ClosedLoop's search; exits when the answer is unreadable,
+    since "none found" would create the document twice."""
+    r = cl.call("search", q=title[:200])
+    docs = r.get("documents") if isinstance(r, dict) else None
+    need(isinstance(docs, list), f"ClosedLoop search returned no document list ({str(r)[:200]}): cannot tell whether "
+         "the stopped publish created the document; look for it and record it by hand")
+    return [x.get("slug") for x in docs if isinstance(x, dict) and x.get("title") == title
+            and str(x.get("type", "")).upper() == "DOC" and x.get("slug")]
+
+
+def recover_publish(d, ws, cl):
+    """Finish or reverse a publish a stopped session left behind. The document may or may not exist, its PRODUCES
+    link may be missing, and a new version may or may not have been appended: each is checked, never assumed."""
+    arch = ws["architecture"]
+    inf = ws["in_flight"]
+    if not arch.get("doc"):
+        found = find_docs(cl, doc_title(ws))
+        need(len(found) <= 1, f"{len(found)} documents are titled {doc_title(ws)!r} ({', '.join(found)}): the human "
+             "decides which one is this workstream's; record it in workstream.json's architecture.doc")
+        if not found:
+            rc.clear(ws)
+            log(d, ws, "recover", transition="publish", outcome="reversed: nothing was created")
+            print(f"RECOVERED {inf['event']}: nothing reached ClosedLoop; publish again")
+            return
+        arch["doc"] = found[0]
+    links = cl.call("list-artifact-links", artifactId=ws["prd"], limit=100)
+    have = {(x["linkType"], x["source"]["slug"], x["target"]["slug"]) for x in links.get("items", [])}
+    if ("PRODUCES", ws["prd"], arch["doc"]) not in have:
+        cl.call("create-artifact-link", sourceId=ws["prd"], targetId=arch["doc"], linkType="PRODUCES")
+    text, _, _ = cl.content(arch["doc"])
+    held = text.strip() == body(d, ws).strip() and sha256(arch_file(d)) == (inf.get("detail") or {}).get("sha256")
+    if held:
+        arch["published_sha256"] = sha256(arch_file(d))
+    rc.clear(ws)
+    log(d, ws, "recover", transition="publish", doc=arch["doc"],
+        outcome="finished" if held else "document found; this text is not on it: publish again")
+    print(f"RECOVERED {inf['event']}: {arch['doc']} " + ("holds this text" if held else "found; publish again"))
+
+
+def recover_in_flight(d, ws):
+    inf = ws["in_flight"]
+    import closedloop
+    cl = closedloop.Client(write=True)
+    if inf["transition"] == "publish":
+        recover_publish(d, ws, cl)
+    elif inf["transition"] == "reply":
+        post_replies(d, ws, cl, int(inf["detail"]["round"]))
+    else:
+        sys.exit(f"in_flight {inf['transition']} ({inf['event']}) was left behind and arch-run.py cannot finish it: "
+                 "ask the human")
+
+
+def cmd_recover(a):
+    d = os.path.abspath(a.dir)
+    ws = writable(d, a)  # finishes what it finds
+    print(f"nothing left in flight (version {ws['version']})")
 
 
 MARK = "— delivery architect"
@@ -363,7 +472,7 @@ def cmd_discuss(a):
     they said in chat). Threads the architect itself posted, and threads with no comment since the last round,
     are left out."""
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
+    ws = writable(d, a)
     arch = ws["architecture"]
     need(arch.get("doc"), "nothing published to discuss: run arch-run.py publish first")
     need(not arch.get("approved_at"), "the architecture is approved")
@@ -386,20 +495,20 @@ def cmd_discuss(a):
     threads, answers = os.path.join(rd, "threads.json"), os.path.join(rd, "answers.json")
     write_json(threads, {"doc": arch["doc"], "round": n, "threads": todo})
     write_json(os.path.join(rd, "raw.json"), raw)
-    sid = pr.last_session(d, "architect")
+    sid = last_session(d, "architect")
     need(sid, "no architect session to resume")
-    check = pr.check_script(d, "architect-discuss", [pr.gate_cmd("validate-architecture", d)])
+    check = check_script(d, "architect-discuss", [gate_cmd("validate-architecture", d)])
     rules = (f" Read the rules again first ({RULES}): they may have changed since you wrote the document, and the "
              f"document must meet them now (evidence.md's template is {SKELETONS['evidence']}).")
-    st = as_state(ws)
-    with pr.cbm_lock():
-        rec = pr.prepare(d, st)
-        pr.launch(d, st, rec, "architect", "discuss", writes=[(arch_file(d), False),
-                  (evidence_file(d), False), (os.path.join(d, "verdict.json"), False), (answers, False)], check=check, model=a.model or "opus",
-                  resume=(sid, f"The human has read the published document and commented. Follow '## Discussion' in "
-                               f"your instructions: the threads are in {threads}; write your answers to {answers}, "
-                               f"make the changes in architecture.md, and run the gates again ({check})." + rules), rnd=n)
-    pr.outputs(d, os.path.relpath(answers, d))
+    run, space = planning(), workspace(d, ws)
+    with run.lock(space):
+        rec = run.prepare(space)
+        run.launch(space, rec, "architect", "discuss", writes=[(arch_file(d), False),
+                   (evidence_file(d), False), (os.path.join(d, "verdict.json"), False), (answers, False)], check=check, model=a.model or "opus",
+                   resume=(sid, f"The human has read the published document and commented. Follow '## Discussion' in "
+                                f"your instructions: the threads are in {threads}; write your answers to {answers}, "
+                                f"make the changes in architecture.md, and run the gates again ({check})." + rules), rnd=n)
+    outputs(d, os.path.relpath(answers, d))
     ok, out = gate(d)
     print(out)
     need(ok, "validate-architecture fails after the discussion round; resume the architect")
@@ -419,7 +528,7 @@ def cmd_reply(a):
     """Post the last discussion round's answers on the published document, each under the passage its thread
     is anchored to (ClosedLoop's tools cannot reply inside a thread). Run after publish when the text changed."""
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
+    ws = writable(d, a)
     arch, disc = ws["architecture"], ws.get("discussion") or {}
     n = disc.get("rounds")
     need(n, "no discussion round to reply for")
@@ -427,26 +536,59 @@ def cmd_reply(a):
          "architecture.md changed since it was published: run the critic and publish first")
     rd = os.path.join(d, "discussion", f"r{n}")
     need(not os.path.exists(os.path.join(rd, "replied.json")), f"round {n} is already replied to")
-    threads = {t["id"]: t for t in read_json(os.path.join(rd, "threads.json"))["threads"]}
     import closedloop
-    cl = closedloop.Client(write=True)
-    posted = []
+    rc.begin(ws, f"{ws['prd']}:reply:r{n}", "reply", round=n)
+    put(d, ws)
+    post_replies(d, ws, closedloop.Client(write=True), n)
+
+
+def ref_tag(n, thread_id):
+    """The tag that ends each reply: it finds a reply a stopped session posted but did not record."""
+    return f"(ref r{n}-{thread_id})"
+
+
+def post_replies(d, ws, cl, n):
+    """Post round n's replies not yet posted. replying.json records each post's intent before it and the post after
+    it; a post whose intent has no record is looked for on the document by its tag before it is posted again."""
+    import closedloop
+    arch = ws["architecture"]
+    rd = os.path.join(d, "discussion", f"r{n}")
+    progress_path = os.path.join(rd, "replying.json")
+    progress = read_json(progress_path) or {"posted": [], "intent": None}
+    done = {p["thread"] for p in progress["posted"]}
+    if progress.get("intent"):
+        raw = cl.call("get-document-comments", documentId=arch["doc"])
+        tag = ref_tag(n, progress["intent"])
+        if any(tag in c["body"] for t in threads_of(raw) for c in t["comments"]):
+            progress["posted"].append({"thread": progress["intent"], "anchored": None, "recovered": True})
+            done.add(progress["intent"])
+        progress["intent"] = None
+        write_json(progress_path, progress)
+    threads = {t["id"]: t for t in read_json(os.path.join(rd, "threads.json"))["threads"]}
     for ans in read_json(os.path.join(rd, "answers.json")) or []:
         t = threads.get(str(ans["thread"]))
-        if t is None or t["id"].startswith("chat-"):
+        if t is None or t["id"].startswith("chat-") or t["id"] in done:
             continue
         quote = t["comments"][-1]["body"].strip().replace("\n", " ")
         quote = quote if len(quote) <= 90 else quote[:87] + "..."
         changed = f"\n\nChanged: {', '.join(ans['changed'])}." if ans.get("changed") else ""
-        body = f"Re: “{quote}”\n\n{ans['reply']}{changed}\n\n{MARK}, round {n}"
+        body = f"Re: “{quote}”\n\n{ans['reply']}{changed}\n\n{MARK}, round {n} {ref_tag(n, t['id'])}"
+        progress["intent"] = t["id"]
+        write_json(progress_path, progress)
         try:
             cl.call("create-document-thread", documentId=arch["doc"], body=body,
                     **({"anchorText": t["anchor"]} if t.get("anchor") else {}))
-            posted.append({"thread": t["id"], "anchored": bool(t.get("anchor"))})
+            anchored = bool(t.get("anchor"))
         except closedloop.ClosedLoopError:  # the anchor text changed with the revision: post it unanchored
             cl.call("create-document-thread", documentId=arch["doc"], body=body)
-            posted.append({"thread": t["id"], "anchored": False})
+            anchored = False
+        progress["posted"].append({"thread": t["id"], "anchored": anchored})
+        progress["intent"] = None
+        write_json(progress_path, progress)
+        done.add(t["id"])
+    posted = progress["posted"]
     write_json(os.path.join(rd, "replied.json"), {"at": now(), "posted": posted})
+    rc.clear(ws)
     log(d, ws, "reply", round=n, posted=len(posted))
     print(f"posted {len(posted)} repl(ies) on {arch['doc']}")
 
@@ -454,7 +596,7 @@ def cmd_reply(a):
 def cmd_approve(a):
     need(not os.environ.get("DELIVERY_ROLE"), "a role may not run approve: only the human approves an architecture")
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
+    ws = writable(d, a)
     arch = ws["architecture"]
     need(not arch.get("approved_at"), "already approved")
     ok, why = cleared(d)
@@ -469,28 +611,16 @@ def cmd_approve(a):
 
 def cmd_teardown(a):
     d = os.path.abspath(a.dir)
-    ws = workstream(d)
-    st = as_state(ws)
-    rec = read_json(pr.planning_path(d)) or {}
-    wt = os.path.join(pr.WORKTREES, f"{pr.task_key(st)}-plan")
-    if os.path.isdir(wt):
-        pr.sh("git", "-C", os.path.expanduser(pr.params()["repo"]["root"]), "worktree", "remove", "--force", wt)
-        print(f"removed {wt}")
-    if rec.get("cbm_project"):
-        pr.cbm(st, "delete_project", {"project": rec["cbm_project"]})
-        print(f"removed the index {rec['cbm_project']}")
-    mcp = os.path.join(pr.MCP_DIR, f"{pr.task_key(st)}-plan.json")
-    if os.path.exists(mcp):
-        os.remove(mcp)
-    if rec:
-        rec["torn_down_at"] = now()
-        write_json(pr.planning_path(d), rec)
+    ws = writable(d, a)
+    run, space = planning(), workspace(d, ws)
+    run.teardown(space, "removed the index {project}")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=("init", "architect", "critic", "status", "publish", "discuss", "reply", "approve",
-                                    "teardown"))
+                                    "teardown", "recover"))
+    ap.add_argument("--holder", help="the lease holder running this command (default $DELIVERY_LEASE_HOLDER)")
     ap.add_argument("--notes", help="discuss: a file of what the human said in chat, discussed as one more thread")
     ap.add_argument("--dir")
     ap.add_argument("--prd")
@@ -516,7 +646,7 @@ def main(argv=None):
         ap.error("approve needs --by and --reason")
     {"init": cmd_init, "architect": cmd_architect, "critic": cmd_critic, "status": cmd_status,
      "publish": cmd_publish, "discuss": cmd_discuss, "reply": cmd_reply, "approve": cmd_approve,
-     "teardown": cmd_teardown}[a.cmd](a)
+     "teardown": cmd_teardown, "recover": cmd_recover}[a.cmd](a)
 
 
 if __name__ == "__main__":

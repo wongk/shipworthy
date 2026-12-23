@@ -130,6 +130,20 @@ class Replan(unittest.TestCase):
         self.ok("advance", self.task, "--unit", "U2", "--to", "build")
         self.assertNotIn("rebrief_needed", self.unit("U2"))
 
+    def test_a_revised_plan_moves_planned_units_behind_their_new_dependencies(self):
+        # ISS-10: plan v2 put U3 behind a new U6, and the record kept U3 behind U2 only.
+        text = ("# Plan v2\n\n## Tasks\n\n### U2: two\n\n- **Depends on:** U1\n\n### U3: three\n\n"
+                "- **Depends on:** U4 (which depends on U2)\n\n### U4: four\n\n- **Depends on:** U2\n")
+        self.refused("U3 depends on U4, which the record does not have: add-unit it first", "plan-revised",
+                     self.task, "--version", "2", "--sha256", hashlib.sha256(text.encode()).hexdigest(), "--path",
+                     self.plan_file("plan.v2.md", text))
+        self.assertIsNone(self.state()["plan"]["version"])
+        self.ok("add-unit", self.task, "--id", "U4", "--title", "U4", "--depends-on", "U2")
+        code, out = self.revise(text)
+        self.assertEqual(code, 0, out)
+        self.assertIn("DEPENDS U3 depends on U4, U2 (was nothing)", out)
+        self.assertEqual((self.unit("U2")["depends_on"], self.unit("U3")["depends_on"]), (["U1"], ["U4", "U2"]))
+
     def test_a_failing_plan_gate_keeps_the_old_version(self):
         write_gate(self.gates, "plan-gate", 1, "U2 and U3 both touch file x")
         code, out = self.revise()

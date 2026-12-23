@@ -3,7 +3,7 @@
 the unit's HEAD.
 
 The repo's push checks are the `pnpm check:*` lines of `scripts/verify.ts --scope=push --list`, the checks its
-pre-push hook runs (under a minute): ISS-1 U3 passed every gate and was refused at push, after review, by a
+pre-push hook runs (under a minute): ISS-5 U3 passed every gate and was refused at push, after review, by a
 stale `check:source-gates` allowlist entry. One that also fails at the unit's base is pre-existing, not a problem.
 
 A related vitest command that fails is rerun with a JSON report, and its failing files are rerun at the unit's
@@ -32,36 +32,6 @@ TAIL = 20
 BIOME_EXT = (".ts", ".tsx", ".js", ".jsx", ".json")
 RELATED = os.path.join(c.SCRIPTS, "related-tests.py")
 PENDING = re.compile(r"have not yet been applied", re.I)
-
-
-def unit_ctx():
-    a = c.args()
-    if not a.unit:
-        raise c.Uncomputable("--unit is required")
-    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
-    if u is None:
-        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
-    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
-        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
-    if not u.get("base"):
-        raise c.Uncomputable(f"unit {a.unit} has no base commit")
-    return a, u, u["worktree"], u["base"]
-
-
-def git(wt, *args, ok=(0,)):
-    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True, encoding="utf-8",
-                         errors="replace")
-    if out.returncode not in ok:
-        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
-    return out
-
-
-def dirty(wt):
-    lines = git(wt, "status", "--porcelain").stdout.splitlines()
-    if not lines:
-        return []
-    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
-            "evidence binds to commits: commit or discard them"]
 
 
 def tail(text):
@@ -149,13 +119,13 @@ def failing(head, run_dir, files, wt):
 
 def at_base(wt, base, fn):
     """fn() with the worktree checked out at base, then back on the branch (or commit) it was on."""
-    back = git(wt, "symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1)).stdout.strip() or \
-        git(wt, "rev-parse", "HEAD").stdout.strip()
-    git(wt, "checkout", "-q", "--detach", base)
+    back = c.run_git(wt, "symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1)).stdout.strip() or \
+        c.run_git(wt, "rev-parse", "HEAD").stdout.strip()
+    c.run_git(wt, "checkout", "-q", "--detach", base)
     try:
         return fn()
     finally:
-        git(wt, "checkout", "-q", back)
+        c.run_git(wt, "checkout", "-q", back)
 
 
 FAIL_LINE = re.compile(r"^\s*FAIL\s+(?:\|[^|\n]*\|\s+)?(\S+\.(?:test|spec)\.\w+)(?:\s+>\s+(.*\S))?\s*$", re.M)
@@ -164,7 +134,7 @@ FAIL_LINE = re.compile(r"^\s*FAIL\s+(?:\|[^|\n]*\|\s+)?(\S+\.(?:test|spec)\.\w+)
 def excused(cmd, output, wt, base):
     """(pre-existing failures, flaky failures) of a failed related-test command when those are all its failures;
     else None. The base is judged on the failing files alone, so HEAD is too: a test that only times out beside the
-    whole set is not a regression (ISS-15 U1: 25 s of a 30 s limit, at the base as well)."""
+    whole set is not a regression (ISS-12 U1: 25 s of a 30 s limit, at the base as well)."""
     parsed = vitest_parts(cmd)
     if not parsed:
         return None
@@ -182,7 +152,7 @@ def excused(cmd, output, wt, base):
         if now is None:
             return None
     flaky = sorted(seen - now)
-    if any(git(wt, "diff", "--quiet", f"{base}...HEAD", "--", f, ok=(0, 1)).returncode for f, _ in flaky):
+    if any(c.run_git(wt, "diff", "--quiet", f"{base}...HEAD", "--", f, ok=(0, 1)).returncode for f, _ in flaky):
         return None
     if not now:
         return [], flaky
@@ -194,7 +164,7 @@ def pre_existing(head, run_dir, now, wt, base):
     """The failures `now` when the base fails every one of them too; else None."""
     paths = sorted({f for f, _ in now})
     on_base = [os.path.relpath(p, os.path.normpath(run_dir)) for p in paths
-               if git(wt, "cat-file", "-e", f"{base}:{p}", ok=(0, 1, 128)).returncode == 0]
+               if c.run_git(wt, "cat-file", "-e", f"{base}:{p}", ok=(0, 1, 128)).returncode == 0]
     if len(on_base) != len(paths):
         return None
     then = at_base(wt, base, lambda: failing(head, run_dir, on_base, wt))
@@ -246,12 +216,12 @@ def push_checks(wt):
 
 
 def main():
-    a, _, wt, base = unit_ctx()
-    problems = dirty(wt)
+    a, _, wt, base = c.unit_ctx()
+    problems = c.dirty(wt)
     if problems:
         c.finish(problems, "")
     rng = f"{base}...HEAD"
-    ws = git(wt, "diff", "--check", rng, ok=(0, 1, 2))
+    ws = c.run_git(wt, "diff", "--check", rng, ok=(0, 1, 2))
     if ws.returncode != 0:
         if not ws.stdout.strip():
             raise c.Uncomputable(f"git diff --check: {ws.stderr.strip()[:300]}")
@@ -262,7 +232,7 @@ def main():
         # Before the slow checks, so a stale schema stops the gate before a typecheck it would throw away.
         schema_current(a, wt)
 
-    changed = [p for p in git(wt, "diff", "--name-only", "--diff-filter=d", "-z", rng).stdout.split("\0") if p]
+    changed = [p for p in c.run_git(wt, "diff", "--name-only", "--diff-filter=d", "-z", rng).stdout.split("\0") if p]
     lintable = [p for p in changed if p.endswith(BIOME_EXT) and os.path.isfile(os.path.join(wt, p))]
     if lintable:
         problems.append(check("biome", ["npx", "biome", "check", "--no-errors-on-unmatched", *lintable], wt))

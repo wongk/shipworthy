@@ -20,7 +20,7 @@ TRIGGERS = "\n".join(f"- **T{i}** {{t{i}}} — reason {i}" for i in range(1, 8))
 
 INVESTIGATION = """# Architecture: Issue sync
 
-**PRD:** PRD-5 v3 | **Classification:** investigation | **Base commit:** {base}
+**PRD:** PRD-9 v3 | **Classification:** investigation | **Base commit:** {base}
 
 ## Summary
 
@@ -89,7 +89,7 @@ Receives pull request events.
 
 FIT = """# Architecture fit: Multi-project issues
 
-**PRD:** PRD-6 v1 | **Classification:** fit | **Base commit:** {base}
+**PRD:** PRD-8 v1 | **Classification:** fit | **Base commit:** {base}
 
 It extends the project membership table.
 
@@ -123,7 +123,7 @@ def investigation(**kw):
     return INVESTIGATION.format(**args), EVIDENCE.format(**args)
 
 
-def verdict(kind="investigation", prd="PRD-5", assumptions=("A-1",), **kw):
+def verdict(kind="investigation", prd="PRD-9", assumptions=("A-1",), **kw):
     return dict({"prd": prd, "classification": kind, "status": "done", "base_commit": BASE, "summary": "s",
                  "assumptions": list(assumptions), "questions": []}, **kw)
 
@@ -155,11 +155,11 @@ class Gate(unittest.TestCase):
         self.assertIn("architecture ok: investigation", out)
 
     def test_a_well_formed_fit_note_passes(self):
-        code, out = self.run_gate(FIT.format(base=BASE, triggers=triggers()), verdict("fit", "PRD-6", ()))
+        code, out = self.run_gate(FIT.format(base=BASE, triggers=triggers()), verdict("fit", "PRD-8", ()))
         self.assertEqual(code, 0, out)
 
     def test_a_fit_note_with_a_trigger_holding_must_be_an_investigation(self):
-        code, out = self.run_gate(FIT.format(base=BASE, triggers=triggers(t2=True)), verdict("fit", "PRD-6", ()))
+        code, out = self.run_gate(FIT.format(base=BASE, triggers=triggers(t2=True)), verdict("fit", "PRD-8", ()))
         self.assertEqual(code, 1)
         self.assertIn("a fit note with trigger(s) T2 holding", out)
 
@@ -207,7 +207,7 @@ class Gate(unittest.TestCase):
 
     def test_size_limits(self):
         text = FIT.format(base=BASE, triggers=triggers()) + "\n".join("x" for _ in range(80))
-        self.assertIn("fit is ", self.run_gate(text, verdict("fit", "PRD-6", ()))[1])
+        self.assertIn("fit is ", self.run_gate(text, verdict("fit", "PRD-8", ()))[1])
 
 
 def load_arch_run():
@@ -227,9 +227,9 @@ class Clearing(unittest.TestCase):
             with open(os.path.join(self.d, name), "w") as fh:
                 fh.write(text)
         self.write("verdict.json", verdict())
-        self.write("workstream.json", {"prd": "PRD-5", "title": "Issue sync", "sources": [
-            {"slug": "PRD-5", "version": 3, "file": "x"}], "architecture": {"classification": "investigation"},
-            "history": []})
+        self.write("workstream.json", {"prd": "PRD-9", "title": "Issue sync", "sources": [
+            {"slug": "PRD-9", "version": 3, "file": "x"}], "architecture": {"classification": "investigation"},
+            "history": [], "version": 1, "lease": None, "in_flight": None})
         os.makedirs(os.path.join(self.d, "critic"))
 
     def write(self, rel, doc):
@@ -239,11 +239,29 @@ class Clearing(unittest.TestCase):
     def critic(self, *grades, agrees=True, sha=None):
         text = open(os.path.join(self.d, "architecture.md"), "rb").read()
         self.write("critic/findings.json", {
-            "prd": "PRD-5", "architecture": "a", "architecture_sha256": sha or hashlib.sha256(text).hexdigest(),
+            "prd": "PRD-9", "architecture": "a", "architecture_sha256": sha or hashlib.sha256(text).hexdigest(),
             "summary": "s", "classification_agrees": agrees,
             "findings": [{"id": f"F-{i}", "grade": g, "kind": "missed_mechanism", "where": "M-1", "text": "t",
                           "evidence": []} for i, g in enumerate(grades, 1)],
             "mechanisms": [{"id": "M-1", "claim": "holds", "evidence": "e"}], "assumptions": []})
+
+    def test_every_write_checks_and_renews_the_lease(self):
+        # cr-41347: arch-run checked the lease once, before a session of many minutes, and never renewed it.
+        import records as rc
+        from types import SimpleNamespace
+        soon = rc.iso(rc.utcnow() + __import__("datetime").timedelta(seconds=30))
+        ws = json.load(open(os.path.join(self.d, "workstream.json")))
+        self.write("workstream.json", dict(ws, lease={"holder": "me", "taken_at": rc.iso(rc.utcnow()), "expires_at": soon}))
+        ws = self.ar.writable(self.d, SimpleNamespace(holder="me"))
+        self.ar.log(self.d, ws, "x")
+        disk = json.load(open(os.path.join(self.d, "workstream.json")))
+        self.assertGreater(rc.parse(disk["lease"]["expires_at"]), rc.parse(soon), "the writer's lease was not renewed")
+        ws = self.ar.writable(self.d, SimpleNamespace(holder="me"))
+        later = rc.iso(rc.utcnow() + __import__("datetime").timedelta(seconds=600))
+        self.write("workstream.json", dict(ws, lease={"holder": "other", "taken_at": rc.iso(rc.utcnow()), "expires_at": later}))
+        with self.assertRaises(SystemExit) as e:
+            self.ar.log(self.d, ws, "y")
+        self.assertIn("leased by other", str(e.exception))
 
     def test_it_clears_only_after_the_critic_reviewed_this_text_with_nothing_open(self):
         self.assertIn("has not reviewed", self.ar.cleared(self.d)[1])
@@ -295,6 +313,15 @@ class Clearing(unittest.TestCase):
         self.assertIn("F-1 go to planning as notes", why)
         self.critic("blocking")
         self.assertFalse(self.ar.cleared(self.d)[0])
+
+    def test_the_round_limit_is_params_budgets_critic_rounds(self):
+        for n in (1, 2, 3):
+            self.write(f"critic/findings.r{n}.json", {})
+        self.critic("should_fix")
+        real = self.ar.params()
+        four = dict(real, budgets=dict(real["budgets"], critic_rounds=4))
+        with mock.patch.object(self.ar, "params", lambda: four):
+            self.assertIn("F-1 neither fixed nor disputed", self.ar.cleared(self.d)[1])
 
     def test_revise_archives_the_round_with_the_text_it_reviewed(self):
         self.critic("blocking")

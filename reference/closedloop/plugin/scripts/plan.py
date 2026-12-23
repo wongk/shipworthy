@@ -4,7 +4,7 @@ import re
 H2 = re.compile(r"^## (.+?)\s*$")
 H3_UNIT = re.compile(r"^### (U\d+[a-z]?):\s*(.+?)\s*$")
 H3_DEC = re.compile(r"^### (D-\d+):\s*(.+?)\s*$")
-FIELD = re.compile(r"^- \*\*(Scope|Criteria|Depends on|Size|Introduces|Callers checked):\*\*\s*(.*)$")
+FIELD = re.compile(r"^- \*\*(Scope|Criteria|Depends on|Size|Introduces|Callers checked|Tests first):\*\*\s*(.*)$")
 AC_ROW = re.compile(r"^\|\s*(AC-\d+)\s*\|")
 AC_ID = re.compile(r"\bAC-\d+\b")
 D_ID = re.compile(r"\bD-\d+\b")
@@ -12,20 +12,68 @@ A_ID = re.compile(r"\bA-\d+\b")
 A_ROW = re.compile(r"^- \*\*(A-\d+)\*\* \((material|low)\):\s*(\S.*)$")
 U_ID = re.compile(r"\bU\d+[a-z]?\b")
 RECORD_ID = re.compile(r"\b(?:DOC-\d+|ADR-[\w-]+)\b")
+RECORD_NOTE = re.compile(r"\b(DOC-\d+|ADR-[\w-]+)[ \t]*\(([^)\n]*)\)")
+STATUS_NOTE = re.compile(r"\s*(?:ADR-[\w-]+\s*,\s*)?(?:draft|approved|in review)\b", re.I)
+LOCAL_ID = re.compile(r"\bADR-[\w-]+\b")
+
+
+def record_aliases(text):
+    """{DOC-n: ADR-x} for each published record whose note names the local id it was drafted as
+    ("DOC-2 (ADR-1, approved: ...)"): the mapping the plan records when a record is published."""
+    out = {}
+    for m in RECORD_NOTE.finditer(text):
+        local = LOCAL_ID.search(m.group(2))
+        if m.group(1).startswith("DOC-") and local:
+            out.setdefault(m.group(1), local.group(0))
+    return out
 
 
 def bookkeeping_form(text):
-    """The plan text with its record bookkeeping taken out: which id a record goes by (a local ADR-n, or the DOC-n
-    it was published as), its status note ("(draft: ...)", "(approved)"), and the Records relied on line. Two texts
-    with the same form differ only by bookkeeping: the critic's review and the outline the operator saw still
-    hold (ISS-1 and ISS-3 each paid a critic round, and a re-asked outline, for an ADR-n -> DOC-n edit).
+    """The plan text with its record bookkeeping taken out: a published DOC-n the plan aliases to its local ADR-x is
+    read as ADR-x, and a status note right after a record id ("(draft: ...)", "(approved)", "(ADR-1, approved)") is
+    dropped. Two texts with the same form differ only by bookkeeping: the critic's review and the outline the
+    operator saw still hold (ISS-5 and ISS-8 each paid a critic round, and a re-asked outline, for an
+    ADR-n -> DOC-n edit). Any other change of the record a plan cites changes the form.
     What the records say is guarded on its own: a record must be APPROVED, and record-immutable pins its text."""
-    t = re.sub(r"^\*\*Records relied on:\*\*.*$", "**Records relied on:**", text, flags=re.M)
-    t = re.sub(r"\((?:draft|approved|in review)\b[^)]*\)", "()", t, flags=re.I)
-    return RECORD_ID.sub("REC", t)
+    aliases = record_aliases(text)
+
+    def note(m):
+        rec, body = m.group(1), m.group(2)
+        alias_only = rec in aliases and LOCAL_ID.fullmatch(body.strip())
+        return rec if alias_only or STATUS_NOTE.match(body) else m.group(0)
+
+    t = RECORD_NOTE.sub(note, text)
+    return re.sub(r"\bDOC-\d+\b", lambda m: aliases.get(m.group(0), m.group(0)), t)
+
+
 BACKTICK = re.compile(r"`([^`]+)`")
 OUTLINE_FIELDS = ("Goal", "Units", "Out of scope", "Records relied on", "Decisions for veto",
                   "Risks and rollback", "Cut and concurrency")
+
+
+class Unreadable(Exception):
+    """The task's plan cannot be read: none recorded, or ClosedLoop moved past the version set-plan recorded."""
+
+
+def task_plan(st, task_dir):
+    """(text, sha256) of the task's plan: the ClosedLoop version set-plan recorded, or the local file (a relative path
+    is the task dir's). The gates, the veto digest and the release body read the plan through this one function."""
+    import hashlib
+    import os
+    plan = st.get("plan") or {}
+    if plan.get("slug"):
+        import closedloop
+        text, version, sha = closedloop.Client().content(plan["slug"])
+        if plan.get("version") and version != plan["version"]:
+            raise Unreadable(f"{plan['slug']} is at v{version}, set-plan recorded v{plan['version']}; run set-plan "
+                             "again")
+        return text, sha
+    if plan.get("path"):
+        path = plan["path"] if os.path.isabs(plan["path"]) else os.path.join(task_dir, plan["path"])
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        return text, hashlib.sha256(text.encode()).hexdigest()
+    raise Unreadable("no plan recorded; run transition.py set-plan")
 
 
 def sections(text):
@@ -97,6 +145,8 @@ def units(text):
         u["size"] = int(size.group(1).replace(",", "")) if size else None
         u["introduces"] = f.get("Introduces")
         u["callers"] = f.get("Callers checked")
+        first = (f.get("Tests first") or "").strip()
+        u["tests_first"] = [] if first.lower() in ("", "none") else [t.strip() for t in first.split(";") if t.strip()]
         u["has"] = set(f)
     return out
 

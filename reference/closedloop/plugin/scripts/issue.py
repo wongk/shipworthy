@@ -4,7 +4,7 @@ import os
 import re
 
 from plan import section, sections
-from schemas import CHECKLIST_KEYS, validate
+from schemas import CHECKLIST_KEYS, question_problems, validate
 
 SECTIONS = ("Context", "Requirements", "Acceptance criteria", "Dependencies", "Out of scope",
             "Assumptions", "Open questions")
@@ -181,6 +181,8 @@ def check_output(out_dir):
     for a in r["assumptions"]:
         if not a["user_impact"].strip():
             problems.append(f"{a['issue']} {a['id']}: no user impact")
+    # An answered question was already put to the human; the policy decides only what is still to be asked.
+    problems += question_problems({"questions": [q for q in r["questions"] if q["answer"] is None]})
     for q in r["questions"]:
         if len(q["options"]) < 2:
             problems.append(f"{q['id']}: fewer than two options")

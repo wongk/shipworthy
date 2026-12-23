@@ -92,8 +92,11 @@ newest archived `triage-r<n>.json` that has it):
    `git log <at>..HEAD` holds the commit that fixed it.
 2. Reply on the thread itself, to its first comment:
    `gh api repos/<owner>/<repo>/pulls/<n>/comments/<comment>/replies -f body="..."`. A fix cites the fixing
-   commit's SHA; a decline or duplicate quotes triage's `reason` verbatim. Check the answer's
-   `in_reply_to_id` equals `comment`.
+   commit's SHA; a decline or duplicate quotes triage's `reason` verbatim. End every reply with its event
+   marker on a line of its own, `<!-- delivery-event:<task>/<unit>/<finding id> -->` (GitHub does not show
+   it). Check the answer's `in_reply_to_id` equals `comment`. When the pr guard says the finding is already
+   answered on GitHub, a stopped session posted it: record that comment's id as the reply's `reply_id` and do
+   not post again.
 3. Then resolve it: `gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<thread>"}) {
    thread { isResolved } } }'`. Leave a thread open only when it is still a question to the reviewer; say so.
 

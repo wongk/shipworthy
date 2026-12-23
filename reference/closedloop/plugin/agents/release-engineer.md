@@ -37,7 +37,8 @@ branch. Otherwise the base is the default branch (`main`).
    prints. If it refuses as too long, write a shorter description yourself: keep the `<task> <unit>: ` prefix and
    stay within the limit it names. `gh pr create --base <base> --head <branch> --title "<title>" --body-file
    <task_dir>/units/<unit>/pr-body.md`. No `--reviewer`, `--fill`, `--body` or `--web`. The pr guard checks
-   the body and the gates again.
+   the body and the gates again, and refuses a second PR: when it says one is already open or merged for the
+   branch, an earlier session opened it; skip to step 6 and record that URL.
 5. **Stack**: for a stacked unit, register it: `gh stack link <parent PR number> <this PR number>` (PR numbers,
    bottom to top). A bare `--base` is not a stack gh-stack can rebase or merge.
 6. **Record**: `python3 <plugin_root>/scripts/transition.py set-unit <task_dir> --unit <unit> --field pr --value
@@ -61,7 +62,7 @@ run the preflight, or open anything.
 1. **Title**: `python3 <plugin_root>/scripts/release.py title --task-dir <task_dir> --unit <unit>`. If it
    refuses as too long, write a shorter description yourself, keeping the `<task> <unit>: ` prefix, within the
    limit it names. The short description must say what the unit's `goal` says the change does, in the same
-   direction: never a negation or a reversal of it (ISS-1 U1 went out as "Stop unversioned ... storage" for
+   direction: never a negation or a reversal of it (ISS-5 U1 went out as "Stop unversioned ... storage" for
    a change that starts storing unversioned). Say in your final message that you shortened it, and to what.
 2. **Body**: `python3 <plugin_root>/scripts/release.py body --task-dir <task_dir> --unit <unit> --out
    <task_dir>/units/<unit>/pr-body.md`. It carries the repo template's headings the check looks for.

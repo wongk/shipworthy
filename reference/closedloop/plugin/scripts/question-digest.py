@@ -17,8 +17,8 @@ already written in this wake, or a source item lacks options, a recommendation o
 was raised outside the digest's sources (each named).
 
 --task-dir names each task this orchestrator owns (repeat it); --all-tasks takes every task under root. One of
-the two is required: a session started for one PRD must not ask about another task's work (PRD-3's first
-session was asked to sample ISS-1's triage declines).
+the two is required: a session started for one PRD must not ask about another task's work (PRD-2's first
+session was asked to sample ISS-5's triage declines).
 
 Sources, per task dir under root (a directory holding state.json; abandoned and closed tasks skipped):
   escalation   inbox/*.json items of kind escalation, written by the orchestrator: a unit at its rework
@@ -28,6 +28,13 @@ Sources, per task dir under root (a directory holding state.json; abandoned and 
                `task:gate:overlap-check`)
   requirement  requirements/readiness.json questions with no answer
   record       decision records (records/*.md beside the plan, or in the task dir) at **Status:** IN_REVIEW
+  scope        a PRD set's scope screen while its task is in stage requirements, for veto (Revision 5.1 chunk 4):
+               what will be built (each issue and the requirements it carries), what will not (requirements the
+               critic traced out of scope), and the limits assumed; asked once per readiness and findings text.
+               publish-issues.py --apply refuses until it has been asked
+  undelivered  a PRD's workstream dir (workstream.json), passed with --task-dir like a task: the requirements its
+               reconcile found undelivered and the operator has not ruled on (prd-close.py), as kind escalation,
+               beside its own inbox items
   outline      the plan's ## Outline while the task is in stage plan, for veto; asked once per plan text
   pr_event     inbox/*.json items of kind pr_event. The PR shepherd marks events for the operator in
                units/<U>/shepherd.json `escalations[]` (all but `merged`, which the orchestrator reconciles,
@@ -53,36 +60,22 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import plan as P  # noqa: E402
+import reconcile  # noqa: E402
+import support  # noqa: E402
 import transition  # noqa: E402
+import unit_records  # noqa: E402
 from schemas import DIGEST_KINDS, validate  # noqa: E402
+# The veto screens transition.py and publish-issues.py check are veto_screens'; the digest carries them.
+from veto_screens import (Rejected, earlier, item, outline_asked, outline_items,  # noqa: E402,F401
+                          read_json, scope_asked, scope_items)
 
-PLUGIN = os.path.dirname(HERE)
 TERMINAL = transition.TERMINAL
-REWORK_LIMIT = transition.REWORK_LIMIT
-
-
-class Rejected(Exception):
-    pass
-
-
-def read_json(path, what):
-    try:
-        with open(path) as fh:
-            return json.load(fh)
-    except ValueError as e:
-        raise Rejected(f"{what}: {path} is not JSON ({e})")
 
 
 def split_option(text):
     """An option written as '<label> — <cost>' becomes {label, cost}; one without a cost keeps cost ''."""
     m = re.match(r"^(.*?)\s+(?:—|--|-)\s+(.*)$", text, re.S)
     return {"label": m.group(1).strip(), "cost": m.group(2).strip()} if m else {"label": text.strip(), "cost": ""}
-
-
-def item(task, kind, subject, question, facts, options, recommendation, default, key=None):
-    return {"id": f"{kind}:{task}:{key or subject}", "task_id": task, "kind": kind, "subject": subject,
-            "question": question, "facts": [f for f in facts if f], "options": options,
-            "recommendation": recommendation, "default": default}
 
 
 def missing(it):
@@ -166,51 +159,6 @@ def record_items(task, task_dir, st):
                             options, rec, "The plan waits: a plan rests only on approved records, so no unit starts "
                             "until this one is approved or replaced.", key=f"{name}:{sha}"))
     return out
-
-
-def plan_text(task_dir, st):
-    plan = st["plan"]
-    if plan.get("slug"):
-        import closedloop
-        return closedloop.Client().content(plan["slug"])[0]
-    if plan.get("path"):
-        p = plan["path"] if os.path.isabs(plan["path"]) else os.path.join(task_dir, plan["path"])
-        with open(p, encoding="utf-8") as fh:
-            return fh.read()
-    return None
-
-
-def outline_items(task, task_dir, st):
-    if st["stage"] != "plan":
-        return []
-    try:
-        text = plan_text(task_dir, st)
-    except Exception as e:  # noqa: BLE001 - an unreadable plan is a source the digest cannot carry
-        raise Rejected(f"{task} outline: the plan cannot be read ({type(e).__name__}: {e})")
-    lines = [line.strip() for line in P.section(text or "", "Outline") or [] if line.strip()]
-    if not lines:
-        return []
-    # Keyed on the plan's bookkeeping form: renaming a record (ADR-n -> DOC-n) is not a new outline to veto.
-    sha = hashlib.sha256(P.bookkeeping_form(text).encode()).hexdigest()[:12]
-    return [item(task, "outline", "plan:outline", f"Veto anything in the plan outline for {task}?", lines,
-                 [{"label": "Accept the plan as written", "cost": "none; units start once the plan gates pass"},
-                  {"label": "Veto decisions by D-n", "cost": "the planner revises the plan; it returns in the next "
-                                                              "digest, a wake later"},
-                  {"label": "Re-plan with a stated change", "cost": "a new planner and critic round before any "
-                                                                    "unit starts"}],
-                 "Accept the plan as written: every decision in it is listed for veto, and the critic has checked it.",
-                 "The plan proceeds as written.", key=sha)]
-
-
-def outline_asked(task_dir, st):
-    """(asked, item id) for the current plan text's outline: asked when a digest already written under the task's
-    root (<root>/digest/, the task dir's parent) carries its outline item. (True, None) when the plan has no
-    outline to ask (outline-length judges that). Raises Rejected when the plan or a digest cannot be read."""
-    found = outline_items(st["task_id"], task_dir, dict(st, stage="plan"))
-    if not found:
-        return True, None
-    _, ids = earlier(os.path.join(os.path.dirname(os.path.abspath(task_dir)), "digest"))
-    return found[0]["id"] in ids, found[0]["id"]
 
 
 def inbox(task_dir):
@@ -314,11 +262,11 @@ def sampling_items(task, task_dir, st, n):
         if uid in done:
             continue
         reviews = {}
-        for rp in glob.glob(os.path.join(udir, "review*.json")):
+        for rp in unit_records.every(udir, "review"):
             r = read_json(rp, f"{task} {uid} review")
             if isinstance(r, dict):
                 reviews[r.get("commit")] = {f["id"]: f for f in r.get("findings", [])}
-        for tp in sorted(glob.glob(os.path.join(udir, "triage*.json"))):
+        for tp in sorted(unit_records.every(udir, "triage")):
             t = read_json(tp, f"{task} {uid} triage")
             if not isinstance(t, dict):
                 continue
@@ -358,7 +306,9 @@ def cmd_add(argv):
     p.add_argument("--option", action="append", required=True, help="'LABEL -- COST'; at least two")
     p.add_argument("--kind", choices=("escalation", "pr_event"), default="escalation")
     a = p.parse_args(argv)
-    st = read_json(os.path.join(a.task_dir, "state.json"), "task state")
+    ws = os.path.join(a.task_dir, "workstream.json")
+    st = {"task_id": read_json(ws, "workstream")["prd"]} if os.path.isfile(ws) else \
+        read_json(os.path.join(a.task_dir, "state.json"), "task state")
     options = [split_option(o) for o in a.option]
     path = inbox_path(a.task_dir, a.subject)
     it = item(st["task_id"], a.kind, a.subject, a.question, a.fact, options, a.recommend, a.default,
@@ -406,7 +356,7 @@ def cmd_answer(argv):
 # the digest
 
 def tasks(root, task_dirs):
-    dirs = list(task_dirs) if task_dirs else sorted(d for d in glob.glob(os.path.join(root, "*"))
+    dirs = [d for d in task_dirs if not os.path.isfile(os.path.join(d, "workstream.json"))] if task_dirs else sorted(d for d in glob.glob(os.path.join(root, "*"))
                                               if os.path.isfile(os.path.join(d, "state.json")))
     out = []
     for d in dirs:
@@ -419,19 +369,42 @@ def tasks(root, task_dirs):
     return out
 
 
-def earlier(digest_dir):
-    """(wake ids, item ids) of every digest already written."""
-    wakes, ids = {}, set()
-    for path in glob.glob(os.path.join(digest_dir, "*.json")):
-        doc = read_json(path, "earlier digest")
-        wakes[doc.get("wake_id")] = path
-        ids.update(i.get("id") for i in doc.get("items", []))
-    return wakes, ids
+def prds(root, task_dirs):
+    """[(dir, workstream record)] of the PRDs asked about that are not closed."""
+    named = {os.path.realpath(d) for d in task_dirs or []}
+    dirs = {os.path.dirname(d.rstrip(os.sep)) for d in task_dirs} if task_dirs else {root}
+    return [(d, ws) for r in sorted(dirs) for d, ws in reconcile.workstreams(r)
+            if not reconcile.closed(ws) and (not named or os.path.realpath(d) in named)]
+
+
+def undelivered_items(d, ws):
+    """One item for the requirements a PRD's reconcile found undelivered: drop them, or build them. It returns until
+    each is dropped (prd-close.py drop) or has an issue to deliver it (add-issue)."""
+    found = reconcile.Prd(d, ws).undecided()
+    if not found:
+        return []
+    def named(how):
+        return ", ".join(r["id"] for r, row in found if (row.get("recommend") or "build") == how)
+    drop, build = named("drop"), named("build")
+    mixed = {"label": f"Build {build}; drop {drop}", "cost": "new issues for the first group, and the PRD stays open "
+                                                             "until they merge; the rest is never built"}
+    options = [{"label": "Build all of them", "cost": "one or more new issues, planned and built; the PRD stays open until "
+                                                     "they merge"},
+               {"label": "Drop all of them", "cost": "the PRD closes without them, and nothing more is built"}]
+    if not build:
+        options.reverse()
+    if drop and build:
+        options.insert(0, mixed)
+    prd = ws["prd"]
+    return [item(prd, "escalation", "prd:undelivered",
+                 f"{prd} is merged, and {len(found)} of its requirements were not delivered. Build them or drop them?",
+                 [f"{r['id']}: {r['quote']} Not delivered: {row.get('reason') or 'no reason given'}" for r, row in found],
+                 options, options[0]["label"] + ": the check of the merged product against the PRD recommends it.",
+                 "Nothing is dropped, and the PRD stays open.")]
 
 
 def collect(root, task_dirs, asked):
-    with open(os.path.join(PLUGIN, "config", "params.json")) as fh:
-        rate = sample_rate(json.load(fh))
+    rate = sample_rate(support.plugin_params())
     items, rejected = [], []
     for d, st in tasks(root, task_dirs):
         task = st["task_id"]
@@ -443,7 +416,8 @@ def collect(root, task_dirs, asked):
                     rejected.append(f"{task}: {what}; no inbox item with subject {subject} carries it with options, "
                                     "a recommendation and a default")
             found = requirement_items(task, d) + record_items(task, d, st)
-            found += [i for i in outline_items(task, d, st) + sampling_items(task, d, st, rate) if i["id"] not in asked]
+            found += [i for i in scope_items(task, d, st) + outline_items(task, d, st) + sampling_items(task, d, st, rate)
+                      if i["id"] not in asked]
         except Rejected as e:
             rejected.append(str(e))
             continue
@@ -453,6 +427,10 @@ def collect(root, task_dirs, asked):
                 rejected.append(f"{task}: {it['kind']} {it['subject']} lacks: {', '.join(lacks)}")
         items += [i for i in found if not missing(i)]
         items += [dict(i, task_id=i.get("task_id") or task) for i in open_items]
+    for d, ws in prds(root, task_dirs):
+        open_items, _, bad = inbox(d)
+        rejected += [f"{ws['prd']}: {b}" for b in bad]
+        items += undelivered_items(d, ws) + open_items
     order = {k: rank for rank, k in enumerate(DIGEST_KINDS)}
     items.sort(key=lambda i: (order[i["kind"]], i["task_id"], i["subject"]))
     return items, rejected

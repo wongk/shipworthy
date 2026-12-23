@@ -1,0 +1,12 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "items": [
+    {
+      "gate": "<the contested gate>",
+      "commit": "<the contest's commit>",
+      "ruling": "grant | uphold",
+      "reason": "<what in the evidence decided it, for the operator's digest>"
+    }
+  ]
+}

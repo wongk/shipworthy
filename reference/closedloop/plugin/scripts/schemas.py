@@ -8,17 +8,31 @@ A spec is one of:
   {"key?": spec, ...}                            a key ending in "?" may be absent (added after files existed)
   {"*": spec}                                    a map of any keys to spec
 A trailing "?" on a scalar or enum spec ("sha?") also allows null.
+  Nullable(spec)                                 an object (or any spec) that may also be null
 """
 import re
+
+
+class Nullable:
+    """A spec that also allows null: Nullable({"holder": "str"}) is an object or null."""
+
+    def __init__(self, spec):
+        self.spec = spec
 
 TRACKS = ("fix", "change", "capability", "operate")
 TASK_STAGES = ("intake", "requirements", "plan", "units", "close", "closed", "investigate")
 TASK_STATUSES = ("active", "parked", "abandoned")
 UNIT_STATUSES = ("planned", "build", "hygiene", "review", "triage", "rework", "polish", "merge",
                  "merged", "reconciled", "parked", "abandoned", "superseded")
-GATE_RESULTS = ("pass", "fail", "uncomputable", "waived")
+# Unit status groups: merged (its change is on the default branch), terminal (nothing more happens to it), and
+# closed (either: its branch is no one's base).
+UNIT_MERGED = ("merged", "reconciled")
+UNIT_TERMINAL = ("reconciled", "abandoned", "superseded")
+UNIT_CLOSED = ("merged", "reconciled", "abandoned", "superseded")
+GATE_RESULTS = ("pass", "fail", "uncomputable", "waived", "skipped")  # skipped: a conditional gate's trigger was absent
 VERDICT_STATUSES = ("done", "partial", "blocked", "needs_decision")
-ROLES = ("orchestrator", "architect", "architecture-critic", "requirements-analyst", "planner", "plan-critic", "test-engineer",
+ROLES = ("orchestrator", "architect", "architecture-critic", "requirements-analyst", "requirements-critic", "planner",
+         "plan-critic", "test-engineer",
          "implementer", "reviewer", "security-reviewer", "triage", "pr-shepherd",
          "release-engineer", "ops-investigator", "explorer")
 
@@ -43,8 +57,18 @@ UNIT = {
     "stacked_on?": "str",
 }
 
+# Concurrency fields of the task and workstream records (spec: State model). `lease` and `in_flight` are null at
+# rest. Records written before them carry none of the three until `transition.py migrate` backfills them; a
+# mutating command refuses such a record and names that command.
+LEASE = {"holder": "str", "taken_at": "time", "expires_at": "time"}
+IN_FLIGHT = {"event": "str", "transition": "str", "started_at": "time", "detail?": {"*": "str?"}}
+CONCURRENCY = {"version": "int", "lease": Nullable(LEASE), "in_flight": Nullable(IN_FLIGHT)}
+
 TASK = {
-    "schema_version": "int", "task_id": "str", "repo_root": "str", "source": ["str"],
+    "schema_version": "int",
+    "version?": "int", "lease?": Nullable(LEASE), "in_flight?": Nullable(IN_FLIGHT),
+    # Event ids already processed (newest last, bounded): a repeated event is answered, not applied twice.
+    "events?": ["str"], "task_id": "str", "repo_root": "str", "source": ["str"],
     "track": enum(TRACKS), "track_floor": enum(TRACKS),
     "stage": enum(TASK_STAGES), "status": enum(TASK_STATUSES),
     "records_relied_on": ["str"], "units": [UNIT],
@@ -53,9 +77,12 @@ TASK = {
     "scope_widenings": [{"unit": "str", "path": "path", "reason": "str"}],
     "open_questions": "int",
     "approvals": [{"what": "str", "by": "str", "at": "time"}],
-    "waivers": [{"gate": "str", "unit": "str?", "by": "str", "reason": "str", "at": "time"}],
+    "waivers": [{"gate": "str", "unit": "str?", "by": "str", "reason": "str", "at": "time", "commit?": "sha?",
+                 "review_commit?": "sha?"}],
     "turns_used": "int",
-    "history": [{"at": "time", "unit": "str?", "from": "str", "to": "str", "gates": {"*": "str"}}],
+    "history": [{"at": "time", "unit": "str?", "from": "str", "to": "str", "gates": {"*": "str"},
+                 # transition.py human-merged: the human merged the PR before the loop's merge route reached it
+                 "human_merge?": {"by": "str", "merge_commit": "sha", "unreviewed": ["str"], "reason": "str"}}],
 }
 
 BRIEF = {
@@ -66,17 +93,23 @@ BRIEF = {
     # The plan version the brief was written from; once state.json records a plan version, a unit leaves
     # planned only on a brief whose plan_version equals it.
     "plan_version?": "int?",
+    # Revision 5.1: what the test engineer writes before the implementer builds (`unit-run.py role --role
+    # test-engineer --mode first`): a bug reproduction, contract tests at an integration point, authorization rules,
+    # business logic the planner marks complex. From the plan unit's **Tests first** field; a Fix brief's bug.
+    "tests_first?": ["str"],
 }
 
 VERDICT = {
     "task_id": "str", "unit_id": "str", "status": enum(VERDICT_STATUSES), "commit": "sha",
     "summary": "str",
     # The PR's Summary, for a human reviewer (release.py body): the problem, the highlights, where to look.
-    "pr_summary?": {"why": "str", "highlights": ["str"], "review_focus?": ["str"]},
-    "criteria": [{"id": "str", "claim": "enum:met|not_met|not_applicable", "evidence": "str"}],
+    "pr_summary?": {"why": "str", "highlights": ["str"], "review_focus?": ["str"], "breaking_changes?": "str?"},
+    # A not_applicable row records why the criterion does not apply in `reason` (rows written before Revision
+    # 5.1 carry it in `evidence`).
+    "criteria": [{"id": "str", "claim": "enum:met|not_met|not_applicable", "evidence": "str", "reason?": "str"}],
     "deviations": [{"id": "str", "from": "str", "what": "str", "why": "str"}],
-    "scope_widenings": [{"path": "path", "reason": "str"}],
-    "test_edits": [{"file": "path", "reason": "str", "criterion": "str"}],
+    "scope_widenings": [{"path": "path", "reason": "str", "source?": "str?"}],
+    "test_edits": [{"file": "path", "reason": "str", "criterion": "str", "retire?": "bool?"}],
     "assumptions": [{"id": "str", "text": "str", "impact": "enum:low|material"}],
     "questions": [{"id": "str", "trigger": "str", "text": "str", "options": ["str"],
                    "recommendation": "str"}],
@@ -95,11 +128,56 @@ FINDINGS = {
     "assumptions?": [{"id": "str", "claim": "enum:holds|false|unproven", "evidence": "str"}],
 }
 
+# The escalation policy (Revision 5.1, Human touchpoints): one table governs when work stops for the human, and every
+# role defers to it. A question in a verdict names the row it falls under (`trigger`); only `blocking` rows may be
+# asked. The rest are decided by the role and logged as assumptions. references/escalation.md holds the table.
+ESCALATION_POLICY = (
+    ("harm", "blocking", "Possible data loss, a privacy or security impact, or scale beyond the production profile"),
+    ("money", "blocking", "Money: what a customer is charged, refunded or entitled to"),
+    ("business_semantics", "blocking", "Business semantics the requirement leaves open, where the options differ in "
+                                       "what users can do and the choice is costly to reverse"),
+    ("contract", "blocking", "A change to a public contract, conflicting sources of truth, or contradiction of the "
+                             "approved architecture or a decision record"),
+    ("cheap_detail", "assumption", "A user-visible detail that is cheap to change later, such as wording, a default "
+                                   "or an ordering: listed for veto in the scope summary or the pull request"),
+    ("other", "assumption", "Anything else: decided by the role and written to the assumptions log"),
+)
+# Revision 4's trigger names, each still a blocking question under the row it became.
+LEGACY_TRIGGERS = {"data_loss": "harm", "privacy": "harm", "security": "harm", "requirement_gap": "business_semantics",
+                   "public_contract": "contract", "conflict": "contract", "approved_record": "contract",
+                   "copy": "cheap_detail"}
+# What a question's `trigger` may hold: a policy row, or a Revision 4 name read as its row. question_problems says
+# which of these may be asked.
+TRIGGER_NAMES = tuple(r for r, _, _ in ESCALATION_POLICY) + tuple(LEGACY_TRIGGERS)
+
+
+def escalation_row(trigger):
+    """(row id, handling) of the escalation policy row a question's trigger names, or (None, None)."""
+    t = (trigger or "").strip()
+    t = LEGACY_TRIGGERS.get(t, t)
+    for rid, handling, _ in ESCALATION_POLICY:
+        if t == rid:
+            return rid, handling
+    return None, None
+
+
+def question_problems(doc):
+    """Why a verdict's questions do not each name a blocking row of the escalation policy ([] when they do)."""
+    out = []
+    for q in (doc or {}).get("questions") or []:
+        rid, handling = escalation_row(q.get("trigger"))
+        if rid is None:
+            out.append(f"question {q.get('id')}: trigger {q.get('trigger')!r} names no row of the escalation policy "
+                       f"({', '.join(r for r, _, _ in ESCALATION_POLICY)})")
+        elif handling != "blocking":
+            out.append(f"question {q.get('id')}: row {rid!r} is decided by the role, not asked: record it as an "
+                       "assumption")
+    return out
+
+
 CHECKLIST_KEYS = ("outcome", "actors", "flows", "states", "data", "tenancy", "platforms", "limits",
                   "errors", "copy", "accessibility", "rollout", "compatibility", "code", "dependencies",
                   "scope")
-QUESTION_TRIGGERS = ("requirement_gap", "conflict", "copy", "data_loss", "privacy", "public_contract",
-                     "approved_record")
 
 READINESS = {
     "task_id": "str", "mode": "enum:author|review", "base_commit": "sha",
@@ -113,7 +191,7 @@ READINESS = {
               "resolution": "enum:fill|assumption|question", "ref": "str"}],
     "assumptions": [{"issue": "str", "id": "str", "user_impact": "str", "basis": "str",
                      "impact": "enum:high|low"}],
-    "questions": [{"id": "str", "issue": "str", "trigger": enum(QUESTION_TRIGGERS), "text": "str",
+    "questions": [{"id": "str", "issue": "str", "trigger": enum(TRIGGER_NAMES), "text": "str",
                    "why": "str", "options": ["str"], "recommendation": "str", "default": "str",
                    "blocks": ["str"], "answer": "str?"}],
 }
@@ -132,23 +210,68 @@ REVIEW_SEVERITIES = ("blocking", "high", "medium", "low")
 
 REVIEW = {
     "task_id": "str", "unit_id": "str", "round": "int", "commit": "sha", "base": "sha",
-    "patch_id": "str", "cr_dir": "str", "verdict": "enum:approve|changes_requested",
+    # The verbatim hash of the reviewed patch (scripts/patches.py hash). A review written before Revision 5.1
+    # carries a `patch_id` instead; it is never compared with a hash (review-coverage binds it by commit and base).
+    "patch_hash?": "str", "patch_id?": "str",
+    "cr_dir": "str", "verdict": "enum:approve|changes_requested",
     "mode": "enum:full|delta|acceptance", "prior_commit": "sha?",
     # A review carried over a rebase that left the change identical: the commit and base it was written for.
     "carried_from?": "sha?", "carried_base?": "sha?",
-    "criteria": [{"id": "str", "claim": "enum:met|not_met|not_applicable", "evidence": "str"}],
+    # A delta over a review from before a rebase: the base prior_commit was reviewed on.
+    "prior_base?": "sha?",
+    # Files the change relies on beyond those it touches and their relative imports (an aliased import, a schema,
+    # a config the code reads): a change to one on the base requires a re-review at merge.
+    "depends_on?": ["path"],
+    # A not_applicable row the reviewer confirms but that removes behavior an approved criterion promised: a
+    # dropped requirement, which needs the human's recorded approval (acceptance-reconcile).
+    "criteria": [{"id": "str", "claim": "enum:met|not_met|not_applicable", "evidence": "str",
+                  "drops_requirement?": "bool"}],
     "assumptions?": [{"id": "str", "claim": "enum:holds|false|unproven", "evidence": "str"}],
     "findings": [{"id": "str", "severity": enum(REVIEW_SEVERITIES), "file": "str", "line": "int?",
                   "text": "str", "source": "str"}],
+    # After a rework: the reviewer's confirmation of each blocking finding of the previous round that was routed
+    # to fix (accepted by the implementer or ruled fix by triage), by its id in that round ("r1:F-2").
+    "resolutions?": [{"finding": "str", "resolved": "bool", "evidence": "str"}],
 }
 
+# Triage rules on findings: fix, push back (the finding is factually wrong), decline (real, not worth the cost) or
+# duplicate. Under the accept/contest contract (units/<U>/responses.json) it rules only on contested findings; a
+# triage.json written before Revision 5.1 has one item per finding and never `push_back`.
 TRIAGE = {
     "task_id": "str", "unit_id": "str", "round": "int", "review_commit": "sha",
-    "items": [{"finding": "str", "disposition": "enum:fix|decline|duplicate", "reason": "str",
+    "items": [{"finding": "str", "disposition": "enum:fix|push_back|decline|duplicate", "reason": "str",
                "evidence": "str", "late?": "bool"}],
 }
 
-DIGEST_KINDS = ("escalation", "requirement", "record", "outline", "pr_event", "sampling")
+# The implementer's answer to each finding of a review: accept it (it goes to the rework or polish brief) or contest
+# it with a reason and evidence (triage rules on it). Written by the implementer in mode `respond`.
+RESPONSES = {
+    "task_id": "str", "unit_id": "str", "round": "int", "review_commit": "sha",
+    "items": [{"finding": "str", "response": "enum:accept|contest", "reason": "str", "evidence": "str"}],
+}
+
+# The reviewer's answer to triage's push-back on a blocking finding (mode `rebuttal`): it withdraws the finding, or
+# upholds it, which takes it to the human.
+REBUTTALS = {
+    "task_id": "str", "unit_id": "str", "round": "int", "review_commit": "sha",
+    "items": [{"finding": "str", "ruling": "enum:withdrawn|upheld", "reason": "str"}],
+}
+
+# A role's contest of a judgment gate that failed on its output (gates.json `contestable`): its claim that the gate
+# misjudges this change, with evidence. Written by the implementer or the test engineer; triage rules on it.
+GATE_CONTESTS = {
+    "task_id": "str", "unit_id": "str",
+    "items": [{"gate": "str", "commit": "sha", "claim": "str", "evidence": "str"}],
+}
+
+# Triage's ruling on each gate contest at a commit (unit-run.py role --role triage --mode contest). A grant becomes a
+# waiver bound to that commit (transition.py grant-contest); an upheld gate stands.
+GATE_RULINGS = {
+    "task_id": "str", "unit_id": "str",
+    "items": [{"gate": "str", "commit": "sha", "ruling": "enum:grant|uphold", "reason": "str"}],
+}
+
+DIGEST_KINDS = ("escalation", "requirement", "scope", "record", "outline", "pr_event", "sampling")
 
 # One item awaiting the operator, in the question digest (scripts/question-digest.py). Facts are conclusions in
 # plain words, never file paths or code; the recommended option is listed first.
@@ -204,9 +327,40 @@ ARCH_FINDINGS = {
     "assumptions": [{"id": "str", "claim": "enum:holds|false|unproven", "evidence": "str"}],
 }
 
-KINDS = {"state": TASK, "brief": BRIEF, "verdict": VERDICT, "findings": FINDINGS, "readiness": READINESS,
-         "proofs": PROOFS, "review": REVIEW, "triage": TRIAGE, "pr_threads": PR_THREADS, "shepherd": SHEPHERD,
-         "digest": DIGEST, "arch_verdict": ARCH_VERDICT, "arch_findings": ARCH_FINDINGS}
+# Revision 5.1 chunk 4, the requirements critic (agents/requirements-critic.md, references/requirements-critique.md).
+# expected.json is written blind, from the source documents alone; findings.json compares it with the analyst's
+# issues; reconcile.json closes the task, one row per numbered requirement.
+SCENARIO_DIMENSIONS = ("scale", "concurrency", "change_during_operation", "permission_change", "data_sensitivity",
+                       "partial_failure", "expiry_cleanup")
+REQ_EXPECTED = {
+    "task_id": "str", "sources": [{"slug": "str", "version": "int", "file": "str", "sha256": "str"}],
+    "requirements": [{"id": "str", "source": "str", "quote": "str"}],
+    "scenarios": [{"id": "str", "dimension": enum(SCENARIO_DIMENSIONS), "requirements": ["str"], "text": "str"}],
+    "not_applicable": {"*": "str"},
+}
+REQ_FINDING_KINDS = ("missing_scenario", "missing_requirement", "contradiction", "untestable", "unmapped",
+                     "scope", "other")
+REQ_FINDINGS = {
+    "task_id": "str", "readiness_sha256": "str", "summary": "str",
+    "trace": [{"requirement": "str", "issues": ["str"], "criteria": ["str"], "out_of_scope?": "str"}],
+    "findings": [{"id": "str", "grade": "enum:blocking|should_fix|note", "kind": enum(REQ_FINDING_KINDS),
+                  "dimension": "str", "requirement": "str?", "scenario": "str?", "issue": "str", "text": "str",
+                  "evidence": ["str"]}],
+}
+# At a PRD's close each evidence entry also names its issue (the unit is then one of that issue's, or the PR that
+# delivered it), and a dropped row recommends dropping it or building it.
+REQ_RECONCILE = {
+    "task_id": "str", "summary": "str",
+    "rows": [{"requirement": "str", "status": "enum:met|dropped|out_of_scope",
+              "evidence": [{"issue?": "str", "unit": "str", "criterion": "str", "proof": "str"}], "reason?": "str",
+              "recommend?": "enum:drop|build"}],
+}
+
+KINDS = {"state": TASK, "concurrency": CONCURRENCY, "brief": BRIEF, "verdict": VERDICT, "findings": FINDINGS, "readiness": READINESS,
+         "proofs": PROOFS, "review": REVIEW, "triage": TRIAGE, "responses": RESPONSES, "rebuttals": REBUTTALS,
+         "pr_threads": PR_THREADS, "shepherd": SHEPHERD, "gate_contests": GATE_CONTESTS, "gate_rulings": GATE_RULINGS,
+         "digest": DIGEST, "arch_verdict": ARCH_VERDICT, "arch_findings": ARCH_FINDINGS,
+         "req_expected": REQ_EXPECTED, "req_findings": REQ_FINDINGS, "req_reconcile": REQ_RECONCILE}
 
 SHA = re.compile(r"^[0-9a-f]{7,40}$")
 TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
@@ -227,6 +381,10 @@ def bad_path(p, glob=False):
 
 def check(value, spec, where, errors, drift):
     """Append type errors to errors and undeclared keys to drift."""
+    if isinstance(spec, Nullable):
+        if value is None:
+            return
+        spec = spec.spec
     if isinstance(spec, list):
         if not isinstance(value, list):
             errors.append(f"{where}: expected list, got {type(value).__name__}")

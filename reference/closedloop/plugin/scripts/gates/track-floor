@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Intake, plan and build gate: the task's track is at or above the floor computed from objective signals.
+
+The floor (scripts/triggers.py track-floor, params track_floor): at intake from the paths the source documents
+name, after planning from every unit's files_in_scope, at a unit's build exit from its diff (new packages or
+apps raise to Capability; migrations, new dependencies, infrastructure configuration, exported interfaces under
+packages/ and churn raise to Change; each rule's track is the params list that names it). Below the floor
+fails: the orchestrator raises the track (transition.py set-track) and returns to the earliest stage it requires,
+or the human waives track-floor. An Operate task passes: its fixes re-enter as their own tasks.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import triggers  # noqa: E402
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    if st["track"] == "operate":
+        c.finish([], "track-floor ok: operate (its fixes are floored as their own tasks)")
+    try:
+        res = triggers.track_floor(a.task_dir, a.unit)
+    except triggers.Uncomputable as e:
+        raise c.Uncomputable(str(e))
+    problems = []
+    if triggers.RANK[res["floor"]] > triggers.RANK[st["track"]]:
+        problems.append(f"track {st['track']} is below the floor {res['floor']} from {res['from']}: "
+                        + "; ".join(r for r in res["reasons"])[:900])
+        problems.append(f"raise it (transition.py set-track --track {res['floor']}) and return to the earliest stage "
+                        "it requires, or the human waives track-floor")
+    unchecked = f"; unchecked: {', '.join(res['unchecked'])}" if res["unchecked"] else ""
+    c.finish(problems, f"track-floor ok: {st['track']} at or above floor {res['floor']} from {res['from']}"
+             f" ({len(res['reasons'])} signal(s){unchecked})")
+
+
+if __name__ == "__main__":
+    c.run(main)

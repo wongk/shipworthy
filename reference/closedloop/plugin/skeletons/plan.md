@@ -59,6 +59,7 @@
 - **Size:** ~<n> lines
 - **Introduces:** <capability> — searched: <queries>; prior art: <path | none>; disposition: <reuse|extend|replace|new> | none
 - **Callers checked:** <qualified symbol> — <n> inbound callers, all changed in U1 or earlier | nothing deleted, moved or reshaped
+- **Tests first:** <bug reproduction: <bug> | contract: <integration point> | authorization: <rule> | complex: <logic>>; ... | none
 
 - [ ] **T-1.1**: <task> in `<repo/relative/file.ts>`
 - [ ] **T-1.2**: <task>

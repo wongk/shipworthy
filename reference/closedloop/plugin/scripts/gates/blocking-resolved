@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Review, polish and merge gate: each blocking finding sent to fix is confirmed resolved by the reviewer, and no
+blocking finding is open at merge.
+
+Confirmation (Revision 5.1, Rework exit: "the reviewer confirms each accepted blocking finding is resolved"). When
+review.json is round n > 1, the previous round is the archived review-r<k>.json with the largest k < n. Each of its
+`blocking` findings that went to fix (the implementer accepted it in responses-r<k>.json, or triage-r<k>.json
+ruled it `fix`) needs a row in review.json `resolutions` named `r<k>:<finding id>`: `resolved: true` with evidence
+(the code or test at HEAD that shows it), or `resolved: false` with a `blocking` finding of this review that names
+it (by `r<k>:<id>` or its id). A blocking finding the previous round pushed back on, declined or marked a duplicate
+needs no row.
+
+Nothing open at merge (the unit's status is `merge`). Every `blocking` finding of review.json, the review of HEAD,
+was pushed back on by triage and then withdrawn by the reviewer (rebuttals.json) or, upheld, settled for the
+push-back by the human (the waiver `rebuttal:<id>`). Any other blocking finding is still open: the unit does not
+merge.
+
+Missing review.json is uncomputable; a file that does not match its schema is uncomputable.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import unit_records  # noqa: E402
+from support import same_sha  # noqa: E402
+
+def unit_of(st, uid):
+    if not uid:
+        raise c.Uncomputable("no --unit given")
+    for u in st["units"]:
+        if u["id"] == uid:
+            return u
+    raise c.Uncomputable(f"no unit {uid!r} in state.json")
+
+
+def sent_to_fix(d, k, prior):
+    """Ids of round k's blocking findings that went to fix."""
+    blocking = {f["id"] for f in prior["findings"] if f["severity"] == "blocking"}
+    triage = (c.load_doc(os.path.join(d, unit_records.archive_name("triage", k)), "triage", missing_ok=True)
+              or {"items": []})
+    responses = c.load_doc(os.path.join(d, unit_records.archive_name("responses", k)), "responses", missing_ok=True)
+    fixed = {i["finding"] for i in triage["items"] if i["disposition"] == "fix"}
+    if responses and same_sha(responses["review_commit"], prior["commit"]):
+        fixed |= {i["finding"] for i in responses["items"] if i["response"] == "accept"}
+    return sorted(blocking & fixed)
+
+
+def confirmation_problems(d, review):
+    n = review["round"]
+    rounds = [k for k in unit_records.plain_rounds(d, "review") if k < n]
+    if not rounds:
+        return [], 0
+    k = rounds[-1]
+    prior = c.load_doc(os.path.join(d, unit_records.archive_name("review", k)), "review", missing_ok=True)
+    rows = {}
+    for r in review.get("resolutions") or []:
+        rows.setdefault(r["finding"], []).append(r)
+    problems, ids = [], sent_to_fix(d, k, prior)
+    for fid in ids:
+        key = f"r{k}:{fid}"
+        got = rows.get(key, [])
+        if len(got) != 1:
+            problems.append(f"{key}: blocking finding sent to fix in round {k}, and {len(got)} resolution rows in "
+                            "review.json, expected one: the reviewer confirms each one resolved")
+            continue
+        row = got[0]
+        if row["resolved"]:
+            if not row["evidence"].strip() or c.bare_path(row["evidence"].strip()):
+                problems.append(f"{key}: marked resolved without evidence; name the code or test at HEAD")
+        elif not any(f["severity"] == "blocking" and (c.names(f, key) or c.names(f, fid)) for f in review["findings"]):
+            problems.append(f"{key}: not resolved, and no blocking finding of this review names it")
+    return problems, len(ids)
+
+
+def open_at_merge(task_dir, st, uid, d, review):
+    blocking = [f["id"] for f in review["findings"] if f["severity"] == "blocking"]
+    if not blocking:
+        return []
+    triage = c.load_doc(os.path.join(d, "triage.json"), "triage", missing_ok=True)
+    rulings = {}
+    if triage and same_sha(triage["review_commit"], review["commit"]):
+        rulings = {i["finding"]: i["disposition"] for i in triage["items"]}
+    rebuttals = c.load_doc(os.path.join(d, "rebuttals.json"), "rebuttals", missing_ok=True)
+    answers = {}
+    if rebuttals and same_sha(rebuttals["review_commit"], review["commit"]):
+        answers = {i["finding"]: i["ruling"] for i in rebuttals["items"]}
+    sided = c.sided(st, uid, review["commit"])
+    problems = []
+    for fid in blocking:
+        if rulings.get(fid) == "push_back" and (answers.get(fid) == "withdrawn" or fid in sided):
+            continue
+        problems.append(f"{fid}: a blocking finding of the review of HEAD is still open "
+                        f"({rulings.get(fid, 'not ruled on')}"
+                        f"{', the reviewer ' + answers[fid] if fid in answers else ''}): it does not merge")
+    return problems
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit = unit_of(st, a.unit)
+    d = os.path.join(a.task_dir, "units", a.unit)
+    review = c.load_doc(os.path.join(d, "review.json"), "review", missing_ok=True)
+    if review is None:
+        raise c.Uncomputable("no review.json: nothing to confirm")
+    problems, confirmed = confirmation_problems(d, review)
+    if unit["status"] == "merge":
+        problems += open_at_merge(a.task_dir, st, a.unit, d, review)
+    c.finish(problems, f"{confirmed} blocking finding(s) of the previous round confirmed resolved"
+                       + ("; no blocking finding open at merge" if unit["status"] == "merge" else ""))
+
+
+if __name__ == "__main__":
+    c.run(main)

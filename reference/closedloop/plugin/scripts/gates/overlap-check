@@ -28,8 +28,8 @@ Checks:
 
 ## Overlaps lines:
   - U2 ~ U3: stacked — <reason>
-  - U1 ~ PR #3: <reason>
-  - U1 ~ task ISS-9: <reason>
+  - U1 ~ PR #10: <reason>
+  - U1 ~ task ISS-20: <reason>
 
 With no plan recorded (intake), only units that already have a brief, and the sources, are compared.
 """
@@ -43,8 +43,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
 import plan as P  # noqa: E402
+from schemas import UNIT_TERMINAL  # noqa: E402
 
-TERMINAL = ("reconciled", "abandoned", "superseded")
+TERMINAL = UNIT_TERMINAL
 LOCKFILE = "pnpm-lock.yaml"
 IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 OVERLAP_LINE = re.compile(r"^-\s+(U\d+[a-z]?)\s+~\s+(U\d+[a-z]?|PR #(\d+)|task (\S+?)):\s*(.*)$")

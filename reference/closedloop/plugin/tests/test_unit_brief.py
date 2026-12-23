@@ -1,4 +1,4 @@
-"""unit-run.py brief: the implementer's brief comes from the recorded plan, never by hand (ISS-1's hand-written
+"""unit-run.py brief: the implementer's brief comes from the recorded plan, never by hand (ISS-5's hand-written
 briefs missed D-13 on U3 and left base_commit null)."""
 import json
 import os
@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
-SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(PLUGIN, "scripts")
 
 PLAN = """# Implementation Plan: X
 
@@ -14,9 +15,11 @@ PLAN = """# Implementation Plan: X
 
 **Goal:** g
 **Out of scope:** the cloud side
-**Records relied on:** DOC-2 (approved: ledger table)
-- U1: build the ledger
-- U2: report from it
+**Records relied on:** DOC-7 (approved: ledger table)
+
+**Units:**
+- U1 \u2014 build the ledger
+- U2 \u2014 report from it
 
 ## Acceptance Criteria
 
@@ -27,8 +30,11 @@ PLAN = """# Implementation Plan: X
 
 ## Decisions
 
-- D-1: one row per cause.
-- D-2: reported rows are kept a day.
+### D-1: one row per cause.
+
+Each cause is its own row.
+
+### D-2: reported rows are kept a day.
 
 ## Tasks
 
@@ -38,7 +44,7 @@ PLAN = """# Implementation Plan: X
 - **Criteria:** AC-1
 - **Depends on:** none
 
-- [ ] **T-1.1**: the table, per D-1 and DOC-2.
+- [ ] **T-1.1**: the table, per D-1 and DOC-7.
 
 ### U2: Report from it
 
@@ -51,7 +57,7 @@ PLAN = """# Implementation Plan: X
 
 RECORD = """# ADR: ledger
 
-**Status:** APPROVED (published as DOC-2) | **Relates to:** X
+**Status:** APPROVED (published as DOC-7) | **Relates to:** X
 
 ## Decision
 
@@ -95,12 +101,32 @@ class Brief(unittest.TestCase):
             cons = "\n".join(b["constraints"])
             self.assertIn("D-1: one row per cause.", cons)
             self.assertNotIn("D-2", cons)
-            self.assertIn("DOC-2 (approved: ledger table): Option 1: a dedicated table.", cons)
+            self.assertIn("DOC-7 (approved: ledger table): Option 1: a dedicated table.", cons)
             self.assertIn("name the index", cons)
             self.assertNotIn("not U1's", cons)
             self.assertNotIn("a note", cons)
             self.assertIn("plan-wide point", cons)  # names no unit: every unit's implementer settles it
             self.assertIn("Work of U2 (report from it)", b["out_of_scope"])
+
+    def test_the_shipped_plan_skeleton_gives_the_brief_its_goals_and_decisions(self):
+        # The skeleton lists units under **Units:** with a dash between id and line, and decisions as `### D-1:`
+        # headings; the brief's `- U1: ` and `- D-1: ` patterns matched neither, so it lost goals and decisions.
+        with open(os.path.join(PLUGIN, "skeletons", "plan.md")) as fh:
+            skeleton = fh.read()
+        self.assertIn("- [ ] **T-1.1**: <task> in", skeleton)
+        plan = skeleton.replace("- [ ] **T-1.1**: <task> in", "- [ ] **T-1.1**: <task>, per D-1, in")
+        with tempfile.TemporaryDirectory() as t:
+            open(os.path.join(t, "plan.md"), "w").write(plan)
+            st = {"task_id": "T1", "track": "change", "plan": {"path": "plan.md", "version": 1},
+                  "units": [{"id": "U1", "status": "planned", "base": "a" * 40}]}
+            json.dump(st, open(os.path.join(t, "state.json"), "w"))
+            r = subprocess.run(["python3", os.path.join(SCRIPTS, "unit-run.py"), "brief", "--task-dir", t,
+                                "--unit", "U1"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            b = json.load(open(os.path.join(t, "units", "U1", "brief.json")))
+            self.assertEqual(b["goal"], "<one line: what lands and why it is mergeable alone>")
+            self.assertIn("D-1: <decision in one line>", b["constraints"])
+            self.assertIn("Work of U2 (<one line>)", b["out_of_scope"])
 
 
 if __name__ == "__main__":

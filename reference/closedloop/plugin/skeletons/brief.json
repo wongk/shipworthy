@@ -1,7 +1,7 @@
 {
   "task_id": "<task id>",
   "unit_id": "<unit id, the pull request>",
-  "role": "<orchestrator|requirements-analyst|planner|plan-critic|test-engineer|implementer|reviewer|security-reviewer|triage|pr-shepherd|release-engineer|ops-investigator|explorer>",
+  "role": "<orchestrator|requirements-analyst|requirements-critic|planner|plan-critic|test-engineer|implementer|reviewer|security-reviewer|triage|pr-shepherd|release-engineer|ops-investigator|explorer>",
   "track": "<fix|change|capability|operate>",
   "goal": "<one sentence>",
   "base_commit": "<sha>",

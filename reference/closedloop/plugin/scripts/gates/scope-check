@@ -1,58 +1,30 @@
 #!/usr/bin/env python3
-"""Build gate: every changed file is in the unit's scope, generated, or a recorded widening; no protected path."""
+"""Build gate: every changed file is in the unit's scope, generated, or a recorded widening; no protected path; and
+the widenings stay inside the unit's plan.
+
+Revision 5.1 returns the unit to the planner when its cumulative widening passes the widening limit (params
+`budgets.widening_limit`: recorded widenings the diff uses) or crosses a component boundary (a widened file in a
+component none of the brief's `files_in_scope` globs reaches; components are params `components`, globs whose
+matched prefix names one, such as `apps/*`). Those problems start with "return to the planner": the orchestrator
+re-plans the unit rather than letting the implementer widen further.
+
+Only the implementer's own widenings count: a widening whose `source` is a finding the unit's triage disposed
+`fix` (a review or PR finding, any round) or the subject of an operator ruling answered for the unit
+(inbox/answered, `<U>:...`) is the loop's remedy, not a sign the plan's scope is wrong; a widening whose reason
+names such a finding id counts as sourced too. Remedies are still recorded widenings, listed in the PR.
+The limit and the boundary are build-time controls: once the unit has a PR (at merge, polish, or a rework after
+them; the PR open, perhaps approved) they are reported in the pass, never a return to the planner (ISS-6 U2:
+refused after two human approvals).
+"""
 import json
 import os
+import glob
 import re
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
-from schemas import validate  # noqa: E402
-
-
-def unit_ctx():
-    a = c.args()
-    if not a.unit:
-        raise c.Uncomputable("--unit is required")
-    u = next((x for x in c.state(a.task_dir).get("units", []) if x.get("id") == a.unit), None)
-    if u is None:
-        raise c.Uncomputable(f"no unit {a.unit!r} in state.json")
-    if not u.get("worktree") or not os.path.isdir(u["worktree"]):
-        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk")
-    if not u.get("base"):
-        raise c.Uncomputable(f"unit {a.unit} has no base commit")
-    return a, u, u["worktree"], u["base"]
-
-
-def git(wt, *args):
-    out = subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True)
-    if out.returncode != 0:
-        raise c.Uncomputable(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
-    return out.stdout
-
-
-def dirty(wt):
-    lines = git(wt, "status", "--porcelain").splitlines()
-    if not lines:
-        return []
-    return [f"worktree has {len(lines)} uncommitted change(s) ({'; '.join(x.strip() for x in lines[:3])}); "
-            "evidence binds to commits: commit or discard them"]
-
-
-def load(task_dir, unit, kind):
-    path = os.path.join(task_dir, "units", unit, f"{kind}.json")
-    if not os.path.isfile(path):
-        raise c.Uncomputable(f"no units/{unit}/{kind}.json")
-    try:
-        with open(path) as fh:
-            doc = json.load(fh)
-    except json.JSONDecodeError as e:
-        raise c.Uncomputable(f"{kind}.json is not JSON: {e}")
-    errors, _ = validate(kind, doc)
-    if errors:
-        raise c.Uncomputable(f"{kind}.json invalid: " + "; ".join(errors[:3]))
-    return doc
+import unit_records  # noqa: E402
 
 
 def matcher(globs):
@@ -60,13 +32,87 @@ def matcher(globs):
     return lambda path: any(p.match(path) for p in pats)
 
 
+def component_of(path, components):
+    """The component a repo-relative path (or a glob's literal prefix) belongs to: the prefix a `components` glob
+    matches, or None."""
+    parts = path.split("/")
+    for glob in components:
+        depth = len(glob.split("/"))
+        if len(parts) >= depth and c.glob_re(glob).match("/".join(parts[:depth])):
+            return "/".join(parts[:depth])
+    return None
+
+
+def literal_prefix(glob):
+    out = []
+    for seg in glob.split("/"):
+        if any(ch in seg for ch in "*?"):
+            break
+        out.append(seg)
+    return "/".join(out)
+
+
+def plan_problems(used, brief, prm):
+    """Return-to-planner problems: past the widening limit, or a widening across a component boundary."""
+    problems = []
+    limit = (prm.get("budgets") or {}).get("widening_limit")
+    if limit is not None and len(used) > limit:
+        problems.append(f"return to the planner: {len(used)} scope widenings are past the widening limit of {limit}; "
+                        "the plan's scope for this unit is wrong")
+    components = prm.get("components") or []
+    if components:
+        scoped = {component_of(literal_prefix(g), components) for g in brief["files_in_scope"]}
+        if None not in scoped:  # a scope glob that reaches every component bounds nothing
+            for path in sorted(used):
+                comp = component_of(path, components)
+                if comp and comp not in scoped:
+                    problems.append(f"return to the planner: widening {path} crosses a component boundary into "
+                                    f"{comp}, which the unit's scope ({', '.join(sorted(scoped))}) does not reach")
+    return problems
+
+
+FINDING_ID = re.compile(r"\b(?:F-\d+|pr-(?:thread|review)-\w+)\b")
+
+
+def remedies(task_dir, unit):
+    """(finding ids the unit's triage disposed fix or the implementer accepted, in any round; subjects of operator
+    rulings answered for it). Under accept/contest an accepted finding is never in a triage (ISS-6 U3: two
+    widenings for accepted F-1 and F-13 counted as the implementer's own and sent it past the limit)."""
+    d = os.path.join(task_dir, "units", unit)
+    fixed = set()
+    for kind, key, value in (("triage", "disposition", "fix"), ("responses", "response", "accept")):
+        for path in unit_records.every(d, kind):
+            try:
+                with open(path) as fh:
+                    fixed |= {i.get("finding") for i in json.load(fh).get("items") or [] if i.get(key) == value}
+            except (OSError, ValueError, AttributeError):
+                continue
+    rulings = set()
+    for path in glob.glob(os.path.join(task_dir, "inbox", "answered", "*.json")):
+        try:
+            with open(path) as fh:
+                item = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if str(item.get("subject", "")).startswith(f"{unit}:") and item.get("answer"):
+            rulings.add(item["subject"])
+    return fixed - {None}, rulings
+
+
+def sourced(w, fixed, rulings):
+    src = (w.get("source") or "").strip()
+    if src:
+        return src in fixed or src in rulings
+    return any(f in fixed for f in FINDING_ID.findall(w.get("reason") or ""))
+
+
 def main():
-    a, _, wt, base = unit_ctx()
-    brief = load(a.task_dir, a.unit, "brief")
-    verdict = load(a.task_dir, a.unit, "verdict")
+    a, u, wt, base = c.unit_ctx()
+    brief = c.unit_doc(a.task_dir, a.unit, "brief")
+    verdict = c.unit_doc(a.task_dir, a.unit, "verdict")
     prm = c.params()
-    problems = dirty(wt)
-    changed = [p for p in git(wt, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD").split("\0") if p]
+    problems = c.dirty(wt)
+    changed = [p for p in c.git(wt, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD").split("\0") if p]
     in_scope = matcher(brief["files_in_scope"])
     generated = matcher(prm["generated_paths"])
     protected = matcher(prm["protected_paths"])
@@ -82,7 +128,19 @@ def main():
             problems.append(f"{path} is a protected path and not a recorded scope widening{note}")
         elif not (in_scope(path) or generated(path)):
             problems.append(f"{path} is outside files_in_scope and not a recorded scope widening{note}")
-    c.finish(problems, f"scope ok: {len(changed)} files, {len(used)} widening(s)")
+    fixed, rulings = remedies(a.task_dir, a.unit)
+    own = {w["path"] for w in verdict["scope_widenings"] if w["path"] in used and not sourced(w, fixed, rulings)}
+    plan = plan_problems(own, brief, prm)
+    note = ""
+    # Once the PR is open (merge, a polish, or a rework triage reopened after merge: ISS-6 U3) the change has
+    # been reviewed in public: the limit is reported, and a re-plan would discard that review.
+    if (u.get("status") in ("polish", "merge") or u.get("pr")) and plan:
+        note = f"; reported, not returned to the planner at {u.get('status')}: " + "; ".join(
+            p.removeprefix("return to the planner: ") for p in plan)
+        plan = []
+    problems += plan
+    c.finish(problems, f"scope ok: {len(changed)} files, {len(used)} widening(s), {len(own)} the implementer's own"
+                       + note)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ moment any of them ends.
 
 A role chain, a gate run, an e2e proof or a PR watch runs for minutes to hours, and nothing wakes the session when
 a detached process ends. Waiters written by hand ran out (a 30-minute tool idle limit, a 25-minute loop) or were
-never attached, and finished work sat unnoticed for up to an hour, again and again (ISS-1, ISS-3). So:
+never attached, and finished work sat unnoticed for up to an hour, again and again (ISS-5, ISS-8). So:
 
 - `launch` is the only way to start long work. The job is recorded in ~/.cache/delivery/jobs/<id>.json; its
   output goes to <task>/jobs/<id>.log, ending with a `JOB-END <exit>` line.
@@ -113,8 +113,10 @@ def cmd_launch(a):
     cmd = a.command[1:] if a.command[0] == "--" else a.command
     script = " ".join(shlex.quote(c) for c in cmd) if len(cmd) > 1 else cmd[0]
     with open(log, "w") as fh:
-        # A subshell: an `exit` or `set -e` in the command ends it, not the line that records how it ended.
-        p = subprocess.Popen(["bash", "-c", f"(\n{script}\n)\necho \"JOB-END $?\""], stdout=fh, stderr=subprocess.STDOUT,
+        # A subshell: an `exit` or `set -e` in the command ends it, not the line that records how it ended. The marker
+        # starts its own line even when the command's last output had no newline (tail() skips the blank line).
+        p = subprocess.Popen(["bash", "-c", f"(\n{script}\n)\nprintf '\\nJOB-END %d\\n' \"$?\""], stdout=fh,
+                             stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True, cwd=a.cwd or os.getcwd())
     job = {"id": jid, "task_dir": task, "task": os.path.basename(task), "unit": a.unit, "label": a.label,
            "command": script, "log": log, "pid": p.pid, "started_at": now(), "reported": False}

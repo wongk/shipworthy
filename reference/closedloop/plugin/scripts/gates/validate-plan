@@ -12,7 +12,7 @@ from schemas import bad_path  # noqa: E402
 
 def exists(repo_root, path):
     """In the checkout, or on the remote default branch the planner plans against: a re-plan cites files that earlier
-    units merged, which the operator's checkout lacks until they pull (ISS-1: U2's files after its merge)."""
+    units merged, which the operator's checkout lacks until they pull (ISS-5: U2's files after its merge)."""
     if os.path.exists(os.path.join(repo_root, path)):
         return True
     import subprocess
@@ -95,9 +95,9 @@ def check(text, repo_root, hard_limit, record_status):
             problems.append(f"Architecture Fit: {path} does not exist and is not marked (new)")
 
     relied = fields.get("Records relied on", "")
-    # "none" relies on nothing, whatever the line goes on to say ("none. ADR-1 was rejected", ISS-14).
+    # "none" relies on nothing, whatever the line goes on to say ("none. ADR-1 was rejected", ISS-13).
     relied = "" if re.match(r"\s*none\b", relied, re.I) else relied
-    # Each entry's id leads it; ids inside its parenthetical note are aliases ("DOC-1 (ADR-1, approved: ...)").
+    # Each entry's id leads it; ids inside its parenthetical note are aliases ("DOC-2 (ADR-1, approved: ...)").
     relied = re.sub(r"\([^)]*\)", "", relied)
     for rec in sorted(set(P.RECORD_ID.findall(relied))):
         status = record_status(rec)
@@ -112,13 +112,23 @@ def main():
     text, _ = c.plan_text(st, a.task_dir)
     hard = c.params()["budgets"]["pr_hard_lines"]
 
+    unchecked = []
+
     def record_status(rec):
         if not rec.startswith("DOC-"):
             return "a local draft"
+        if not os.environ.get("CLOSEDLOOP_API_KEY"):
+            # A role session never holds the key (plan-run.py, unit-run.py SECRET_ENV): ISS-10's planner ran this
+            # gate and it failed on the missing key. The record check is left to the orchestrator's run.
+            unchecked.append(rec)
+            return "APPROVED"
         import closedloop
         return closedloop.Client().call("get-document", documentId=rec).get("status")
 
     problems, n_units, n_acs = check(text, st["repo_root"], hard, record_status)
+    if unchecked and not problems:
+        raise c.Uncomputable(f"plan valid but for {', '.join(unchecked)}: no ClosedLoop key here, so their status is "
+                             "not checked; the orchestrator's run of this gate checks them")
     c.finish(problems, f"plan valid: {n_units} units, {n_acs} criteria")
 
 

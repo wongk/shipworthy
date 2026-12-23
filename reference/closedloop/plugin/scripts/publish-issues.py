@@ -3,13 +3,21 @@
 
 Usage: publish-issues.py --task-dir DIR --prd PRD-n [--project PRO-n] [--apply]
 
-Refuses unless spec-valid and questions-clear pass. Without --apply it prints what it would do.
+Refuses unless spec-valid, questions-clear and requirements-critique pass, and (with --apply) until the
+set's scope screen has reached the operator in a digest (question-digest.py, kind scope). Without --apply it prints what it would do.
 With --apply it creates NEW-n issues (status TRIAGE), appends a version to each updated issue
 (refusing when the issue moved past the version the analyst read), links the PRD to every issue
 by PRODUCES and each blocker to its issue by BLOCKS (a blocker outside the set, an ISS-n or a PRD-n whose work
 must land first, is linked too), skipping links that exist. Every write is
 recorded in requirements/published.json as it happens, so a re-run resumes instead of repeating.
+
+A session can stop between a write and its record. So each issue write first records its intent (published.json
+`intents`, keyed on the event id `<task>:<key>:create|version`), and a re-run that finds one looks in ClosedLoop for
+the effect before writing again: an issue titled exactly as the draft (search), or a version already appended (the
+latest version is one past the version read). Found, it is adopted; absent, the write is made; anything it cannot
+tell (two candidates, an unreadable answer, a version that moved further) refuses, for the human.
 """
+import datetime
 import argparse
 import json
 import os
@@ -19,6 +27,7 @@ import sys
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTS)
 import closedloop  # noqa: E402
+import veto_screens  # noqa: E402
 
 
 def body(path):
@@ -30,6 +39,47 @@ def body(path):
     if lines and lines[0].startswith("# "):
         lines.pop(0)
     return "\n".join(lines).strip() + "\n"
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def created_issue(cl, title, known):
+    """The slug of an issue titled exactly `title` that is not one of `known` (the sources the analyst read), None
+    when there is none; exits when ClosedLoop's answer cannot tell."""
+    r = cl.call("search", q=title[:200])
+    docs = r.get("documents") if isinstance(r, dict) else None
+    if not isinstance(docs, list):
+        sys.exit(f"refused: ClosedLoop search returned no document list ({str(r)[:200]}): cannot tell whether a stopped "
+                 f"run created {title!r}; look for it and record it in published.json by hand")
+    found = [x["slug"] for x in docs if isinstance(x, dict) and x.get("title") == title and x.get("slug")
+             and str(x.get("type", "")).upper() in ("ISSUE", "FEATURE") and x["slug"] not in known]
+    if len(found) > 1:
+        sys.exit(f"refused: {len(found)} issues are titled {title!r} ({', '.join(found)}): the human decides which "
+                 "one a stopped run created")
+    return found[0] if found else None
+
+
+def recover_intents(cl, pub, read_version, record):
+    """Settle every intent a stopped run left: adopt what reached ClosedLoop, drop what did not."""
+    for key, it in list(pub.get("intents", {}).items()):
+        if it["action"] == "create":
+            slug = created_issue(cl, it["title"], set(read_version))
+            if slug:
+                pub["issues"][key] = {"slug": slug, "version": 1}
+            print(f"recovered {it['event']}: " + (f"{slug} exists; adopted" if slug else "nothing was created"))
+        else:
+            latest = cl.call("get-document", documentId=key)["latestVersion"]
+            if latest == it["from"] + 1:
+                pub["issues"][key] = {"slug": key, "version": latest}
+            elif latest != it["from"]:
+                sys.exit(f"refused: {key} is at v{latest}; a stopped run meant to append v{it['from'] + 1}: the human "
+                         "decides whether that version is this run's")
+            print(f"recovered {it['event']}: " + ("the version was appended; adopted" if latest == it["from"] + 1
+                                                  else "nothing was appended"))
+        del pub["intents"][key]
+        record()
 
 
 def links_of(cl, slug):
@@ -44,19 +94,26 @@ def links_of(cl, slug):
         offset = r["nextOffset"]
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--task-dir", required=True)
     p.add_argument("--prd", required=True)
     p.add_argument("--project", help="project for new issues; default the PRD's project")
     p.add_argument("--apply", action="store_true")
-    a = p.parse_args()
+    a = p.parse_args(argv)
 
-    for gate in ("spec-valid", "questions-clear"):
+    for gate in ("spec-valid", "questions-clear", "requirements-critique"):
         g = subprocess.run([os.path.join(SCRIPTS, "gates", gate), "--task-dir", a.task_dir],
                            capture_output=True, text=True)
         if g.returncode != 0:
             sys.exit(f"refused: {gate} does not pass\n{g.stdout}")
+    if a.apply:
+        with open(os.path.join(a.task_dir, "state.json")) as fh:
+            st = json.load(fh)
+        asked, item = veto_screens.scope_asked(a.task_dir, st)
+        if not asked:
+            sys.exit(f"refused: the scope screen ({item}) has not reached the operator: run question-digest.py for "
+                     "this task and ask its digest (the scope is for veto; no answer is awaited)")
     out = os.path.join(a.task_dir, "requirements")
     with open(os.path.join(out, "readiness.json")) as fh:
         r = json.load(fh)
@@ -73,6 +130,13 @@ def main():
     project = a.project or prd.get("projectSlug") or prd.get("projectId")
     read_version = {s["slug"]: s["version"] for s in r["sources"]}
     act = "" if a.apply else "would "
+    task = r.get("task_id") or os.path.basename(os.path.abspath(a.task_dir))
+    pub.setdefault("intents", {})
+    if pub["intents"]:
+        if not a.apply:
+            print(f"would recover {len(pub['intents'])} intent(s) a stopped run left: {', '.join(pub['intents'])}")
+        else:
+            recover_intents(cl, pub, read_version, record)
 
     for i in r["issues"]:
         key, path = i["key"], os.path.join(out, i["file"])
@@ -83,9 +147,13 @@ def main():
         if key.startswith("NEW-") or i["action"] == "create":
             print(f"{act}create issue {key}: {i['title']!r} in {project}")
             if a.apply:
+                pub["intents"][key] = {"event": f"{task}:{key}:create", "action": "create", "title": i["title"],
+                                       "at": now()}
+                record()
                 d = cl.call("create-document", type="ISSUE", title=i["title"], content=body(path),
                             projectId=project)
                 pub["issues"][key] = {"slug": d["slug"], "version": 1}
+                del pub["intents"][key]
                 record()
         elif i["action"] == "unchanged":
             pub["issues"][key] = {"slug": key, "version": read_version.get(key)}
@@ -95,8 +163,12 @@ def main():
                 sys.exit(f"refused: {key} is at v{latest}, the analyst read v{read_version.get(key)}; re-run the review")
             print(f"{act}append v{latest + 1} to {key}")
             if a.apply:
+                pub["intents"][key] = {"event": f"{task}:{key}:version", "action": "version", "from": latest,
+                                       "at": now()}
+                record()
                 cl.call("create-document-version", documentId=key, content=body(path))
                 pub["issues"][key] = {"slug": key, "version": latest + 1}
+                del pub["intents"][key]
                 record()
 
     def slug(key):

@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Requirements gate (Revision 5.1 chunk 4): the requirements critic checked this exact readiness, traced every
+numbered requirement to an issue and a criterion that exist, and left no blocking finding.
+
+Applies to a PRD set (a PRD among the sources) and to a task on a params requirements_critique track; anything else
+passes. requirements/critic/expected.json, written blind from the sources, must number the requirements (R-n, each
+once), sweep every scenario dimension (a scenario, or a not_applicable reason), and still match the sources'
+snapshot. requirements/critic/findings.json must have judged the current readiness.json (readiness_sha256), carry
+one trace row per R-n (out_of_scope with its reason, or the issues and `KEY AC-n` criteria that carry it, each found
+in the analyst's issue files), and hold no blocking finding. Enforced from the start, on the operator's ruling of
+December 21, 2026.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+from schemas import SCENARIO_DIMENSIONS, validate  # noqa: E402
+
+REQ_ID, CRITERION = re.compile(r"^R-\d+$"), re.compile(r"^(\S+) (AC-\d+)$")
+
+
+def applies(st):
+    cfg = c.params().get("requirements_critique") or {}
+    return any(str(s).upper().startswith("PRD-") for s in st.get("source") or []) or \
+        st.get("track") in (cfg.get("tracks") or [])
+
+
+def load(path, kind, what):
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        return None, [f"no {what}"]
+    except ValueError as e:
+        return None, [f"{what} is not JSON: {e}"]
+    errors, _ = validate(kind, doc)
+    return doc, [f"{what}: {e}" for e in errors[:5]]
+
+
+def sha(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def expected_problems(task_dir, exp):
+    problems, ids = [], [r["id"] for r in exp["requirements"]]
+    if not ids:
+        problems.append("expected.json numbers no requirement")
+    problems += [f"requirement id {i!r} is not R-n" for i in ids if not REQ_ID.match(i)]
+    problems += [f"requirement {i} is numbered twice" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    sids = [s["id"] for s in exp["scenarios"]]
+    problems += [f"scenario {i} is numbered twice" for i in sorted({i for i in sids if sids.count(i) > 1})]
+    for s in exp["scenarios"]:
+        problems += [f"scenario {s['id']} names {r}, which is not a numbered requirement"
+                     for r in s["requirements"] if r not in ids]
+    swept = {s["dimension"] for s in exp["scenarios"]}
+    na = exp.get("not_applicable") or {}
+    problems += [f"not_applicable names {k}, which is not a scenario dimension" for k in na if k not in SCENARIO_DIMENSIONS]
+    problems += [f"dimension {d} has no scenario and no not_applicable reason" for d in SCENARIO_DIMENSIONS
+                 if d not in swept and not str(na.get(d) or "").strip()]
+    snap = {}
+    try:
+        with open(os.path.join(task_dir, "requirements", "sources.json")) as fh:
+            snap = {s["slug"]: s for s in json.load(fh)["sources"]}
+    except (OSError, ValueError, KeyError):
+        problems.append("requirements/sources.json cannot be read")
+    for s in exp["sources"]:
+        cur = snap.get(s["slug"])
+        if snap and (cur is None or cur.get("sha256") != s["sha256"]):
+            problems.append(f"expected.json was derived from {s['slug']} v{s['version']}, and the snapshot is now "
+                            f"{'gone' if cur is None else 'v' + str(cur.get('version'))}: run req-critic --phase derive again")
+    return ids, problems
+
+
+def trace_problems(task_dir, ids, doc, readiness):
+    req = os.path.join(task_dir, "requirements")
+    issues = {i["key"]: i for i in readiness["issues"]}
+    texts = {}
+    problems, rows = [], {}
+    for row in doc["trace"]:
+        rows.setdefault(row["requirement"], []).append(row)
+    problems += [f"trace names {r}, which expected.json does not number" for r in rows if r not in ids]
+    for rid in ids:
+        got = rows.get(rid, [])
+        if len(got) != 1:
+            problems.append(f"{rid} has {len(got)} trace rows; it needs exactly one")
+            continue
+        row = got[0]
+        if row.get("out_of_scope") is not None:
+            if not str(row["out_of_scope"]).strip():
+                problems.append(f"{rid} is out of scope with no reason")
+            continue
+        if not row["issues"] or not row["criteria"]:
+            problems.append(f"{rid} is traced to no {'issue' if not row['issues'] else 'criterion'}: map it, or mark "
+                            "it out_of_scope with the reason")
+        for key in row["issues"]:
+            if key not in issues:
+                problems.append(f"{rid} names issue {key}, which readiness.json does not list")
+        for crit in row["criteria"]:
+            m = CRITERION.match(crit)
+            if not m or m.group(1) not in row["issues"]:
+                problems.append(f"{rid} criterion {crit!r} is not `KEY AC-n` for one of its issues")
+                continue
+            key, ac = m.groups()
+            if key not in texts and key in issues:
+                try:
+                    with open(os.path.join(req, issues[key]["file"]), encoding="utf-8") as fh:
+                        texts[key] = fh.read()
+                except OSError:
+                    texts[key] = ""
+            if not re.search(r"\*\*" + re.escape(ac) + r"\*\*", texts.get(key, "")):
+                problems.append(f"{rid} cites {crit}, which {key}'s issue file does not define")
+    return problems
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    if not applies(st):
+        c.finish([], f"requirements-critique ok: track {st['track']} and no PRD: no critique")
+    d = os.path.join(a.task_dir, "requirements", "critic")
+    exp, problems = load(os.path.join(d, "expected.json"), "req_expected", "requirements/critic/expected.json")
+    if exp is None or problems:
+        c.finish(problems + ["run plan-run.py req-critic --phase derive"], "")
+    ids, problems = expected_problems(a.task_dir, exp)
+    readiness_path = os.path.join(a.task_dir, "requirements", "readiness.json")
+    readiness, rp = load(readiness_path, "readiness", "requirements/readiness.json")
+    doc, fp = load(os.path.join(d, "findings.json"), "req_findings", "requirements/critic/findings.json")
+    if readiness is None or doc is None or rp or fp:
+        c.finish(problems + rp + fp + ["run plan-run.py req-critic --phase compare"], "")
+    if doc["readiness_sha256"] != sha(readiness_path):
+        problems.append("findings.json judged another readiness.json than the current one: run req-critic "
+                        "--phase compare again")
+    problems += trace_problems(a.task_dir, ids, doc, readiness)
+    blocking = [f for f in doc["findings"] if f["grade"] == "blocking"]
+    problems += [f"blocking {f['id']} ({f['kind']}, {f['issue']}): {f['text'][:200]}" for f in blocking]
+    if blocking:
+        problems.append("the analyst answers them: plan-run.py requirements --critique, then req-critic --phase compare")
+    out_of = sum(1 for r in doc["trace"] if r.get("out_of_scope") is not None)
+    c.finish(problems, f"requirements-critique ok: {len(ids)} requirement(s) traced ({out_of} out of scope), "
+                       f"{len(exp['scenarios'])} scenario(s), no blocking finding")
+
+
+if __name__ == "__main__":
+    c.run(main)

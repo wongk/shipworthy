@@ -40,7 +40,7 @@
     {
       "id": "Q-1",
       "issue": "<key, or set>",
-      "trigger": "<requirement_gap|conflict|copy|data_loss|privacy|public_contract|approved_record>",
+      "trigger": "<harm|money|business_semantics|contract>",
       "text": "<the decision>",
       "why": "<what the user gets differently>",
       "options": ["<option>", "<option>"],

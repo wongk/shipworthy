@@ -2,10 +2,10 @@
 
 How ClosedLoop bound the specification to its product monorepo, and the code it built and ran. One engineer runs it as the operator. It is published to be read; it is not meant to be installed elsewhere.
 
-- **Specification revision:** built against revision 4, a private precursor of 5.1. The map below uses 5.1's section names.
+- **Specification revision:** built against revision 4, a private precursor of 5.1, and being moved to 5.1 since December 18, 2026. [Revision 5.1](#revision-51) says what is in place. The map below uses 5.1's section names.
 - **Packaging:** a personal Claude Code plugin named `delivery`, laid over the team repository without changing anything the team owns ([ADR-0003](decisions/0003-personal-plugin.md)).
 - **Autonomy:** A3, with a human pressing merge on every pull request.
-- **Exported:** December 18, 2026, plugin version 0.1.0.
+- **Exported:** December 23, 2026, plugin version 0.1.0.
 
 ## Layout
 
@@ -25,11 +25,24 @@ Each step was proven on real work against a pass bar written before it ran. The 
 | 2. Planning | Coverage bar missed twice, then dropped as unmeasurable by replaying merged work; scope accuracy moved to step 4. The other bars passed |
 | 3. Requirements | Four attempts with changing rules; open items remain in the log |
 | 4. Delivery loop | Passed on a Fix-track task |
-| 5. Multi-unit work | Three attempts missed bars and drove changes to planning, review and job handling. The fourth, a five-unit task, was delivered end to end; not yet scored against the bar |
-| 5b. Architect | Built; results pending |
-| 6. Ceremony (tracks, track floor, security reviewer) | Not built |
+| 5. Multi-unit work | Three attempts missed bars and drove changes to planning, review and job handling. The fourth, a five-unit task, merged all five pull requests but missed five of its ten bars, mostly on review: no unit merged without rework, and 11.2 fixes were accepted per pull request against a bar of 3.7. It is the baseline Revision 5.1 is judged against |
+| 5b. Architect | Missed five of its six bars: it overlooked mechanisms that already existed, and its first documents were too long and too detailed. It is in use; the rerun is pending |
+| 6. Ceremony (tracks, track floor, security reviewer) | The track floor runs in shadow; the security reviewer is not built |
 | 7. Portfolio and operations | Not built |
 | 8. Switchover | Done December 18, 2026: the previous code-intelligence tool was removed from daily sessions |
+
+## Revision 5.1
+
+| Part | State |
+| --- | --- |
+| Review, triage and merge rules; state versions, leases and recovery; protected machinery | In force |
+| Requirements critique and reconciliation, per task and per requirements document | In force; closing a whole requirements document has been tested but not yet used on real work |
+| Track floor, base drift | In shadow: they run and log, and do not block |
+| Cost limits, conditional stages, holdout comparisons, context packs | Built, switched off until the changes to the implementer and the review rules are judged |
+| System verification | Designed, not built |
+| Production standards, release tracking, security reviewer, incident investigator, portfolio queue | Not built |
+
+Changes whose effect is still to be judged are listed in [`plugin/config/trials.json`](plugin/config/trials.json), each with its question, its sample and how it will be decided. [`plugin/scripts/measure.py`](plugin/scripts/measure.py) refuses to compare before a sample is full. No trial is judged yet.
 
 ## Bindings
 
@@ -43,13 +56,13 @@ Each step was proven on real work against a pass bar written before it ran. The 
 | `<cloud>`, `<IaC tool>` | AWS with OpenTofu, in a separate repository. The system plans infrastructure changes but never applies them |
 | `<work dir>`, `<scripts dir>`, `<evals dir>` | `.closedloop-ai/delivery/<task>/` in the main checkout, gitignored; the plugin's `scripts/` and `evals/` |
 | Protected and security-sensitive paths | `protected_paths`, `generated_paths` and `security_sensitive_paths` in [`params.json`](plugin/config/params.json): CI and agent configuration, lint configuration, migrations, auth, org scoping, webhooks and the database package |
-| Track-floor rules | Capability for a migration, a new package, dependency or integration, or a protected path; Change for an exported interface or more than 300 lines; Fix otherwise. Bound but not enforced, since step 6 was not built |
-| `<PR size budget>`, `<outline limit>`, `<max units in review>` | 4,000 lines soft and 5,000 hard; 40 lines; 3 |
+| Track-floor rules | Capability for a new package, app or external integration; Change for a migration, a new dependency, infrastructure configuration, an exported interface or more than 300 lines; Fix otherwise. Runs in shadow |
+| `<PR size budget>`, `<outline limit>`, `<max units in review>` | A target of 1,000 to 2,000 lines and a hard stop at 4,000; 40 lines; 3 |
 | Stacking policy | Allowed, only as stacks registered with `gh-stack` |
 | `<test selection policy>` | The related tests of a change: direct and helper importers, guard tests and deeper importers. Never a full end-to-end suite locally, only the specs a change adds, edits or reaches through a helper. A 10-minute cap per command |
 | Autonomy, merge action, sampling | A3 with a human pressing merge. Sampling: 1 in 5 triage push-backs and declines, every plan that skipped approval for the first 10 and then 1 in 4, and 1 in 10 Fix merges |
 | Limits | Two rework rounds per unit, three plan-critic rounds per plan, and `maxTurns` per role set from the transcripts of the skills the plugin replaced |
-| Models | Opus for judgment roles, Sonnet for the implementer, test engineer and PR shepherd, Haiku for the release engineer. Each agent's frontmatter sets its model and effort |
+| Models | Opus for judgment roles and the implementer, Sonnet for the test engineer, the PR shepherd and short follow-up runs, Haiku for the release engineer. Each agent's frontmatter sets its model and effort |
 | Event source | Polling: a detached watch per open pull request ([`watch.py`](plugin/scripts/watch.py), [`watch-loop.sh`](plugin/scripts/watch-loop.sh)) |
 | Telemetry access | Not bound: the ops investigator was not built |
 | Existing conventions | The repository's `AGENTS.md`, `CLAUDE.md` and `docs/`, read by reference. The team's own agents and hooks are left alone |
@@ -75,7 +88,7 @@ The orchestrator is the main session, run through [`/deliver`](plugin/commands/d
 | Role | Agent | Driven by |
 | --- | --- | --- |
 | Architect, architecture critic | `architect`, `architecture-critic` | [`arch-run.py`](plugin/scripts/arch-run.py) |
-| Requirements analyst | `requirements-analyst` | [`plan-run.py`](plugin/scripts/plan-run.py) |
+| Requirements analyst, requirements critic | `requirements-analyst`, `requirements-critic` | [`plan-run.py`](plugin/scripts/plan-run.py); [`prd-close.py`](plugin/scripts/prd-close.py) when a whole requirements document closes |
 | Planner, plan critic | `planner`, `plan-critic` | [`plan-run.py`](plugin/scripts/plan-run.py) |
 | Implementer, test engineer, reviewer, triage | `implementer`, `test-engineer`, `reviewer`, `triage` | [`unit-run.py`](plugin/scripts/unit-run.py) |
 | Release engineer, PR shepherd | `release-engineer`, `pr-shepherd` | [`unit-run.py`](plugin/scripts/unit-run.py) |
@@ -104,23 +117,23 @@ Sections of revision 5.1, with where this implementation handles them. Paths are
 | Section | Files |
 | --- | --- |
 | System overview | `.claude-plugin/plugin.json`, `commands/deliver.md`, `references/orchestrator.md` |
-| Tracks | `track_floor` in `config/params.json` (bound, not enforced) |
+| Tracks | `track_floor` in `config/params.json`, gate `track-floor` (in shadow) |
 | Work hierarchy and portfolio | `references/orchestrator.md`, `references/units.md`; drivers `scripts/arch-run.py`, `scripts/plan-run.py`, `scripts/unit-run.py`; no portfolio layer |
 | Lifecycle stages and gates | `scripts/transition.py`, `config/gates.json`, `scripts/gates/` |
-| Requirements critique and reconciliation | `agents/requirements-analyst.md`, `references/requirements.md`, `scripts/issue.py`, `scripts/readiness-outline.py`, `scripts/publish-issues.py`; gates `spec-valid`, `questions-clear`, `issues-published` |
-| System verification | Not built |
+| Requirements critique and reconciliation | `agents/requirements-analyst.md`, `agents/requirements-critic.md`, `references/requirements.md`, `references/requirements-critique.md`, `scripts/reconcile.py`, `scripts/prd-close.py`, `scripts/issue.py`, `scripts/readiness-outline.py`, `scripts/publish-issues.py`; gates `spec-valid`, `questions-clear`, `issues-published`, `requirements-critique`, `requirements-reconcile` |
+| System verification | Not built; every close says it was not checked |
 | Production standards | Not built |
-| Release and operation | `agents/release-engineer.md`, `agents/pr-shepherd.md`, `scripts/release.py`, `scripts/watch.py`, `scripts/watch-loop.sh`, `scripts/poll.py`, `scripts/shepherd.py`; gates `ci-green`, `git-flow`, `merge-verify` |
+| Release and operation | `agents/release-engineer.md`, `agents/pr-shepherd.md`, `scripts/release.py`, `scripts/watch.py`, `scripts/watch-loop.sh`, `scripts/poll.py`, `scripts/shepherd.py`; gates `ci-green`, `git-flow`, `base-drift` (in shadow), `removed-callers`, `merge-verify` |
 | Roles | `agents/` |
 | Interaction protocol | `skeletons/` (briefs, verdicts, findings, plans, records), `scripts/schemas.py`, `scripts/validate-artifacts.py` |
-| State model | `scripts/transition.py` (the only writer of state), `scripts/hooks/guard-state.py`, `scripts/schemas.py` |
+| State model | `scripts/transition.py` (the only writer of a task's state), `scripts/records.py` (versions, leases, intents), `scripts/state-sweep.py`, `scripts/hooks/guard-state.py`, `scripts/schemas.py` |
 | Deterministic components | `scripts/gates/`, `hooks/hooks.json`, `scripts/hooks/`, `scripts/jobs.py`, `scripts/patches.py`, `scripts/related-tests.py` |
 | Skills catalog | `references/`: this implementation loads reference documents instead of skills |
-| Model and cost policy | Agent frontmatter; `models` and `max_turns` in `config/params.json`; `scripts/role-turns.py` |
+| Model and cost policy | Agent frontmatter; `models` in `config/params.json`; `scripts/role-turns.py`, `scripts/usage-report.py`, `scripts/stage-ledger.py`, `scripts/budget-check.py` (off) |
 | Decisions and the human review surface | `agents/planner.md`, `agents/architect.md`, `skeletons/record.md`, `scripts/question-digest.py`; gates `validate-plan`, `outline-length`, `record-immutable`, `critic-clear` |
 | Human touchpoints | `scripts/question-digest.py`, `scripts/hooks/pre-push-guard.py`, `scripts/hooks/pr-guard.py` |
 | Failure modes and mitigations | `scripts/jobs.py` with `scripts/hooks/jobs-stop.py` (no work runs unwatched), `scripts/running.py`, the budgets in `config/params.json` |
-| Evaluating the system itself | `evals/`, `scripts/baseline-metrics.py`, and the [changelog](CHANGELOG.md) |
+| Evaluating the system itself | `evals/`, `config/trials.json`, `scripts/measure.py`, `scripts/gate-stats.py`, `scripts/baseline-metrics.py`, and the [changelog](CHANGELOG.md) |
 | Adaptation checklist | `config/params.json` and this README |
 
 ## Baseline
@@ -143,6 +156,7 @@ This folder is exported from a private working copy and is not edited here. The 
 
 - copies the plugin and its eval harnesses, but not the raw eval transcripts or the step-by-step working notes;
 - replaces ClosedLoop ticket, document and pull request numbers with stable stand-ins numbered from 1, the product repository's name with `product-repo`, and local paths with neutral ones;
+- drops the notes that describe the security posture of the product and of the operator's machine;
 - refuses to publish if anything on its deny list remains, then runs the plugin's tests on the result.
 
 The code keeps the spelling and style it was written in.

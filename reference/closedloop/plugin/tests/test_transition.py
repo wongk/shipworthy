@@ -102,7 +102,7 @@ class StageTests(Base):
         self.assertIn("not allowed for track change", out)
 
     def test_units_wait_for_the_outline_to_reach_a_digest(self):
-        # ISS-19: the task advanced to units before the digest collected the outline, so it was never asked.
+        # ISS-11: the task advanced to units before the digest collected the outline, so it was never asked.
         import importlib.util
         spec = importlib.util.spec_from_file_location("question_digest", os.path.join(SCRIPTS, "question-digest.py"))
         qd = importlib.util.module_from_spec(spec)
@@ -226,8 +226,36 @@ class UnitTests(Base):
     def test_full_loop_and_skipping_refused(self):
         code, out = self.run_t("advance", self.task, "--unit", "U1", "--to", "review")
         self.assertEqual(code, 1)
-        self.walk("U1", "build", "hygiene", "review", "triage", "merge", "merged", "reconciled")
+        with mock.patch.object(self.t, "measure_units") as measured:
+            self.walk("U1", "build", "hygiene", "review", "triage", "merge", "merged")
+            measured.assert_not_called()
+            self.walk("U1", "reconciled")
+            measured.assert_called_once_with(self.task)
         self.walk("U2", "build")
+
+    def test_leaving_merged_records_the_prs_merge_commit(self):
+        # ISS-6 U6: merge-verify said "merged as f27c4984dd04" and the re-plan refused for want of merge_commit.
+        # cr-41347: the commit comes from GitHub's answer for the PR, not from the gate's prose.
+        repo = os.path.join(self.tmp.name, "wt")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+                        "-m", "m"], check=True)
+        mc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        steps = {s: ["g"] for s in ("build", "hygiene", "review", "triage", "merge")}
+        self.set_config(enabled=["record-valid", "units-done", "g", "merge-verify"],
+                        steps=dict(steps, merged=["merge-verify"]))
+        write_gate(self.gates, "merge-verify", 0, "PR 1 merged, its patch the reviewed one")
+        gh = executable(os.path.join(self.tmp.name, "bin", "gh"), "#!/bin/sh\necho '" + json.dumps(
+            {"state": "MERGED", "mergeCommit": {"oid": mc}, "headRefOid": "h", "mergedBy": None}) + "'\n")
+        self.walk("U1", "build", "hygiene", "review", "triage", "merge", "merged")
+        self.run_t("set-unit", self.task, "--unit", "U1", "--field", "worktree", "--value", repo)
+        self.run_t("set-unit", self.task, "--unit", "U1", "--field", "pr", "--value", "https://github.com/a/b/pull/1")
+        os.environ["DELIVERY_GH"] = gh
+        try:
+            self.walk("U1", "reconciled")
+        finally:
+            os.environ.pop("DELIVERY_GH", None)
+        self.assertEqual(self.state()["units"][0]["merge_commit"], mc)
 
     def test_failed_gate_keeps_status(self):
         self.walk("U1", "build")
@@ -236,6 +264,21 @@ class UnitTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("g: fail: tests failed", out)
         self.assertEqual(self.state()["units"][0]["status"], "build")
+
+    def test_gate_stats_counts_a_units_latest_fail_once(self):
+        def stats():
+            out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "gate-stats.py"), "--root", self.tmp.name,
+                                  "--json"], capture_output=True, text=True)
+            return json.loads(out.stdout).get("g", {"runs": 0})
+        self.walk("U1", "build")
+        before = stats()
+        write_gate(self.gates, "g", 1, "tests failed")
+        self.assertEqual(self.run_t("advance", self.task, "--unit", "U1", "--to", "hygiene")[0], 1)
+        after = stats()
+        self.assertEqual((after["fail"], after["runs"] - before["runs"]), (1, 1))
+        write_gate(self.gates, "g", 0)
+        self.walk("U1", "hygiene")
+        self.assertEqual(stats()["caught"], 1)
 
     def test_rework_limit(self):
         self.reviewed("U1", fixes=["medium"])
@@ -261,6 +304,95 @@ class UnitTests(Base):
         self.assertEqual(self.state()["units"][0]["rework_rounds"], 3)
         self.refused("U1", "rework", "used its 3 rework rounds")
 
+    def budgets(self, **over):
+        """Point transition.py at a params.json copy whose budgets carry over."""
+        with open(os.path.join(SCRIPTS, "..", "config", "params.json")) as fh:
+            prm = json.load(fh)
+        prm["budgets"].update(over)
+        path = os.path.join(self.tmp.name, "params.json")
+        with open(path, "w") as fh:
+            json.dump(prm, fh)
+        patch = mock.patch.dict(os.environ, {"DELIVERY_PARAMS": path})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_rework_limit_is_params_budgets_rework_rounds(self):
+        self.budgets(rework_rounds=1)
+        self.reviewed("U1", fixes=["medium"])
+        self.walk("U1", "build", "hygiene", "review", "triage", "rework", "review", "triage")
+        self.refused("U1", "rework", "used its 1 rework rounds")
+
+    def test_a_unit_does_not_start_past_max_units_in_review(self):
+        self.budgets(max_units_in_review=2)
+        for uid in ("U3", "U4", "U5"):
+            self.run_t("add-unit", self.task, "--id", uid, "--title", uid)
+        self.reviewed("U3")
+        self.walk("U1", "build")
+        self.walk("U3", "build", "hygiene", "review", "triage", "merge")
+        out = self.refused("U4", "build", "2 unit(s) are between build and merge (U1, U3)")
+        self.assertIn("budgets.max_units_in_review allows (2)", out)
+        self.walk("U3", "merged")  # merged is past merge: it no longer counts
+        self.walk("U4", "build")
+
+    def test_a_shadow_gate_runs_and_logs_without_blocking_or_being_recorded(self):
+        # Retire by measurement: a gate on trial (or on trial for retirement) is observed, not enforced.
+        with open(self.config) as fh:
+            cfg = json.load(fh)
+        cfg["steps"]["build"] = ["g", "s"]
+        with open(self.config, "w") as fh:
+            json.dump(dict(cfg, shadow=["s"]), fh)
+        write_gate(self.gates, "s", 1, "would refuse")
+        self.walk("U1", "build", "hygiene")
+        self.assertNotIn("s", self.state()["units"][0]["gates"])
+        with open(os.path.join(self.task, "shadow-gates.jsonl")) as fh:
+            (entry,) = [json.loads(l) for l in fh]
+        self.assertEqual((entry["unit"], entry["gate"], entry["result"]), ("U1", "s", "fail"))
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "gate-stats.py"), "--root", self.tmp.name,
+                              "--json"], capture_output=True, text=True)
+        stats = json.loads(out.stdout)
+        self.assertEqual((stats["s"]["shadow_runs"], stats["s"]["shadow_fails"]), (1, 1))
+        self.assertGreater(stats["g"]["runs"], 0)
+
+    def test_a_granted_gate_contest_waives_the_gate_at_that_commit_only(self):
+        # A judgment gate a role contests with evidence goes to triage; its grant is a waiver bound to HEAD.
+        wt = os.path.join(self.tmp.name, "wt")
+        g = lambda *argv: subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                                         check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", wt], check=True)
+        g("commit", "-q", "--allow-empty", "-m", "a")
+        head = g("rev-parse", "HEAD")
+        st = self.state()
+        st["units"][0]["worktree"] = wt
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump(st, fh)
+        with open(self.config) as fh:
+            cfg = json.load(fh)
+        with open(self.config, "w") as fh:
+            json.dump(dict(cfg, contestable=["g"]), fh)
+        self.walk("U1", "build")
+        write_gate(self.gates, "g", 1, "a test no mutation reaches")
+        self.refused("U1", "hygiene", "a test no mutation reaches")
+        grant = lambda: self.run_t("grant-contest", self.task, "--unit", "U1", "--gate", "g")
+        self.assertIn("gate-contests.json", grant()[1])
+        self.unit_file("U1", "gate-contests.json", {"task_id": "T1", "unit_id": "U1", "items": [
+            {"gate": "g", "commit": head, "claim": "it reads the migrated database", "evidence": "a.test.ts:4"}]})
+        self.unit_file("U1", "gate-rulings.json", {"task_id": "T1", "unit_id": "U1", "items": [
+            {"gate": "g", "commit": head, "ruling": "uphold", "reason": "the cover breaks other code"}]})
+        self.assertIn("it upheld the gate", grant()[1])
+        self.unit_file("U1", "gate-rulings.json", {"task_id": "T1", "unit_id": "U1", "items": [
+            {"gate": "g", "commit": head, "ruling": "grant", "reason": "the migration test covers it"}]})
+        with mock.patch.dict(os.environ, {"DELIVERY_ROLE": "triage"}):
+            self.assertIn("may not run it", grant()[1])
+        code, out = grant()
+        self.assertEqual(code, 0, out)
+        self.walk("U1", "hygiene")
+        self.assertEqual(self.state()["units"][0]["gates"]["g"]["result"], "waived")
+        g("commit", "-q", "--allow-empty", "-m", "b")
+        self.refused("U1", "review", "a test no mutation reaches")
+        with open(self.config, "w") as fh:
+            json.dump(dict(cfg, contestable=[]), fh)
+        self.assertIn("is not contestable", grant()[1])
+
     def test_approve_with_low_fixes_polishes_then_merges_without_rework(self):
         self.reviewed("U1", fixes=["low", "low"], declines=["medium"])
         self.walk("U1", "build", "hygiene", "review", "triage")
@@ -285,6 +417,27 @@ class UnitTests(Base):
         self.refused("U1", "merge", "1 fix item(s) are medium")
         self.walk("U1", "rework")
         self.assertEqual(self.state()["units"][0]["rework_rounds"], 1)
+
+    def test_an_accepted_blocking_finding_reworks_though_triage_ruled_on_nothing(self):
+        # Revision 5.1: the implementer accepts or contests each finding; triage rules only on contests, so an
+        # accepted finding is a fix without a triage item.
+        doc = review_doc("U1", findings=("blocking", "low"), verdict="changes_requested")
+        self.unit_file("U1", "review.json", doc)
+        self.unit_file("U1", "triage.json", {"task_id": "T1", "unit_id": "U1", "round": 1,
+                                             "review_commit": doc["commit"], "items": []})
+        self.unit_file("U1", "responses.json", {
+            "task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": doc["commit"],
+            "items": [{"finding": "F-1", "response": "accept", "reason": "", "evidence": ""},
+                      {"finding": "F-2", "response": "accept", "reason": "", "evidence": ""}]})
+        self.walk("U1", "build", "hygiene", "review", "triage")
+        self.refused("U1", "merge", "1 fix item(s) are blocking")
+        self.unit_file("U1", "responses.json", {
+            "task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": "d" * 40, "items": []})
+        self.refused("U1", "merge", "the implementer answers the current review first")
+        self.unit_file("U1", "responses.json", {
+            "task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": doc["commit"],
+            "items": [{"finding": "F-1", "response": "accept", "reason": "", "evidence": ""}]})
+        self.walk("U1", "rework")
 
     def test_a_late_medium_fix_polishes_but_a_late_high_still_reworks(self):
         self.reviewed("U1", fixes=["medium", "low"])
@@ -313,7 +466,7 @@ class UnitTests(Base):
         self.walk("U1", "merge")
 
     def test_low_findings_on_a_polish_commit_take_a_second_polish_then_rework(self):
-        # ISS-14 U2: a low finding on the polish commit went to rework, which bar 3 forbids.
+        # ISS-13 U2: a low finding on the polish commit went to rework, which bar 3 forbids.
         self.reviewed("U1", fixes=["low"])
         self.walk("U1", "build", "hygiene", "review", "triage", "polish")
         self.unit_file("U1", "review.json", review_doc("U1", commit=POLISH_COMMIT, findings=("low",), mode="delta",
@@ -332,7 +485,7 @@ class UnitTests(Base):
         self.walk("U1", "rework", "review", "triage", "polish")  # a new review cycle polishes again
 
     def test_a_medium_finding_on_a_polish_commit_polishes_again_and_a_high_one_reworks(self):
-        # ISS-1 U5: a PR-thread fix left half done came back medium from the delta review.
+        # ISS-5 U5: a PR-thread fix left half done came back medium from the delta review.
         self.reviewed("U1", fixes=["low"])
         self.walk("U1", "build", "hygiene", "review", "triage", "polish")
         self.unit_file("U1", "review.json", review_doc("U1", commit=POLISH_COMMIT, findings=("medium",),
@@ -391,6 +544,18 @@ class UnitTests(Base):
         self.assertEqual((h["from"], h["to"]), ("merge", "polish"))
         self.refused("U1", "merge", "review the polish commit")
 
+    def test_a_carried_review_merges_from_polish_even_after_a_triage_of_it(self):
+        # ISS-6 U2: the rebase left the change identical, the review carried over, and a triage run on it made
+        # polish -> merge read the carried review as the one polish started from.
+        self.reviewed("U1", fixes=["low"])
+        self.walk("U1", "build", "hygiene", "review", "triage", "polish")
+        carried = review_doc("U1", commit=POLISH_COMMIT, mode="delta", prior_commit=FULL_COMMIT)
+        carried.update(carried_from=FULL_COMMIT, carried_base="b" * 40)
+        self.unit_file("U1", "review.json", carried)
+        self.unit_file("U1", "triage.json", {"task_id": "T1", "unit_id": "U1", "round": 1,
+                                             "review_commit": POLISH_COMMIT, "items": []})
+        self.walk("U1", "merge")
+
     def test_rebased_refuses_a_merge_of_main(self):
         _, _, new = self.rebase_fixture()
         self.walk("U1", "build", "hygiene", "review", "triage", "merge")
@@ -416,7 +581,7 @@ class UnitTests(Base):
                                                        findings=("high",), mode="delta", prior_commit=FULL_COMMIT))
         out = self.refused("U1", "merged", "the review of HEAD (bbbbbbbbbbbb, units/U1/review.json) requests changes")
         self.assertIn("add a follow-up unit (`transition.py add-unit`)", out)
-        self.assertIn("transition.py waive --gate review-verdict --unit U1`, human only", out)
+        self.assertIn("ask in the digest, and on their yes record `transition.py waive --gate review-verdict --unit U1", out)
         self.assertEqual(self.status(), "merge")
 
     def test_merged_after_a_follow_up_unit_and_a_human_waiver(self):
@@ -457,7 +622,7 @@ class UnitTests(Base):
         self.assertEqual(self.state()["units"][0]["rework_rounds"], 0)
 
     def test_a_quality_pass_at_the_same_commit_is_reused(self):
-        """ISS-1 U3: a retried move re-ran the 8-minute quality gate at a commit it had already passed."""
+        """ISS-5 U3: a retried move re-ran the 8-minute quality gate at a commit it had already passed."""
         wt = os.path.join(self.tmp.name, "wt")
         os.makedirs(wt)
         subprocess.run(["git", "-C", wt, "init", "-q"], check=True)
@@ -481,7 +646,7 @@ class UnitTests(Base):
             self.assertEqual(len(fh.read().split()), 1)
 
     def test_a_push_refused_at_the_reviewed_head_opens_polish(self):
-        """ISS-1 U3: the repo's pre-push hook refused the reviewed HEAD, and no route led to a fix."""
+        """ISS-5 U3: the repo's pre-push hook refused the reviewed HEAD, and no route led to a fix."""
         wt = os.path.join(self.tmp.name, "wt")
         os.makedirs(wt)
         git = lambda *a: subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", *a],
@@ -499,8 +664,27 @@ class UnitTests(Base):
         self.walk("U1", "polish")
         self.refused("U1", "merge", "review the polish commit")
 
+    def test_a_local_failure_recorded_at_the_reviewed_head_opens_polish_with_the_pr_open(self):
+        """ISS-10 U3: its integration tests deadlocked in a lane the PR's CI never runs, and no route led back."""
+        wt = os.path.join(self.tmp.name, "wt")
+        os.makedirs(wt)
+        git = lambda *a: subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "reviewed")
+        reviewed = git("rev-parse", "HEAD")
+        for field, value in (("worktree", wt), ("pr", "https://github.com/acme/app/pull/7")):
+            code, out = self.run_t("set-unit", self.task, "--unit", "U1", "--field", field, "--value", value)
+            self.assertEqual(code, 0, out)
+        self.reviewed("U1", commit=reviewed)
+        self.walk("U1", "build", "hygiene", "review", "triage", "merge")
+        self.unit_file("U1", "local-failure.json", {"commit": reviewed, "exit": 0, "output": "passed"})
+        self.refused("U1", "polish", "the review covers HEAD")
+        self.unit_file("U1", "local-failure.json", {"commit": reviewed, "exit": 1, "output": "deadlock detected"})
+        self.walk("U1", "polish")
+
     def test_a_pr_thread_triaged_fix_opens_polish_before_the_fix_commit(self):
-        # ISS-14 U2: the implementer commits only in polish, so waiting for HEAD to move deadlocked.
+        # ISS-13 U2: the implementer commits only in polish, so waiting for HEAD to move deadlocked.
         wt = os.path.join(self.tmp.name, "wt")
         os.makedirs(wt)
         git = lambda *a: subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", *a],
@@ -567,7 +751,7 @@ class UnitTests(Base):
         return subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
     def test_a_commit_at_hygiene_reruns_the_build_gates(self):
-        # ISS-15 U1: the test engineer's commit left quality recorded at the commit before it, and the gap only
+        # ISS-12 U1: the test engineer's commit left quality recorded at the commit before it, and the gap only
         # showed when the release engineer's preflight refused the push.
         head = self.hygiene_commit()
         write_gate(self.gates, "b", 1, "the new commit broke it")
@@ -602,10 +786,42 @@ class UnitTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("not written by this script", out)
 
-    def test_waive_needs_a_terminal(self):
-        code, out = self.run_t("waive", self.task, "--gate", "g", "--unit", "U1", "--reason", "r")
+    def test_the_orchestrator_records_the_humans_waiver_and_a_role_may_not(self):
+        # It needed a terminal, and the operator ran commands by hand for a one-line approval (ISS-6 U6).
+        with mock.patch.dict(os.environ, {"DELIVERY_ROLE": "implementer"}):
+            code, out = self.run_t("waive", self.task, "--gate", "g", "--unit", "U1", "--by", "kris", "--reason", "r")
         self.assertEqual(code, 1)
-        self.assertIn("human-only", out)
+        self.assertIn("may not run it", out)
+        code, out = self.run_t("waive", self.task, "--gate", "g", "--unit", "U1", "--by", "kris",
+                               "--reason", "asked to approve one rulings entry; yes")
+        self.assertEqual(code, 0, out)
+        (w,) = self.state()["waivers"]
+        self.assertEqual((w["gate"], w["unit"], w["by"]), ("g", "U1", "kris"))
+
+    def test_a_rebuttal_waiver_is_bound_to_the_review_it_answers(self):
+        review = os.path.join(self.task, "units", "U1", "review.json")
+        if os.path.exists(review):
+            os.remove(review)
+        code, out = self.run_t("waive", self.task, "--gate", "rebuttal:F-1", "--unit", "U1", "--by", "kris",
+                               "--reason", "r")
+        self.assertEqual(code, 1)
+        self.assertIn("no units/U1/review.json", out)
+        self.unit_file("U1", "review.json", review_doc("U1", commit=POLISH_COMMIT))
+        code, out = self.run_t("waive", self.task, "--gate", "rebuttal:F-1", "--unit", "U1", "--by", "kris",
+                               "--reason", "sided with the push-back on F-1")
+        self.assertEqual(code, 0, out)
+        (w,) = self.state()["waivers"]
+        self.assertEqual(w["review_commit"], POLISH_COMMIT)
+
+    def test_a_role_may_set_only_the_pr_and_churn(self):
+        with mock.patch.dict(os.environ, {"DELIVERY_ROLE": "implementer"}):
+            code, out = self.run_t("set-unit", self.task, "--unit", "U1", "--field", "base", "--value", "deadbeef")
+            self.assertEqual(code, 1)
+            self.assertIn("may set only", out)
+            code, out = self.run_t("set-unit", self.task, "--unit", "U1", "--field", "churn", "--value", "12")
+            self.assertEqual(code, 0, out)
+        code, out = self.run_t("set-unit", self.task, "--unit", "U1", "--field", "base", "--value", "deadbeef")
+        self.assertEqual(code, 0, out)
 
     def test_set_unit_field_whitelist(self):
         code, out = self.run_t("set-unit", self.task, "--unit", "U1", "--field", "status", "--value", "merged")
@@ -618,6 +834,21 @@ def load_unit_run():
     loader = importlib.machinery.SourceFileLoader("unit_run", os.path.join(SCRIPTS, "unit-run.py"))
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("unit_run", loader))
     loader.exec_module(mod)
+    # The repository's main checkout is a fixture: unit-run.py reads its database URL, and the operator's own
+    # checkout (and its .env) is neither the tests' to read nor there on another machine.
+    root = tempfile.TemporaryDirectory()
+    real = mod.params
+
+    def params():
+        p = json.loads(json.dumps(real()))
+        p["repo"]["root"] = root.name
+        return p
+
+    db = real()["repo"]["unit_database"]
+    os.makedirs(os.path.dirname(os.path.join(root.name, db["env_file"])))
+    with open(os.path.join(root.name, db["env_file"]), "w") as fh:
+        fh.write(f'{db["env_key"]}="postgresql://test@localhost:1/main"\n')
+    mod.params, mod._test_root = params, root
     return mod
 
 
@@ -735,7 +966,7 @@ class UnitRunTests(unittest.TestCase):
             return json.load(fh)
 
     def test_preserve_keeps_every_triage_round_for_the_shepherd(self):
-        # ISS-14 U2: round 2's PR-thread fix was overwritten by the next round 2 (a delta after a delta).
+        # ISS-13 U2: round 2's PR-thread fix was overwritten by the next round 2 (a delta after a delta).
         first = {"task_id": "T1", "unit_id": "U1", "round": 2, "review_commit": FULL_COMMIT,
                  "items": [{"finding": "pr-thread-1", "disposition": "fix", "reason": "r", "evidence": "e"}]}
         self.put("triage.json", first)
@@ -748,13 +979,36 @@ class UnitRunTests(unittest.TestCase):
         self.assertEqual(self.get(f"triage-r2-{POLISH_COMMIT[:12]}.json"), second)
         self.ur.preserve(self.task, "U1", "triage")  # unchanged: nothing new
         import importlib.util
-        spec = importlib.util.spec_from_file_location("release", os.path.join(os.path.dirname(self.ur.__file__), "release.py"))
+        spec = importlib.util.spec_from_file_location("unit_records", os.path.join(os.path.dirname(self.ur.__file__), "unit_records.py"))
         rel = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rel)
         self.assertIn("pr-thread-1", rel.triage_items(self.dir))
 
-    def test_a_small_rework_is_reviewed_as_a_delta(self):
-        """ISS-1 U3: a 30-line rework got a second full review of all 20 files ($13, 15 minutes)."""
+    def test_a_third_triage_of_one_round_and_commit_is_kept_not_refused(self):
+        # ISS-6 U2: a PR triage at merge stays round 3 at the same commit, and preserve exited.
+        import glob
+        import importlib.util
+        base = {"task_id": "T1", "unit_id": "U1", "round": 3, "review_commit": POLISH_COMMIT}
+        docs = [dict(base, review_commit=FULL_COMMIT, items=[]), dict(base, items=[]),
+                dict(base, items=[{"finding": "pr-thread-7", "disposition": "decline", "reason": "r", "evidence": "e"}])]
+        for doc in docs:
+            self.put("triage.json", doc)
+            self.ur.preserve(self.task, "U1", "triage")
+        third = glob.glob(os.path.join(self.dir, f"triage-r3-{POLISH_COMMIT[:12]}-*.json"))
+        self.assertEqual([self.get(os.path.basename(p)) for p in third], [docs[2]])
+        self.ur.preserve(self.task, "U1", "triage")  # unchanged: nothing new
+        self.assertEqual(len(glob.glob(os.path.join(self.dir, "triage-r3*.json"))), 3)
+        # The operator's ruling, rerun as a fresh triage.json, wins; the ruled-on archive is next.
+        self.put("triage.json", dict(base, items=[{"finding": "pr-thread-7", "disposition": "fix", "reason": "ruled",
+                                                   "evidence": "e"}]))
+        spec = importlib.util.spec_from_file_location("unit_records", os.path.join(os.path.dirname(self.ur.__file__), "unit_records.py"))
+        rel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel)
+        self.assertEqual(rel.triage_items(self.dir)["pr-thread-7"]["disposition"], "fix")
+        self.assertEqual(rel.newest_first(self.dir, "triage")[1], third[0], "the newest archive of the round first")
+
+    def test_a_full_review_is_repeated_once_for_many_fixes_in_a_large_rework(self):
+        """ISS-5 U3: a 30-line rework got a second full review of all 20 files ($13, 15 minutes)."""
         wt = os.path.join(self.tmp.name, "repo")
         os.makedirs(wt)
         git = lambda *a: subprocess.run(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@t", *a],
@@ -766,16 +1020,37 @@ class UnitRunTests(unittest.TestCase):
         git("commit", "-q", "-m", "reviewed")
         reviewed = git("rev-parse", "HEAD")
         u, full = {"worktree": wt}, {"mode": "full", "commit": reviewed}
-        self.assertFalse(self.ur.small_rework(u, full))  # no new commit: evidence-only
+        put = self.put
+        put("review.json", dict(full, round=1, findings=[]))
+
+        def fixes(n):
+            """n fixes: one ruled by triage, the rest accepted, and one accepted finding triage also ruled on."""
+            put("triage.json", {"round": 1, "review_commit": reviewed, "items": [
+                {"finding": "F-1", "disposition": "fix"}, {"finding": "F-99", "disposition": "decline"}]})
+            put("responses.json", {"review_commit": reviewed, "items": [
+                {"finding": f"F-{k}", "response": "accept"} for k in range(1, n + 1)] + [
+                {"finding": "F-98", "response": "contest"}]})
+        review = lambda doc=full: self.ur.rework_review(self.task, "U1", u, doc)
+        rule = self.ur.params()["unit_loop"]["full_rereview"]
+        fixes(rule["min_fixes"])
+        self.assertIsNone(review())  # no new commit: evidence-only
         with open(os.path.join(wt, "a.ts"), "a") as fh:
-            fh.write("y\n" * 30)
+            fh.write("y\n" * rule["over_lines"])
         git("commit", "-qam", "rework")
-        self.assertTrue(self.ur.small_rework(u, full))
-        self.assertFalse(self.ur.small_rework(u, dict(full, mode="delta")))
+        self.assertEqual(review()["mode"], "delta", "many fixes in a small rework")
+        self.assertIsNone(review(dict(full, mode="delta")))
         with open(os.path.join(wt, "a.ts"), "a") as fh:
-            fh.write("z\n" * (self.ur.SMALL_REWORK + 1))
-        git("commit", "-qam", "big rework")
-        self.assertFalse(self.ur.small_rework(u, full))
+            fh.write("z\n")
+        git("commit", "-qam", "over the line limit")
+        got = review()
+        self.assertEqual((got["mode"], got["fixes"], got["lines"], got["full_reviews"]),
+                         ("full", rule["min_fixes"], rule["over_lines"] + 1, 1))
+        fixes(rule["min_fixes"] - 1)
+        self.assertEqual(review()["mode"], "delta", "too few fixes, whatever their severity")
+        fixes(rule["min_fixes"])
+        put("review-r0.json", dict(full, round=0, commit="e" * 40, findings=[]))
+        self.assertEqual(review()["mode"], "delta", "one repeated full review per unit")
+        self.assertIn("has had its", review()["why"])
 
     def test_mode_follows_the_unit_status(self):
         m = self.ur.role_mode
@@ -793,8 +1068,15 @@ class UnitRunTests(unittest.TestCase):
                                    ("implementer", "build", "rebase")):
             with self.subTest(role=role, mode=mode), self.assertRaises(SystemExit):
                 m(role, status, mode)
-        self.assertEqual(self.ur.DELTA_TIER, "sonnet")
-        # ISS-14 U2: rework of a polish commit's finding; the full review still covers an ancestor.
+        tier = self.ur.session_tier
+        for mode in ("build", "rework"):
+            self.assertEqual(tier("implementer", mode), "opus")
+        for mode in ("polish", "rebase", "respond", "summary"):
+            self.assertEqual(tier("implementer", mode), "sonnet")
+        self.assertEqual(tier("reviewer", "full"), "opus")
+        self.assertEqual(tier("reviewer", "delta", self.ur.SMALL_REWORK), "sonnet")
+        self.assertEqual(tier("reviewer", "delta", self.ur.SMALL_REWORK + 1), "opus", "new code in bulk")
+        # ISS-13 U2: rework of a polish commit's finding; the full review still covers an ancestor.
         self.assertEqual(m("reviewer", "review", None, after_delta=True), "delta")
         self.assertEqual(m("reviewer", "review", "full", after_delta=True), "full")
 
@@ -813,6 +1095,30 @@ class UnitRunTests(unittest.TestCase):
         self.put("review-r1.json", review_doc("U1", commit=POLISH_COMMIT))
         with self.assertRaises(SystemExit):
             self.ur.delta_prior(self.task, "U1")
+
+    def test_a_triage_rerun_on_the_same_review_becomes_the_rounds_archive(self):
+        # ISS-6 U5: triage rerun to apply a ruling, and the next delta review exited "rounds collide".
+        self.put("review.json", review_doc("U1", findings=("low",)))
+        first = {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": FULL_COMMIT,
+                 "items": [{"finding": "F-1", "disposition": "fix"}]}
+        rerun = dict(first, items=[{"finding": "F-1", "disposition": "decline"}])
+        self.put("triage-r1.json", first)
+        self.put("triage.json", rerun)
+        self.assertEqual(self.ur.delta_prior(self.task, "U1"), (FULL_COMMIT, 1, 2))
+        self.assertEqual(self.get("triage-r1.json"), rerun)
+        self.assertEqual(self.get(f"triage-r1-{FULL_COMMIT[:12]}.json"), first, "the earlier triage is kept")
+        self.put("triage-r1.json", dict(first, review_commit=POLISH_COMMIT))
+        with self.assertRaises(SystemExit):
+            self.ur.delta_prior(self.task, "U1")
+
+    def test_a_delta_after_a_carried_review_is_over_the_carried_commit_as_the_next_round(self):
+        # ISS-6 U1: the polish delta ran as the carried review's round 3, and the gate refused it.
+        self.put("review-r3.json", dict(review_doc("U1", mode="delta", prior_commit="c" * 40), round=3))
+        carried = dict(review_doc("U1", commit=POLISH_COMMIT, mode="delta", prior_commit="c" * 40), round=3,
+                       carried_from=FULL_COMMIT, carried_base="d" * 40)
+        self.put("review.json", carried)
+        self.assertEqual(self.ur.delta_prior(self.task, "U1"), (POLISH_COMMIT, 3, 4))
+        self.assertEqual(self.get(f"review-r3-{POLISH_COMMIT[:12]}.json"), carried)
 
     def test_pr_threads_are_fetched_for_the_reviewer(self):
         with redirect_stdout(io.StringIO()):
@@ -875,6 +1181,240 @@ class UnitRunTests(unittest.TestCase):
         (call,) = self.calls("launcher")
         return json.loads(call["argv"][-1].split("\n", 1)[1])
 
+    def test_triage_rules_on_gate_contests_at_head_and_must_rule_on_each(self):
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "c"], check=True)
+        head = subprocess.run(["git", "-C", self.wt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        cfg = os.path.join(self.tmp.name, "gates.json")
+        with open(cfg, "w") as fh:
+            json.dump({"contestable": ["fail-proof"]}, fh)
+        os.environ["DELIVERY_GATES_CONFIG"] = cfg
+        a = self.role_fixture("hygiene", None)
+        a.role, a.mode = "triage", "contest"
+        with open(os.path.join(self.task, "state.json")) as fh:
+            st = json.load(fh)
+        st["units"][0]["gates"] = {"fail-proof": {"result": "fail", "commit": head, "at": "2026-12-21T00:00:00Z",
+                                                  "detail": "no proof for `reads the live schema`"}}
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump(st, fh)
+        with self.assertRaises(SystemExit) as e:
+            self.role(a)
+        self.assertIn("nothing to rule on", str(e.exception))
+        self.put("gate-contests.json", {"task_id": "T1", "unit_id": "U1", "items": [
+            {"gate": "fail-proof", "commit": head, "claim": "no mutation reaches it", "evidence": "a.test.ts:4"},
+            {"gate": "quality", "commit": head, "claim": "not contestable", "evidence": "x"}]})
+        with self.assertRaises(SystemExit) as e:
+            self.role(a)
+        self.assertIn("fail-proof without a ruling", str(e.exception))
+        (contest,) = self.task_message()["contests"]
+        self.assertEqual((contest["gate"], contest["gate_detail"]), ("fail-proof", "no proof for `reads the live schema`"))
+        self.put("gate-rulings.json", {"task_id": "T1", "unit_id": "U1", "items": [
+            {"gate": "fail-proof", "commit": head, "ruling": "grant", "reason": "covered by the migration test"}]})
+        open(self.log, "w").close()
+        self.assertIn("grant-contest", self.role(a))
+        with self.assertRaises(SystemExit) as e:
+            self.ur.role_mode("implementer", "build", "contest")
+        self.assertIn("triage's", str(e.exception))
+
+    def test_local_failure_records_the_first_failing_run_and_polish_is_handed_it(self):
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "c"], check=True)
+        head = subprocess.run(["git", "-C", self.wt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        a = self.role_fixture("polish", "https://github.com/acme/app/pull/42")
+        rec = os.path.join(self.dir, "local-failure.json")
+        counter = os.path.join(self.tmp.name, "n")
+        flaky = [sys.executable, "-c", f"import os,sys;p={counter!r};n=int(open(p).read()) if os.path.exists(p) else 0;"
+                 "open(p,'w').write(str(n+1));print('deadlock detected' if n==1 else 'ok');sys.exit(1 if n==1 else 0)"]
+        run = lambda *argv: self.ur.main(["local-failure", "--task-dir", self.task, "--unit", "U1", *argv])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run("--runs", "1", "--", *flaky)
+        self.assertIn("nothing recorded", out.getvalue())
+        self.assertFalse(os.path.exists(rec))
+        with redirect_stdout(out):
+            run("--runs", "3", "--", *flaky)
+        doc = json.load(open(rec))
+        self.assertEqual((doc["commit"], doc["exit"], doc["run"]), (head, 1, 1))
+        self.assertIn("deadlock detected", doc["output"])
+        a.role, a.mode = "implementer", "polish"
+        self.role(a)
+        self.assertIn("deadlock detected", self.task_message()["gate_failure"])
+        open(os.path.join(self.wt, "dirty"), "w").close()
+        with self.assertRaises(SystemExit) as e:
+            run("--", *flaky)
+        self.assertIn("uncommitted", str(e.exception))
+
+    def test_a_timed_out_local_run_records_both_streams_as_text(self):
+        # TimeoutExpired carries bytes even with text=True: the record was one line of b'...' and no stderr.
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "c"], check=True)
+        self.role_fixture("polish", None)
+        hang = [sys.executable, "-c", "import sys,time;print('first');print('second',flush=True);"
+                "print('lock wait',file=sys.stderr,flush=True);time.sleep(30)"]
+        with mock.patch.object(self.ur, "LOCAL_TIMEOUT", 2), redirect_stdout(io.StringIO()):
+            self.ur.main(["local-failure", "--task-dir", self.task, "--unit", "U1", "--", *hang])
+        doc = json.load(open(os.path.join(self.dir, "local-failure.json")))
+        self.assertIsNone(doc["exit"])
+        self.assertEqual(doc["output"].splitlines(), ["timed out after 2s", "first", "second", "lock wait"])
+
+    def test_a_sandboxed_role_writes_only_its_own_unit_and_the_worktree(self):
+        # 795 role runs, 1817 denials, ~93% shell syntax: listed roles run Bash in the OS sandbox instead.
+        real = self.ur.params()
+        os.makedirs(os.path.join(self.task, "units", "U2"))
+        open(os.path.join(self.task, "plan.md"), "w").close()
+        for roles, sandboxed in (([], False), (["reviewer"], True)):
+            a = self.role_fixture("review", None)
+            open(self.log, "w").close()
+            with mock.patch.object(self.ur, "params", lambda: dict(real, sandbox=dict(real.get("sandbox") or {},
+                                                                                       roles=roles))):
+                self.role(a)
+            (call,) = self.calls("launcher")
+            argv = call["argv"]
+            self.assertEqual("--settings" in argv, sandboxed)
+            self.assertEqual(json.loads(argv[-1].split("\n", 1)[1]).get("sandboxed", False), sandboxed)
+            if not sandboxed:
+                continue
+            cfg = json.load(open(argv[argv.index("--settings") + 1]))["sandbox"]
+            self.assertTrue(cfg["enabled"] and cfg["autoAllowBashIfSandboxed"] and cfg["failIfUnavailable"])
+            self.assertFalse(cfg["allowUnsandboxedCommands"])
+            deny = cfg["filesystem"]["denyWrite"]
+            for path in (self.ur.PLUGIN, "state.json", "plan.md", os.path.join("units", "U2"),
+                         os.path.join("units", "U1", "runs"), os.path.join("units", "U1", "test-engineer-runs.json")):
+                self.assertTrue(any(d.endswith(path) for d in deny), path)
+            self.assertFalse(any(d.endswith(os.path.join("units", "U1")) for d in deny), "its own unit stays writable")
+            # ISS-10 U7: tsx's IPC pipe in the sandbox temp dir, which the repo's pre-commit hook needs
+            self.assertIn(f"/tmp/claude-{os.getuid()}", cfg["network"]["allowUnixSockets"])
+            self.assertNotIn("allowAllUnixSockets", cfg["network"])
+            self.assertLess(argv.index("--settings"), argv.index("--"))
+
+    def test_tests_first_tests_cut_after_the_build_are_restored_before_hygiene(self):
+        # ISS-10 U3: hygiene deleted a tests-first file as a duplicate and cut an assertion from another.
+        g = lambda *argv: subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                                         check=True, capture_output=True, text=True).stdout.strip()
+        put = lambda rel, text: open(os.path.join(self.wt, rel), "w").write(text)
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        g("commit", "-q", "--allow-empty", "-m", "base")
+        start = g("rev-parse", "HEAD")
+        put("a.test.ts", "import x from './x'\nexpect(x).toBe(1)\nexpect(x).toBe(2)\n")
+        put("b.test.ts", "expect(y).toBe(3)\n")
+        g("add", "-A"); g("commit", "-q", "-m", "tests first")
+        first = g("rev-parse", "HEAD")
+        put("a.test.ts", "import x from './y'\nexpect(x).toBe(1)\nexpect(x).toBe(2)\n")  # the build's own edit
+        put("x.ts", "export default 1\n")
+        g("add", "-A"); g("commit", "-q", "-m", "build")
+        put("a.test.ts", "import x from './y'\nexpect(x).toBe(1)\n")
+        os.remove(os.path.join(self.wt, "b.test.ts"))
+        g("add", "-A"); g("commit", "-q", "-m", "prune")
+        self.put("test-engineer-runs.json", [{"mode": "first", "from": start, "to": first}])
+        with mock.patch.object(self.ur, "state", lambda _t: {"task_id": "iss-1"}):
+            self.assertEqual(self.ur.restore_tests_first(self.task, "U1", self.wt), ["a.test.ts", "b.test.ts"])
+            self.assertEqual(open(os.path.join(self.wt, "a.test.ts")).read(),
+                             "import x from './y'\nexpect(x).toBe(1)\nexpect(x).toBe(2)\n", "the build's edit stays")
+            self.assertEqual(open(os.path.join(self.wt, "b.test.ts")).read(), "expect(y).toBe(3)\n")
+            self.assertEqual(g("status", "--porcelain"), "")
+            self.assertEqual(self.ur.restore_tests_first(self.task, "U1", self.wt), [], "nothing left to restore")
+            self.assertEqual(sorted(self.ur.tests_first(self.task, "U1", self.wt)), ["a.test.ts", "b.test.ts"])
+
+    def test_a_test_engineer_session_outside_its_scope_is_reset_before_anything_builds_on_it(self):
+        # ISS-10 U4: tests first added production stubs through the shell, which the file-tool hook never sees.
+        g = lambda *argv: subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                                         check=True, capture_output=True, text=True).stdout.strip()
+        put = lambda rel, text: open(os.path.join(self.wt, rel), "w").write(text)
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        put("x.ts", "export const a = 1;\n")
+        g("add", "-A"); g("commit", "-q", "-m", "base")
+        base = g("rev-parse", "HEAD")
+        put("a.test.ts", "expect(a).toBe(1)\n")
+        g("add", "-A"); g("commit", "-q", "-m", "tests first")
+        ok = g("rev-parse", "HEAD")
+        self.put("test-engineer-runs.json", [{"mode": "first", "from": base, "to": ok}])
+        self.assertEqual(self.ur.out_of_scope(self.task, "U1", self.wt, base, base), [], "test code only")
+        self.assertEqual(g("rev-parse", "HEAD"), ok)
+        put("x.ts", "export const a = 1;\nexport const b = z.never();\n")
+        put("b.test.ts", "expect(b).toBe(2)\n")
+        g("add", "-A"); g("commit", "-q", "-m", "tests first with a stub")
+        bad = g("rev-parse", "HEAD")
+        runs = [{"mode": "first", "from": base, "to": ok}, {"mode": "first", "from": ok, "to": bad}]
+        self.put("test-engineer-runs.json", runs)
+        put("left.txt", "untracked\n")
+        problems = self.ur.out_of_scope(self.task, "U1", self.wt, base, ok)
+        self.assertTrue(any("changed production file x.ts" in p for p in problems), problems)
+        self.assertEqual(g("rev-parse", "HEAD"), ok)
+        self.assertEqual(g("status", "--porcelain"), "")
+        self.assertEqual(json.load(open(os.path.join(self.task, "units", "U1", "test-engineer-runs.json"))), runs[:1])
+
+    def test_a_role_session_reaches_only_the_units_own_database(self):
+        # ISS-10 U3: the test engineer was denied every command that set DATABASE_URL, so nothing was proved.
+        cfg = {"repo": {"unit_database": {"env_key": "DATABASE_URL"}}}
+        url = "postgresql://u@localhost:5432/delivery_t1_u1"
+        with mock.patch.object(self.ur, "params", lambda: cfg), \
+                mock.patch.object(self.ur, "db_urls", lambda *a, **k: ("delivery_t1_u1", "", url, "")):
+            env = {"DATABASE_URL": "postgresql://u@localhost:5432/closedloop_ai"}
+            self.ur.database_env(self.task, "U1", env)
+            self.assertNotIn("DATABASE_URL", env, "no unit database: the shared one is never handed on")
+            self.put("database.json", {"name": "delivery_t1_u1", "env_files": []})
+            self.ur.database_env(self.task, "U1", env)
+            self.assertEqual(env["DATABASE_URL"], url)
+
+    def test_summary_mode_rewrites_only_the_pr_summary_of_an_open_pr(self):
+        # ISS-6 #13: a reviewer's thread on Breaking changes had no path at merge (no implementer, no polish).
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "c"], check=True)
+        verdict = {"task_id": "T1", "unit_id": "U1", "status": "done", "summary": "s",
+                   "pr_summary": {"why": "w", "highlights": ["h"]}}
+        a = self.role_fixture("merge", "https://github.com/acme/app/pull/42")
+        a.role, a.mode = "implementer", "summary"
+        vpath = os.path.join(self.dir, "verdict.json")
+        edit = r'''#!/usr/bin/env python3
+import json, os, sys
+open(os.environ["FAKE_VERDICT"] + ".msg", "w").write(sys.argv[-1])
+p = os.environ["FAKE_VERDICT"]
+v = json.load(open(p))
+if not os.environ.get("FAKE_NO_BREAKING"):
+    v["pr_summary"]["breaking_changes"] = "None."
+if os.environ.get("FAKE_TOO_MUCH"):
+    v["summary"] = "rewritten"
+json.dump(v, open(p, "w"))
+print(json.dumps({"num_turns": 1, "total_cost_usd": 0, "result": "ok"}))
+'''
+        os.environ["FAKE_VERDICT"] = vpath
+        self.put("triage-r3.json", {"round": 3, "review_commit": FULL_COMMIT, "items": [
+            {"finding": "pr-thread-9", "disposition": "fix", "reason": "r",
+             "evidence": "pr_summary.breaking_changes: say the filtered group header rule"},
+            {"finding": "pr-thread-8", "disposition": "fix", "reason": "r", "evidence": "a.ts:3"}]})
+        for too_much in ("", "1"):
+            self.put("verdict.json", verdict)
+            os.environ["FAKE_TOO_MUCH"] = too_much
+            self.ur.LAUNCHER = executable(os.path.join(self.tmp.name, "bin", "edit-launcher"), edit)
+            if too_much:
+                with self.assertRaises(SystemExit) as e:
+                    self.role(a)
+                self.assertIn("changed more than verdict.json's pr_summary", str(e.exception))
+                self.assertEqual(self.get("verdict.json"), verdict, "restored")
+            else:
+                self.assertIn("pr_summary rewritten", self.role(a))
+                # ISS-6 U1: triage ruled what the description must say, and no summary run was told.
+                msg = json.loads(open(vpath + ".msg").read().split("\n", 1)[1])
+                self.assertEqual(msg["description_fixes"], [{"finding": "pr-thread-9", "evidence":
+                                 "pr_summary.breaking_changes: say the filtered group header rule"}])
+                self.assertEqual(self.get("verdict.json")["pr_summary"]["breaking_changes"], "None.")
+        os.environ.pop("FAKE_TOO_MUCH")
+        self.put("verdict.json", verdict)
+        os.environ["FAKE_NO_BREAKING"] = "1"  # ISS-6 U2: the first summary run left it out
+        try:
+            with self.assertRaises(SystemExit) as e:
+                self.role(a)
+        finally:
+            os.environ.pop("FAKE_NO_BREAKING")
+        self.assertIn("left pr_summary.breaking_changes empty", str(e.exception))
+        self.assertEqual(self.get("verdict.json"), verdict, "restored")
+        with self.assertRaises(SystemExit):
+            self.ur.role_mode("implementer", "build", "summary")
+
     def test_delta_review_at_merge_reads_the_pr_threads_not_the_triage(self):
         self.role(self.role_fixture("merge", "https://github.com/acme/app/pull/42"))
         msg = self.task_message()
@@ -884,7 +1424,7 @@ class UnitRunTests(unittest.TestCase):
         self.assertEqual(len(self.get("pr-threads.json")["threads"]), 2)
 
     def test_a_role_reads_the_operator_answers_on_its_unit_only(self):
-        """ISS-18 U1: the operator kept the load error, and triage had no way to learn it."""
+        """ISS-26 U1: the operator kept the load error, and triage had no way to learn it."""
         answered = os.path.join(self.task, "inbox", "answered")
         os.makedirs(answered)
         for subject, answer in (("U1:question:skew", "Keep the load error"), ("U2:question:other", "No")):
@@ -900,6 +1440,55 @@ class UnitRunTests(unittest.TestCase):
         self.assertEqual(msg["prior_triage"], "units/U1/triage-r1.json")
         self.assertNotIn("pr_threads", msg)
         self.assertEqual(self.calls("gh"), [])
+
+    def test_fixes_owed_at_head_go_to_the_implementer_and_hold_the_review(self):
+        # ISS-6 U3: polish acted only on triage's fix items, made no commit for the three findings the
+        # implementer accepted, and a second delta review of the same commit approved with none.
+        g = lambda *argv: subprocess.run(["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+                                         check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "init", "-q", self.wt], check=True)
+        g("commit", "-q", "--allow-empty", "-m", "reviewed")
+        head = g("rev-parse", "HEAD")
+        a = self.role_fixture("polish", "https://github.com/acme/app/pull/42")
+        with open(os.path.join(self.task, "state.json")) as fh:
+            st = json.load(fh)
+        st["history"] = [{"unit": "U1", "from": "merge", "to": "polish"}, {"unit": "U1", "from": "polish",
+                                                                         "to": "triage"},
+                         {"unit": "U1", "from": "triage", "to": "polish"}]
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump(st, fh)
+        self.put("review.json", review_doc("U1", commit=head, findings=("medium", "low"), mode="delta",
+                                           prior_commit="c" * 40))
+        self.put("responses.json", {"review_commit": head, "items": [{"finding": "F-1", "response": "accept"},
+                                                                      {"finding": "F-2", "response": "contest"}]})
+        self.put("triage.json", {"round": 2, "review_commit": head, "items": [
+            {"finding": "F-2", "disposition": "fix"}, {"finding": "pr-thread-9", "disposition": "fix"}]})
+        with self.assertRaises(SystemExit) as e:
+            self.role(a)
+        self.assertIn("3 fix(es) owed at HEAD", str(e.exception))
+        self.assertEqual(self.calls("launcher"), [], "no review of the same commit")
+        a.role = "implementer"
+        self.role(a)
+        msg = self.task_message()
+        self.assertEqual([(f["finding"], f["source"], f.get("pr_thread")) for f in msg["fixes"]],
+                         [("F-1", "accepted", None), ("F-2", "triage", False), ("pr-thread-9", "triage", True)])
+        self.assertTrue(msg["from_merge"], "a polish triage reopened after merge -> polish still answers the PR")
+        g("commit", "-q", "--allow-empty", "-m", "polish")
+        open(self.log, "w").close()
+        a.role = "reviewer"
+        self.role(a)
+        self.assertEqual([f["finding"] for f in self.task_message()["fixes"]], ["F-1", "F-2", "pr-thread-9"],
+                         "the delta review checks each fix owed where the polish started")
+
+    def test_a_respond_run_keeps_the_answers_it_replaces(self):
+        # ISS-6 U3: the next respond run overwrote the round that accepted F-13, and scope-check lost the remedy.
+        a = self.role_fixture("triage", None)
+        a.role, a.mode = "implementer", "respond"
+        old = {"task_id": "T1", "unit_id": "U1", "round": 2, "review_commit": POLISH_COMMIT,
+               "items": [{"finding": "F-13", "response": "accept"}]}
+        self.put("responses.json", old)
+        self.role(a)
+        self.assertEqual(self.get("responses-r2.json"), old)
 
     def test_role_first_applies_the_branch_pending_migrations(self):
         os.environ["FAKE_PENDING"] = "1"
@@ -952,7 +1541,7 @@ class UnitRunTests(unittest.TestCase):
         return a, head, review
 
     def test_an_unchanged_patch_back_from_rework_gets_an_acceptance_recheck(self):
-        # ISS-19 U1: the rework added only e2e evidence, and a second /code-review:deep ($5.46) re-reviewed it.
+        # ISS-11 U1: the rework added only e2e evidence, and a second /code-review:deep ($5.46) re-reviewed it.
         a, head, review = self.back_from_rework()
         self.role(a)
         msg = self.task_message()
@@ -962,7 +1551,7 @@ class UnitRunTests(unittest.TestCase):
         (call,) = self.calls("launcher")
         self.assertEqual(call["argv"][call["argv"].index("--model") + 1], self.ur.params()["models"]["sonnet"])
         self.assertEqual(self.get("review-r1.json"), review)
-        self.assertEqual(self.ur.ACCEPTANCE_TIER, "sonnet")
+        self.assertEqual(self.ur.session_tier("reviewer", "acceptance"), "sonnet")
 
     def test_a_rerun_of_an_acceptance_round_keeps_its_round(self):
         a, head, review = self.back_from_rework()
@@ -985,7 +1574,7 @@ class UnitRunTests(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "rework")
         self.role(a)
         self.assertEqual(self.task_message()["mode"], "full")
-        # The round-1 review is kept, and the new full review runs as round 2 (ISS-14 U2: a full review after
+        # The round-1 review is kept, and the new full review runs as round 2 (ISS-13 U2: a full review after
         # a rebase defaulted to round 1 again and collided with round 1's archive).
         self.assertEqual(self.get("review-r1.json")["commit"], head)
         self.assertEqual(self.task_message()["round"], 2)
@@ -1083,8 +1672,51 @@ class UnitRunTests(unittest.TestCase):
             self.quiet(self.ur.cmd_rebase, a)
         self.assertIn("nothing to rebase", str(e.exception))
 
+    def rebased_review(self, theirs, resolve=None):
+        """rebase_unit(theirs), rebased (its conflict resolved as `resolve`) and at polish on the new base."""
+        a, old, head, new = self.rebase_unit(theirs)
+        self.put("review.json", dict(review_doc("U1", commit=head), base=old))
+        rc = subprocess.run(["git", "-C", self.wt, "rebase", "-q", "--onto", new, old], capture_output=True).returncode
+        if rc:
+            with open(os.path.join(self.wt, "a.ts"), "w") as fh:
+                fh.write(resolve)
+            self.git("add", "-A")
+            self.git("-c", "core.editor=true", "rebase", "--continue")
+        with open(os.path.join(self.task, "state.json")) as fh:
+            st = json.load(fh)
+        st["units"][0].update(base=new, status="polish")
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump(st, fh)
+        a.role, a.mode, a.round, a.model = "reviewer", None, None, None
+        return a, old, head, new
+
+    def test_a_rebase_that_only_moved_the_change_runs_no_reviewer(self):
+        a, old, head, new = self.rebased_review({"b_ts": "main\n"})
+        out = self.role(a)
+        self.assertIn("no reviewer runs", out)
+        self.assertEqual(self.calls("launcher"), [])
+        doc = self.get("review.json")
+        self.assertEqual((doc["carried_from"], doc["carried_base"], doc["base"]), (head, old, new))
+
+    def test_a_rebase_with_a_conflict_gets_a_delta_review_of_its_resolution(self):
+        a, old, head, new = self.rebased_review({"a_ts": "main\n"}, resolve="unit and main\n")
+        self.role(a)
+        msg = self.task_message()
+        self.assertEqual((msg["mode"], msg["round"], msg["prior_commit"], msg["prior_base"]), ("delta", 2, head, old))
+        diff = self.git("diff", msg["interdiff_from"], "HEAD")
+        self.assertIn("+unit and main", diff)
+        self.assertIn("-<<<<<<<", diff)
+        (call,) = self.calls("launcher")
+        self.assertEqual(call["argv"][call["argv"].index("--model") + 1], self.ur.params()["models"]["sonnet"])
+
+    def test_a_rebase_of_a_unit_with_no_review_on_record_is_reviewed_in_full(self):
+        a, old, head, new = self.rebased_review({"a_ts": "main\n"}, resolve="unit and main\n")
+        self.put("review.json", dict(self.get("review.json"), mode="delta", prior_commit="e" * 40))
+        self.role(a)
+        self.assertEqual(self.task_message()["mode"], "full")
+
     def test_a_conflicted_rebase_is_the_implementers_and_is_recorded_once_finished(self):
-        # ISS-14 U2: no role could rebase, so the orchestrator resolved it and edited the state by hand.
+        # ISS-13 U2: no role could rebase, so the orchestrator resolved it and edited the state by hand.
         a, _, _, new = self.rebase_unit({"a_ts": "main\n"})
         a.mode, a.role = None, "implementer"
         with self.assertRaises(SystemExit):
@@ -1159,7 +1791,7 @@ class UnitRunTests(unittest.TestCase):
         self.assertIn("Bash(git rebase*)", deny)
 
     def test_git_rules_also_match_the_worktree_c_form(self):
-        """ISS-3: a test-engineer wrote `git -C <worktree> log` and every call was refused."""
+        """ISS-8: a test-engineer wrote `git -C <worktree> log` and every call was refused."""
         wt = os.path.abspath(self.wt)
         allow, deny = self.ur.permissions("test-engineer", self.task, "U1", self.wt)
         self.assertIn(f"Bash(git -C {wt} log*)", allow)
@@ -1183,6 +1815,42 @@ class UnitRunTests(unittest.TestCase):
             self.put("review.json", doc)
             self.assertFalse(self.ur.trivial_triage(self.task, "U1"))
             self.assertIsNone(self.get("triage.json"))
+
+
+    # unit-run.py under params unit_loop.accept_contest: triage runs only on contested findings.
+    def responses(self, answers, commit=FULL_COMMIT):
+        self.put("responses.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": commit,
+                                    "items": [{"finding": f, "response": r, "reason": "x", "evidence": "a.ts:1"}
+                                              for f, r in answers.items()]})
+
+    def test_triage_needs_no_session_when_nothing_is_contested(self):
+        # Revision 5.1 done-when: triage runs only on contested findings.
+        self.put("review.json", review_doc("U1", findings=("blocking", "low"), verdict="changes_requested"))
+        self.responses({"F-1": "accept", "F-2": "accept"})
+        _, _, ids = self.ur.contested(self.task, "U1")
+        self.assertEqual(ids, [])
+        self.assertEqual(self.get("triage.json"), {"task_id": "T1", "unit_id": "U1", "round": 1,
+                                                   "review_commit": FULL_COMMIT, "items": []})
+        os.remove(os.path.join(self.dir, "triage.json"))
+        self.responses({"F-1": "accept", "F-2": "contest"})
+        _, _, ids = self.ur.contested(self.task, "U1")
+        self.assertEqual(ids, ["F-2"])
+        self.assertIsNone(self.get("triage.json"))
+
+    def test_triage_waits_for_the_implementers_answers(self):
+        self.put("review.json", review_doc("U1", findings=("high",), verdict="changes_requested"))
+        with self.assertRaises(SystemExit):
+            self.ur.contested(self.task, "U1")
+        self.responses({"F-1": "contest"}, commit=POLISH_COMMIT)
+        with self.assertRaises(SystemExit):
+            self.ur.contested(self.task, "U1")
+
+    def test_respond_and_rebuttal_run_only_at_triage(self):
+        self.assertEqual(self.ur.role_mode("implementer", "triage", "respond"), "respond")
+        self.assertEqual(self.ur.role_mode("reviewer", "triage", "rebuttal"), "rebuttal")
+        for role, mode in (("implementer", "respond"), ("reviewer", "rebuttal")):
+            with self.subTest(role=role), self.assertRaises(SystemExit):
+                self.ur.role_mode(role, "review", mode)
 
 
 class SchemaTests(unittest.TestCase):
@@ -1224,6 +1892,15 @@ class SchemaTests(unittest.TestCase):
         self.assertIsNone(schemas.bad_path("packages/**/x.ts", glob=True))
         self.assertIsNotNone(schemas.bad_path("packages/**/x.ts"))
 
+    def test_a_phase_file_path_with_one_backslash_is_refused(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("validate_phase", os.path.join(SCRIPTS, "validate-phase.py"))
+        vp = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(vp)
+        self.assertEqual(vp.bad_path(json.loads('"src\\\\foo.ts"')), "backslash separator (use POSIX /)")
+        self.assertIsNone(vp.bad_path("src/foo.ts"))
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -1238,7 +1915,7 @@ class IssueStatusSync(unittest.TestCase):
         self.t = importlib.reload(transition)
 
     def st(self, stage, *units, status="active"):
-        return {"status": status, "stage": stage, "source": ["ISS-25"],
+        return {"status": status, "stage": stage, "source": ["ISS-7"],
                 "units": [{"id": f"U{n}", "status": s} for n, s in enumerate(units, 1)]}
 
     def test_the_status_follows_the_task(self):
@@ -1250,11 +1927,11 @@ class IssueStatusSync(unittest.TestCase):
         self.assertEqual(f(self.st("units", "merged", "reconciled")), "IN_PROGRESS")  # no PR open: next unit
         self.assertEqual(f(self.st("closed", "reconciled")), "DONE")
         self.assertIsNone(f(self.st("units", "build", status="abandoned")))
-        prd_task = dict(self.st("closed"), source=["PRD-7", "ISS-25"])
+        prd_task = dict(self.st("closed"), source=["PRD-1", "ISS-7"])
         self.assertIsNone(f(prd_task))  # closing a PRD's issues-only task never marks its issues DONE
 
     def test_it_moves_issues_forward_only_and_never_fails_the_transition(self):
-        calls, statuses = [], {"ISS-25": "TRIAGE"}
+        calls, statuses = [], {"ISS-7": "TRIAGE"}
 
         class Client:
             def __init__(self, write=False):
@@ -1268,13 +1945,13 @@ class IssueStatusSync(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"closedloop": fake}), \
                 mock.patch.dict(os.environ, {"DELIVERY_CLOSEDLOOP_SYNC": "1"}), redirect_stdout(io.StringIO()) as out:
             self.t.sync_issue_status(self.st("requirements"))
-            statuses["ISS-25"] = "DONE"
+            statuses["ISS-7"] = "DONE"
             self.t.sync_issue_status(self.st("units", "build"))
-            statuses["ISS-25"] = "BLOCKED"
+            statuses["ISS-7"] = "BLOCKED"
             self.t.sync_issue_status(self.st("units", "build"))
         updates = [kw for tool, kw in calls if tool == "update-document"]
-        self.assertEqual(updates, [{"documentId": "ISS-25", "status": "IN_PROGRESS", "expectedStatus": "TRIAGE"}])
-        self.assertIn("CLOSEDLOOP ISS-25 TRIAGE -> IN_PROGRESS", out.getvalue())
+        self.assertEqual(updates, [{"documentId": "ISS-7", "status": "IN_PROGRESS", "expectedStatus": "TRIAGE"}])
+        self.assertIn("CLOSEDLOOP ISS-7 TRIAGE -> IN_PROGRESS", out.getvalue())
 
         class Broken(Client):
             def call(self, tool, **kw):
@@ -1287,7 +1964,7 @@ class IssueStatusSync(unittest.TestCase):
 
 
 class IssuesOnlyTaskCloses(unittest.TestCase):
-    """A requirements task that only writes a PRD's issues closes once they are published (PRD-3's stayed open)."""
+    """A requirements task that only writes a PRD's issues closes once they are published (PRD-2's stayed open)."""
 
     def test_requirements_can_close_once_every_issue_and_link_is_published(self):
         import transition
@@ -1305,8 +1982,8 @@ class IssuesOnlyTaskCloses(unittest.TestCase):
                 return subprocess.run([gate, "--task-dir", d], capture_output=True, text=True)
 
             self.assertNotEqual(run(None).returncode, 0)
-            r = run({"issues": {"NEW-1": {"slug": "ISS-21"}}, "links": [], "complete": False})
+            r = run({"issues": {"NEW-1": {"slug": "ISS-1"}}, "links": [], "complete": False})
             self.assertIn("NEW-2 is not published", r.stdout)
             self.assertIn("not complete", r.stdout)
-            r = run({"issues": {"NEW-1": {"slug": "ISS-21"}, "NEW-2": {"slug": "ISS-22"}}, "links": [], "complete": True})
+            r = run({"issues": {"NEW-1": {"slug": "ISS-1"}, "NEW-2": {"slug": "ISS-2"}}, "links": [], "complete": True})
             self.assertEqual(r.returncode, 0, r.stdout)

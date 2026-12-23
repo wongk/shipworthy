@@ -16,7 +16,7 @@ ISSUE = """# Users add links inline
 
 ## Context
 
-Carries PRD-7 v2, Associated artifacts. At abc1234 the table has no add control.
+Carries PRD-1 v2, Associated artifacts. At abc1234 the table has no add control.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ Carries PRD-7 v2, Associated artifacts. At abc1234 the table has no add control.
 
 ## Dependencies
 
-- **Parent:** PRD-7
+- **Parent:** PRD-1
 - **Blocked by:** {blocked}
 
 ## Out of scope
@@ -50,15 +50,15 @@ Carries PRD-7 v2, Associated artifacts. At abc1234 the table has no add control.
 def readiness(**over):
     r = {
         "task_id": "T-1", "mode": "review", "base_commit": "abc1234",
-        "sources": [{"slug": "PRD-7", "version": 2, "file": "PRD-7.md"}, {"slug": "ISS-22", "version": 1, "file": "ISS-22.md"}],
+        "sources": [{"slug": "PRD-1", "version": 2, "file": "PRD-1.md"}, {"slug": "ISS-2", "version": 1, "file": "ISS-2.md"}],
         "summary": "One issue, one gap filled.",
-        "issues": [{"key": "ISS-22", "title": "Users add links inline", "file": "issues/ISS-22.md",
+        "issues": [{"key": "ISS-2", "title": "Users add links inline", "file": "issues/ISS-2.md",
                     "action": "update", "ready": True, "blocked_by": [],
                     "checklist": {k: "ok" for k in CHECKLIST_KEYS}}],
-        "coverage": [{"source": "Associated artifacts", "issues": ["ISS-22"]}],
-        "gaps": [{"id": "G-1", "issue": "ISS-22", "dimension": "limits", "text": "result count",
-                   "evidence": ["packages/x.tsx"], "resolution": "assumption", "ref": "ISS-22 A-1"}],
-        "assumptions": [{"issue": "ISS-22", "id": "A-1", "user_impact": "Users see 20 results per search.",
+        "coverage": [{"source": "Associated artifacts", "issues": ["ISS-2"]}],
+        "gaps": [{"id": "G-1", "issue": "ISS-2", "dimension": "limits", "text": "result count",
+                   "evidence": ["packages/x.tsx"], "resolution": "assumption", "ref": "ISS-2 A-1"}],
+        "assumptions": [{"issue": "ISS-2", "id": "A-1", "user_impact": "Users see 20 results per search.",
                          "basis": "matches the reference control", "impact": "low"}],
         "questions": [],
     }
@@ -66,10 +66,10 @@ def readiness(**over):
     return r
 
 
-QUESTION = {"id": "Q-1", "issue": "ISS-22", "trigger": "copy", "text": "Label of the add control?",
+QUESTION = {"id": "Q-1", "issue": "ISS-2", "trigger": "business_semantics", "text": "Label of the add control?",
             "why": "Screen readers announce it.", "options": ["Link an artifact", "Add link"],
             "recommendation": "Link an artifact: matches the menu.", "default": "Link an artifact",
-            "blocks": ["ISS-22 AC-2"], "answer": None}
+            "blocks": ["ISS-2 AC-2"], "answer": None}
 
 
 class RequirementsGates(unittest.TestCase):
@@ -84,7 +84,7 @@ class RequirementsGates(unittest.TestCase):
     def write(self, r, issues=None):
         with open(os.path.join(self.out, "readiness.json"), "w") as fh:
             json.dump(r, fh)
-        for key, text in (issues or {"ISS-22": ISSUE.format(blocked="none", questions="- none")}).items():
+        for key, text in (issues or {"ISS-2": ISSUE.format(blocked="none", questions="- none")}).items():
             with open(os.path.join(self.out, "issues", f"{key}.md"), "w") as fh:
                 fh.write(text)
 
@@ -105,14 +105,41 @@ class RequirementsGates(unittest.TestCase):
         r = readiness(questions=[QUESTION])
         r["issues"][0]["ready"] = False
         r["issues"][0]["checklist"]["copy"] = "gap"
-        r["gaps"].append({"id": "G-2", "issue": "ISS-22", "dimension": "copy", "text": "label",
-                          "evidence": ["PRD-7 Associated artifacts"], "resolution": "question", "ref": "Q-1"})
-        self.write(r, {"ISS-22": ISSUE.format(blocked="none", questions="- **Q-1:** label of the add control")})
+        r["gaps"].append({"id": "G-2", "issue": "ISS-2", "dimension": "copy", "text": "label",
+                          "evidence": ["PRD-1 Associated artifacts"], "resolution": "question", "ref": "Q-1"})
+        self.write(r, {"ISS-2": ISSUE.format(blocked="none", questions="- **Q-1:** label of the add control")})
         code, out = self.gate("spec-valid")
         self.assertEqual(code, 0, out)
         code, out = self.gate("questions-clear")
         self.assertEqual(code, 1)
-        self.assertIn("Q-1 (ISS-22) is unanswered", out)
+        self.assertIn("Q-1 (ISS-2) is unanswered", out)
+
+    def open_question(self, trigger, answer=None):
+        r = readiness(questions=[dict(QUESTION, trigger=trigger, answer=answer)])
+        if answer is None:
+            r["issues"][0]["ready"] = False
+            r["issues"][0]["checklist"]["copy"] = "gap"
+            r["gaps"].append({"id": "G-2", "issue": "ISS-2", "dimension": "copy", "text": "label",
+                              "evidence": ["PRD-1 Associated artifacts"], "resolution": "question", "ref": "Q-1"})
+        self.write(r, {"ISS-2": ISSUE.format(
+            blocked="none", questions="- none" if answer else "- **Q-1:** label of the add control")})
+        return self.gate("spec-valid")
+
+    def test_question_trigger_names_an_escalation_row(self):
+        for trigger in ("harm", "money", "business_semantics", "contract", "requirement_gap", "data_loss"):
+            code, out = self.open_question(trigger)
+            self.assertEqual(code, 0, f"{trigger}: {out}")
+        for trigger in ("cheap_detail", "copy", "other"):
+            code, out = self.open_question(trigger)
+            self.assertEqual(code, 1, trigger)
+            self.assertIn("decided by the role, not asked", out)
+        code, out = self.open_question("style")
+        self.assertEqual(code, 1)
+        self.assertIn("trigger", out)
+
+    def test_answered_question_keeps_its_legacy_trigger(self):
+        code, out = self.open_question("copy", answer="Link an artifact")
+        self.assertEqual(code, 0, out)
 
     def test_question_missing_from_issue_fails(self):
         r = readiness(questions=[QUESTION])
@@ -130,14 +157,14 @@ class RequirementsGates(unittest.TestCase):
 
     def test_requirement_without_criterion_fails(self):
         text = ISSUE.format(blocked="none", questions="- none").replace("- **AC-2** (Req 2)", "- **AC-2** (Req 1)")
-        self.write(readiness(), {"ISS-22": text})
+        self.write(readiness(), {"ISS-2": text})
         self.assertIn("Req 2 has no acceptance criterion", self.gate("spec-valid")[1])
 
     def test_marker_and_sections(self):
         text = ISSUE.format(blocked="none", questions="- none").replace("Bulk linking.", "TBD")
         text = text.replace("## Assumptions", "## Notes")
         r = readiness(gaps=[])
-        self.write(r, {"ISS-22": text})
+        self.write(r, {"ISS-2": text})
         out = self.gate("spec-valid")[1]
         self.assertIn("open marker 'TBD'", out)
         self.assertIn("sections are", out)
@@ -158,12 +185,12 @@ class RequirementsGates(unittest.TestCase):
 
     def test_gap_refs_must_resolve(self):
         r = readiness()
-        r["gaps"][0]["ref"] = "ISS-22 A-7"
+        r["gaps"][0]["ref"] = "ISS-2 A-7"
         r["gaps"].append(dict(r["gaps"][0], id="G-2", ref="somewhere"))
-        r["gaps"].append(dict(r["gaps"][0], id="G-3", ref="ISS-22 Req 2", resolution="question"))
+        r["gaps"].append(dict(r["gaps"][0], id="G-3", ref="ISS-2 Req 2", resolution="question"))
         self.write(r)
         out = self.gate("spec-valid")[1]
-        self.assertIn("G-1: ISS-22 A-7 is not in the issue's Assumptions", out)
+        self.assertIn("G-1: ISS-2 A-7 is not in the issue's Assumptions", out)
         self.assertIn("G-2: ref 'somewhere'", out)
         self.assertIn("G-3: resolution is question but ref is not a Q-n", out)
 
@@ -190,7 +217,7 @@ class RequirementsGates(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         r = readiness(questions=[QUESTION])
-        r["assumptions"].append({"issue": "ISS-22", "id": "A-2", "impact": "high",
+        r["assumptions"].append({"issue": "ISS-2", "id": "A-2", "impact": "high",
                                  "user_impact": "Users rename from the header; Name on Details is read-only.",
                                  "basis": "the PRD gives Name no editability"})
         text = mod.render(r)
@@ -213,27 +240,27 @@ class Merge(unittest.TestCase):
         spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as tmp:
             parts = []
-            for key in ("ISS-22", "ISS-23"):
+            for key in ("ISS-2", "ISS-3"):
                 d = os.path.join(tmp, key)
                 os.makedirs(os.path.join(d, "issues"))
                 r = readiness()
                 other = copy.deepcopy(r["issues"][0])
                 r["issues"][0].update(key=key, file=f"issues/{key}.md")
-                other.update(key="ISS-24", file="issues/ISS-24.md")  # context the part did not focus on
+                other.update(key="ISS-9", file="issues/ISS-9.md")  # context the part did not focus on
                 r["issues"].append(other)
                 r["gaps"][0].update(id=f"G-{key[4:]}-1", issue=key, ref=f"{key} A-1")
                 r["assumptions"][0]["issue"] = key
                 r["coverage"] = [{"source": key, "issues": [key]}]
                 with open(os.path.join(d, "readiness.json"), "w") as fh:
                     json.dump(r, fh)
-                for k in (key, "ISS-24"):
+                for k in (key, "ISS-9"):
                     with open(os.path.join(d, "issues", f"{k}.md"), "w") as fh:
                         fh.write(ISSUE.format(blocked="none", questions="- none"))
                 parts.append(f"{d}@{key}")
             out = os.path.join(tmp, "task", "requirements")
             m = mod.merge(parts, out)
-            self.assertEqual([i["key"] for i in m["issues"]], ["ISS-22", "ISS-23"])
-            self.assertEqual(sorted(os.listdir(os.path.join(out, "issues"))), ["ISS-22.md", "ISS-23.md"])
+            self.assertEqual([i["key"] for i in m["issues"]], ["ISS-2", "ISS-3"])
+            self.assertEqual(sorted(os.listdir(os.path.join(out, "issues"))), ["ISS-2.md", "ISS-3.md"])
             p = subprocess.run([os.path.join(GATES, "spec-valid"), "--task-dir", os.path.join(tmp, "task")],
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stdout)
@@ -268,11 +295,11 @@ class PublishBody(unittest.TestCase):
 
             def call(self, tool, **kw):
                 calls.append((tool, kw))
-                return {"projectSlug": "PRO-2"} if tool == "get-document" else {"items": []}
+                return {"projectSlug": "PRO-1"} if tool == "get-document" else {"items": []}
 
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "requirements"))
-            r = {"sources": [{"slug": "PRD-7", "version": 1}],
+            r = {"sources": [{"slug": "PRD-1", "version": 1}],
                  "issues": [{"key": "NEW-1", "title": "One", "file": "issues/NEW-1.md", "action": "update",
                              "blocked_by": []},
                             {"key": "NEW-2", "title": "Two", "file": "issues/NEW-2.md", "action": "unchanged",
@@ -282,7 +309,7 @@ class PublishBody(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(mod.closedloop, "Client", Fake), \
                     mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=0)), \
-                    mock.patch.object(sys, "argv", ["publish", "--task-dir", tmp, "--prd", "PRD-7"]), \
+                    mock.patch.object(sys, "argv", ["publish", "--task-dir", tmp, "--prd", "PRD-1"]), \
                     contextlib.redirect_stdout(out):
                 mod.main()
         text = out.getvalue()

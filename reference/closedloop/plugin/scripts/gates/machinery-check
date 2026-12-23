@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Build gate: the unit changes none of the repository's enforcement machinery (params machinery_paths: CI and hook
+configuration, team agent and skill definitions, the repository's own lint gates) without the human.
+
+Spec, Deterministic components: "A change to any of them is a system change that the human approves at every
+autonomy level." A recorded scope widening does not cover it. The human approves one path for one unit with
+the human's approval, asked in the digest and recorded by the orchestrator (`transition.py waive --gate
+machinery:<path> --unit U --by <who> --reason R`); this gate
+passes a path with such a waiver and fails every other machinery path the diff touches.
+"""
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+
+
+def main():
+    a = c.args()
+    if not a.unit:
+        raise c.Uncomputable("--unit is required")
+    st = c.state(a.task_dir)
+    u = c.unit_of(st, a.unit)
+    if not u.get("worktree") or not os.path.isdir(u["worktree"]) or not u.get("base"):
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk or no base commit")
+    pats = [c.glob_re(g) for g in c.params().get("machinery_paths") or []]
+    if not pats:
+        raise c.Uncomputable("params machinery_paths is empty: nothing says what the machinery is")
+    out = subprocess.run(["git", "-C", u["worktree"], "diff", "--name-only", "--no-renames", "-z",
+                          f"{u['base']}...HEAD"], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise c.Uncomputable(f"git diff: {out.stderr.strip()[:300]}")
+    changed = [p for p in out.stdout.split("\0") if p]
+    approved = {w["gate"].split(":", 1)[1] for w in st.get("waivers", [])
+                if w.get("unit") == a.unit and str(w.get("gate", "")).startswith("machinery:")}
+    hits = [p for p in changed if any(r.match(p) for r in pats)]
+    problems = [f"{p} is enforcement machinery: ask the operator in the digest; on their yes, record it "
+                f"(`transition.py waive --gate machinery:{p} --unit {a.unit} --by <who> --reason <what they approved>`)"
+                "; a scope widening does not cover it" for p in hits if p not in approved]
+    c.finish(problems, f"machinery ok: {len(hits)} machinery path(s), all approved by the human" if hits
+             else f"machinery ok: none of {len(changed)} changed files")
+
+
+if __name__ == "__main__":
+    c.run(main)

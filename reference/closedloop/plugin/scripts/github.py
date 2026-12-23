@@ -10,6 +10,8 @@ import re
 import subprocess
 import time
 
+from support import read_json, write_json  # noqa: F401  callers read and write through github
+
 GH_TIMEOUT = 120
 PAGE = 100
 PR_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)/?$")
@@ -123,18 +125,3 @@ def threads_doc(pull, prior=None):
         raise GhError(f"unexpected pullRequest shape ({type(e).__name__}: {e}): {json.dumps(pull)[:500]}")
 
 
-def read_json(path):
-    try:
-        with open(path) as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return None
-
-
-def write_json(path, doc):
-    """Write atomically: a reader never sees half a file, and a crash leaves the old one."""
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as fh:
-        json.dump(doc, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)

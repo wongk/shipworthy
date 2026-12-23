@@ -5,7 +5,8 @@ it has run and how long since its transcript last moved.
 The roles are headless `claude -p --agent delivery:<role>` processes, not subagents, so no Claude Code view lists
 them; this reads the process table instead.
 
-  running.py           a table: task, unit, what, running for, idle for, last tool call
+  running.py           a table: task, unit, what (role sessions, gates, setup steps, PR watches, e2e runs),
+                       running for, idle for, last tool call
   running.py --line    one status-line segment (empty when nothing runs)
   --transcript PATH    only tasks this session owns: its own tool calls launched a role on the task or moved its
                        state, and no other session has since (claims in ~/.cache/delivery/claims/)
@@ -24,7 +25,7 @@ PROJECTS = os.path.expanduser("~/.claude/projects")
 IDLE_WARN, IDLE_ALARM = 300, 900  # a role silent this long is worth a look; this long, probably stuck
 # The orchestrator runs these from the plugin root too, as `python3 scripts/transition.py ...`; the task dir
 # argument (.closedloop-ai/delivery/...) is what marks a run as the loop's.
-SCRIPT = re.compile(r"(?:^|[\s/])scripts/(unit-run|plan-run|arch-run|transition)\.py\s+(\S+)(.*/delivery/.*)")
+SCRIPT = re.compile(r"(?:^|[\s/])scripts/(unit-run|plan-run|arch-run|prd-close|transition)\.py\s+(\S+)(.*/delivery/.*)")
 
 
 def etime_secs(s):
@@ -83,8 +84,22 @@ def parse(ps_text):
         else:
             what = sub
         rows.append({"pid": pid, "secs": secs, "task": os.path.basename(task_dir.rstrip("/")), "task_dir": task_dir,
-                     "cwd": None, "unit": flag(rest, "--unit") or ("plan" if script in ("plan-run", "arch-run") else "task"), "what": what,
+                     "cwd": None, "unit": flag(rest, "--unit") or ("plan" if script in ("plan-run", "arch-run", "prd-close") else "task"), "what": what,
                      "mode": None, "round": None, "session": False})
+    # Background work a session waits on with no role running (ISS-6: a session watching two PRs showed no
+    # delivery line): a PR watch (watch-loop.sh <task_dir> <unit>) and an e2e run or proof (e2e-proof.py).
+    for pid, ppid, secs, args in procs:
+        argv = args.split()
+        if len(argv) >= 4 and argv[0].endswith("bash") and argv[1].endswith("scripts/watch-loop.sh"):
+            task_dir, unit, what = argv[2], argv[3], "watch PR"
+        elif len(argv) >= 2 and "python" in argv[0].lower() and argv[1].endswith("e2e-proof.py") \
+                and flag(args, "--task-dir"):
+            task_dir, unit = flag(args, "--task-dir"), flag(args, "--unit") or "task"
+            what = "e2e run" if "--record-run" in args else "e2e proof"
+        else:
+            continue
+        rows.append({"pid": pid, "secs": secs, "task": os.path.basename(task_dir.rstrip("/")), "task_dir": task_dir,
+                     "cwd": None, "unit": unit, "what": what, "mode": None, "round": None, "session": False})
     return rows
 
 
@@ -156,8 +171,9 @@ CLAIM_TTL = 3 * 86400
 # show every session's work.
 # The task is the launcher's own --task-dir/--dir argument, or transition.py's task_dir: a path merely mentioned in
 # the same call (an ls, a cat, a --help) is not acting on it.
-ACTS = re.compile(rb"(?:unit-run|plan-run|arch-run|jobs)\.py\s+[a-z-]+\b[^;&|\n]*?--(?:task-)?dir[ =]([^\s;&|]+)"
-                  rb"|transition\.py\s+(?:advance|plan-revised|set-plan|set-unit|add-unit|init|rebased)\s+([^\s;&|]+)")
+ACTS = re.compile(rb"(?:unit-run|plan-run|arch-run|prd-close|jobs|e2e-proof)\.py\s+[a-z-]+\b[^;&|\n]*?--(?:task-)?dir[ =]([^\s;&|]+)"
+                  rb"|transition\.py\s+(?:advance|plan-revised|set-plan|set-unit|add-unit|init|rebased)\s+([^\s;&|]+)"
+                  rb"|watch-loop\.sh\s+([^\s;&|]+)")
 ASSIGN = re.compile(rb"(?<![\w$])([A-Za-z_]\w*)=([^\s;&|]+)")
 VAR = re.compile(rb"\$\{?([A-Za-z_]\w*)\}?")
 TASK_PATH = re.compile(rb"\.closedloop-ai/delivery/([A-Za-z0-9._-]+)")
@@ -170,7 +186,7 @@ def acted_on(line):
         env[m.group(1)] = m.group(2).strip(b'\\"\'')
     out = set()
     for m in ACTS.finditer(line):
-        arg = (m.group(1) or m.group(2)).strip(b'\\"\'')
+        arg = (m.group(1) or m.group(2) or m.group(3)).strip(b'\\"\'')
         for _ in range(3):
             arg = VAR.sub(lambda v: env.get(v.group(1), b""), arg)
         t = TASK_PATH.search(arg)
@@ -186,7 +202,8 @@ def acted(transcript_path, claim):
     """Update claim {offset, tasks: {task: last time}} with the transcript's new assistant lines that act on a task."""
     with open(transcript_path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as text:
         start = claim.get("offset", 0) if claim.get("offset", 0) <= len(text) else 0
-        end = text.rfind(b"\n", start) + 1  # whole lines only; a line still being written waits
+        last = text.rfind(b"\n", start)
+        end = last + 1 if last != -1 else start  # whole lines only; a line still being written waits
         pos = start
         while pos < end:
             nl = text.find(b"\n", pos, end)

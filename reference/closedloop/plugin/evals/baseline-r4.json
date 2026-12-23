@@ -1,0 +1,121 @@
+{
+  "_comment": "Frozen Revision 4 baseline, recorded December 18, 2026, before Revision 5.1 chunk 1 changes how triage, churn and failing runs are counted. Figures after chunk 1 are not comparable with these. Costs are total_cost_usd summed over the role runs' result files (runs/*.json and units/*/runs/*.json in each task dir); the orchestrator session itself is not counted. Accepted fixes are fix dispositions in units/*/triage*.json, deduplicated by review commit and finding id, review and PR threads together. First-pass approval is the first full review's verdict, the measure gen-1 used.",
+  "task_dir_root": "~/Dev/product-repo/.closedloop-ai/delivery",
+  "gen1_reference": {
+    "source": "evals/step-1-foundation.md (scripts/baseline-metrics.py over gen-1 campaigns)",
+    "first_pass_approved_pct": 69.9,
+    "accepted_fixes_per_pr": 3.7,
+    "pushbacks_declines_per_pr": 1.5,
+    "median_churn_lines": 1576
+  },
+  "runs": {
+    "step4_fix_ISS-14": {
+      "source": "evals/step-4-delivery.md 4.2; iss-14/state.json; iss-14/units/U1/runs",
+      "units": 1,
+      "prs": ["#2"],
+      "churn_lines": 72,
+      "first_pass_approved": "1/1",
+      "rework_rounds_per_unit": {"U1": 2},
+      "accepted_fixes": {"review": 2, "pr_threads": 2, "note": "both review fixes were low findings; the two thread fixes (a filter bypass and a test name) were made outside the loop with /resolve"},
+      "human_changes_a_gate_or_reviewer_should_have_caught": {"#2": 1},
+      "critic_rounds": null,
+      "waivers": 0,
+      "digests": null,
+      "cost_usd": {"total": 17.08, "planning": 0, "units": 17.08},
+      "usd_per_line": {"units": 0.24, "with_planning": 0.24},
+      "by_role": {
+        "implementer": {"runs": 3, "usd": 2.08, "turns": 91},
+        "test-engineer": {"runs": 3, "usd": 1.39, "turns": 91},
+        "reviewer": {"runs": 4, "usd": 12.55, "turns": 234},
+        "triage": {"runs": 2, "usd": 1.06, "turns": 17}
+      },
+      "result": "pass"
+    },
+    "step5_attempt3_ISS-12": {
+      "source": "evals/step-5-multi-unit.md 5.7; iss-12/state.json; iss-12/runs and units/*/runs; digest/20261214T*.json",
+      "units": 2,
+      "prs": ["#3", "#4"],
+      "churn_lines": {"U1": 2159, "U2": 1230, "total": 3389, "median": 1695},
+      "first_pass_approved": "2/2",
+      "rework_rounds_per_unit": {"U1": 0, "U2": 0},
+      "accepted_fixes_per_pr": {"U1": 2, "U2": 8, "mean": 5.0},
+      "human_changes_a_gate_or_reviewer_should_have_caught": {"#3": 2, "#4": 2},
+      "critic_rounds": 3,
+      "critic_blocking_by_round": [1, 2, 0],
+      "plan_defect_rate_per_unit": 1.5,
+      "waivers": 0,
+      "digests": 3,
+      "digest_items": {"escalation": 2, "record": 2, "outline": 2},
+      "questions_outside_digest": 0,
+      "cost_usd": {"total": 120.49, "planning": 51.37, "units": 69.11, "U1": 27.64, "U2": 41.47},
+      "usd_per_line": {"units": 0.020, "with_planning": 0.036},
+      "by_role": {
+        "requirements-analyst": {"runs": 1, "usd": 3.79, "turns": 78},
+        "planner (then named architect)": {"runs": 3, "usd": 33.18, "turns": 233},
+        "plan-critic": {"runs": 3, "usd": 14.41, "turns": 327},
+        "implementer": {"runs": 6, "usd": 13.90, "turns": 281},
+        "test-engineer": {"runs": 5, "usd": 3.96, "turns": 140},
+        "reviewer": {"runs": 8, "usd": 39.53, "turns": 470},
+        "triage": {"runs": 6, "usd": 8.96, "turns": 194},
+        "pr-shepherd": {"runs": 7, "usd": 2.66, "turns": 131},
+        "release-engineer": {"runs": 5, "usd": 0.10, "turns": 57}
+      },
+      "result": "miss (bars 1, 4, 5, 6, 10)"
+    },
+    "step5_attempt4_ISS-5": {
+      "source": "evals/step-5-multi-unit.md 5.10; iss-5/state.json; iss-5/runs and units/*/runs; units/*/triage*.json and review*.json; digest/20261215T*.json and 20261216T235328Z.json; gh for PRs #5 #6 #7 #8 #9",
+      "units": 5,
+      "prs": ["#5", "#6", "#7", "#8", "#9"],
+      "churn_lines": {"U1": 294, "U2": 1729, "U3": 1790, "U4": 2100, "U5": 977, "total": 6890, "median": 1729},
+      "first_pass_approved": "4/5",
+      "merged_without_rework": "0/5",
+      "rework_rounds_per_unit": {"U1": 1, "U2": 2, "U3": 1, "U4": 1, "U5": 3},
+      "accepted_fixes_per_pr": {
+        "U1": {"review": 2, "pr": 2, "total": 4},
+        "U2": {"review": 10, "pr": 2, "total": 12},
+        "U3": {"review": 6, "pr": 3, "total": 9},
+        "U4": {"review": 10, "pr": 2, "total": 12},
+        "U5": {"review": 17, "pr": 2, "total": 19},
+        "mean": 11.2,
+        "median": 12
+      },
+      "pr_review_outside_loop_accepted": {
+        "human_written": {"#5": 0, "#6": 0, "#7": 1, "#8": 0, "#9": 1},
+        "teammate_automated_reviewer": {"#5": 2, "#6": 1, "#7": 1, "#8": 1, "#9": 1},
+        "operator_auto_reviewer": {"#5": 0, "#6": 1, "#7": 1, "#8": 1, "#9": 0},
+        "total": 11
+      },
+      "human_changes_a_gate_or_reviewer_should_have_caught": {"#5": 0, "#6": 0, "#7": 1, "#8": 0, "#9": 1},
+      "ci_failures": 0,
+      "critic_rounds": {"before_units": 6, "discarded_no_index": 2, "re_plans": 7},
+      "plan_defect_rate_per_unit": {"widenings": 12, "re_briefs": 3, "invalidating_deviations": 0, "per_unit": 3.0},
+      "waivers": 1,
+      "waiver_detail": "rework-limit on U5, a third rework round (operator, December 15, asked in chat)",
+      "digests": 3,
+      "digest_items": {"record": 2, "outline": 2, "sampling": 16, "note": "the two planning digests carried the same record and outline"},
+      "questions_outside_digest": 2,
+      "bookkeeping_reruns_usd": 1.37,
+      "other_waste_usd": {"re_plans_without_index": 7.54, "test_engineer_blocked": 0.40},
+      "cost_usd": {"total": 376.81, "planning": 147.32, "planning_before_units": 94.75, "re_plans": 52.57, "units": 229.50, "U1": 25.49, "U2": 63.68, "U3": 41.05, "U4": 38.24, "U5": 61.04},
+      "usd_per_line": {"units": 0.033, "with_planning": 0.055},
+      "by_role": {
+        "requirements-analyst": {"runs": 3, "usd": 8.30, "turns": 166},
+        "planner": {"runs": 13, "usd": 85.40, "turns": 631},
+        "plan-critic": {"runs": 13, "usd": 53.62, "turns": 846},
+        "implementer": {"runs": 28, "usd": 32.18, "turns": 979},
+        "test-engineer": {"runs": 18, "usd": 12.23, "turns": 416},
+        "reviewer": {"runs": 22, "full": 13, "delta": 9, "usd": 159.07, "turns": 1015},
+        "triage": {"runs": 20, "usd": 21.22, "turns": 305},
+        "pr-shepherd": {"runs": 11, "usd": 4.52, "turns": 193},
+        "release-engineer": {"runs": 14, "usd": 0.29, "turns": 194}
+      },
+      "result": "miss (bars 1, 3, 7, 8, 10; 9 open)"
+    },
+    "step5b_architect": {
+      "source": "evals/step-5b-architect.md Results; prd-2 and prd-3 workstream.json and runs",
+      "PRD-2": {"classification": "investigation", "critic_rounds": 7, "critic_blocking_by_round": [2, 1, 0, 0, 0, 0, 0], "operator_comment_rounds": 3, "operator_threads": [10, 3, 1], "approved": "December 17, 2026 (DOC-1)", "architect_usd": 191.37, "architect_model": "claude-fable-5-2", "critic_usd": 22.10, "total_usd": 213.47},
+      "PRD-3": {"classification": "fit, by the operator's ruling after four investigation writes", "critic_rounds": 7, "critic_blocking_by_round": [4, 1, 2, 0, 0, 0, 0], "architect_usd": 33.02, "architect_model": "claude-opus-5-5", "critic_usd": 24.41, "total_usd": 57.43},
+      "result": "miss (bars 2, 3, 4, 5, 6)"
+    }
+  }
+}

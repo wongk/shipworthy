@@ -20,12 +20,13 @@ Usage:
       PR comment: in_reply_to is that review's or comment's id, named in the body, and verified_in_reply_to is
       null, since GitHub records nothing to verify. Every reply has its reply_id (the posted comment's id):
       poll.py and watch.py know the loop's own comments by it, so one without it wakes the watch as someone
-      else's (ISS-15 attempt 3). Exit 1 with one line per problem otherwise.
+      else's (ISS-12 attempt 3). Exit 1 with one line per problem otherwise.
 """
 import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -34,6 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import github  # noqa: E402
 import release  # noqa: E402
+import stacking  # noqa: E402
+import unit_records  # noqa: E402
 from schemas import validate  # noqa: E402
 
 RUN_TIMEOUT = 1800
@@ -51,7 +54,8 @@ def unit_dir(task_dir, uid):
 
 def cmd_evidence(a):
     st, unit = release.context(a.task_dir, a.unit)
-    command = " ".join(a.command).strip()
+    # The command runs through a shell: argv tokens are quoted so each one reaches it as one word.
+    command = (a.command[0] if len(a.command) == 1 else shlex.join(a.command)).strip()
     if not command:
         print("no command after --")
         return 1
@@ -69,8 +73,7 @@ def cmd_evidence(a):
             print(f"unit {a.unit} has no base checkout: the orchestrator runs `unit-run.py base --task-dir "
                   f"{a.task_dir} --unit {a.unit}` (escalate if you cannot get it)")
             return 1
-        parent = release.parent_of(st, unit)
-        ref = f"origin/{parent['branch'] if parent else repo['default_branch']}"
+        ref = "origin/" + stacking.pr_base(st, unit, repo["default_branch"])
     if not cwd or not os.path.isdir(cwd):
         print(f"no checkout to run in: {cwd}")
         return 1
@@ -219,7 +222,7 @@ def cmd_check(a):
     for entry in doc["ci"]:
         problems += ci_problems(entry, runs, unit.get("worktree"))
 
-    items = release.triage_items(d)
+    items = unit_records.triage_items(d)
     for r in doc["replies"]:
         where = f"reply on {r['finding']}"
         f = findings.get(r["finding"])

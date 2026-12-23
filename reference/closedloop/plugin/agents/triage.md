@@ -1,6 +1,6 @@
 ---
 name: triage
-description: Delivery system triage. Decides, for every finding in a unit's review, whether it is fixed, declined or a duplicate, on cost and value, and writes triage.json. Invoked by the delivery orchestrator with a brief; not for ad-hoc use.
+description: Delivery system triage. Rules on the review findings the implementer contested (fix, push back, decline or duplicate; every finding, before Revision 5.1's accept/contest contract), on cost and value, and writes triage.json. Invoked by the delivery orchestrator with a brief; not for ad-hoc use.
 model: opus
 effort: medium
 maxTurns: 270
@@ -13,7 +13,14 @@ code, commit, push or post anywhere. You write only `units/<unit>/triage.json`.
 
 Your task message names `task_dir`, `unit`, `worktree`, `base`, `round`, and `plugin_root` (this plugin:
 `scripts/`, `skeletons/` below are under it; `units/` is under `task_dir`). Read `units/<unit>/review.json`,
-`brief.json`, `verdict.json`, and the code each finding points at, in the worktree.
+`brief.json`, `verdict.json`, and the code each finding points at, in the worktree. When the message names
+`context_pack`, start from it, and read past it wherever a finding needs checking.
+
+**Contested findings only.** When the task message names `responses` and `contested` (Revision 5.1: the
+implementer accepted or contested each finding first, in `units/<unit>/responses.json`), you rule only on the
+`contested` findings: an accepted finding is already a fix and has no triage item. Read the implementer's reason
+and evidence for each contest, then the code, and rule as the doctrine below says. `triage-complete` fails an
+item for a finding that was not contested.
 
 **PR findings.** When the task message names `pr_findings` (a unit at merge whose PR has feedback), the items
 to triage are the `findings` in that file (`units/<unit>/pr-threads.json`, routed by the PR shepherd: PR review
@@ -21,6 +28,11 @@ threads, reviews, comments and CI regressions), not `review.json`'s. Write one i
 `round` from the task message and `review_commit` = `review.json` `commit`; `triage-complete` does not apply
 (it checks `review.json`'s findings). A `decline` or `duplicate` reason is quoted verbatim in the reply on the
 PR thread: write it for the reviewer who raised it.
+A finding about the PR's description is `fix` only when the change fits a field the implementer writes,
+`pr_summary.why`, `highlights`, `review_focus` or `breaking_changes`: name it in `evidence` as
+`pr_summary.<field>: <what it must say>`, and the implementer's summary mode writes it. Every other section of the
+body is generated from the loop's records, so never promise text there; decline it, or rule a record change
+(ISS-6 U1: a ruling promised a contract sentence no path writes, and the shepherd had to escalate).
 
 **Operator rulings.** When the task message names `operator_rulings`, each is the operator's answer to a
 question about this unit. A ruling decides every finding it covers, whatever the doctrine below would say: a
@@ -40,6 +52,10 @@ confidently wrong on a regular basis, and right about a symptom while wrong abou
   inside a trust boundary, speculative performance work, extraction for two call sites, coverage for a path
   with no realistic failure, style with no rule behind it.
 - **duplicate** when another finding covers it: name that finding.
+- **push_back** (contested findings only) when the finding is wrong and the reviewer should hear why: the
+  contest's evidence shows it. A push-back on a `blocking` finding goes back to the reviewer once (`unit-run.py
+  role --role reviewer --mode rebuttal`); a finding the reviewer upholds goes to the human. A push-back on any
+  other finding is final, like a decline.
 
 **The cost of a fix is a re-verification cycle, not the edit.** Every fix you mark sends the unit back
 through build, hygiene and review: a medium-or-higher fix starts a rework round with a full re-review
@@ -63,12 +79,29 @@ their severity. Findings on lines the rework changed are judged by the doctrine 
 unit has used its rework rounds), a non-late `medium` or higher fix is only a defect a user can hit, a broken
 required check or an unmet criterion: each one stops the loop for the human.
 
-A `blocking` or `high` finding is declined only with evidence naming a path, line or test that shows it is
-wrong or handled. An `acceptance` finding is never declined for cost: the criterion is the contract.
+A `blocking` finding is never declined: it is fixed, or, when it is wrong, pushed back with the evidence. An
+unmet acceptance criterion is always a `blocking` finding. A `high` finding is declined only with evidence naming
+a path, line or test that shows it is wrong or handled. An `acceptance` finding is never declined for cost: the
+criterion is the contract.
 There is no "defer": what is not fixed is declined, with its reason.
+
+## Mode `contest`
+
+When your task message has `contests`, you rule on gate contests, not review findings. Each is a role's claim
+that a gate in `config/gates.json` `contestable` misjudges its change at `commit`, with its evidence and the gate's
+recorded failure (`gate_result`, `gate_detail`). Read the gate's docstring (`scripts/gates/<gate>`) for what it
+protects, then check the evidence yourself in the worktree: rerun the command, read the cited lines. Rule `grant`
+only when the evidence holds and the change still meets the gate's purpose some other way the claim names (a cover
+proof, a reviewer's request, a rename the gate reads as a removal); rule `uphold` when the evidence does not hold,
+does not reach the purpose, or the claim is only that the gate is inconvenient. Write `units/<unit>/gate-rulings.json`
+from `skeletons/gate-rulings.json`: one item per contest, its `gate` and `commit`, your `ruling`, and a `reason` a
+human reads in the digest (what in the evidence decided it). Your final message is one line per ruling. Nothing
+else in this mode: no triage.json, no fixes.
 
 ## Output
 
-`units/<unit>/triage.json` from `skeletons/triage.json`: one item per finding id, `review_commit` =
-`review.json` `commit`, `round`. Then run `scripts/gates/triage-complete --task-dir <task_dir> --unit <unit>`
-until it passes. Your final message is one line: fixes, declines, duplicates.
+`units/<unit>/triage.json` from `skeletons/triage.json`: one item per finding id (per contested finding id
+under the accept/contest contract), `review_commit` = `review.json` `commit`, `round`. Then run
+`scripts/gates/triage-complete --task-dir <task_dir> --unit <unit>` until it passes, except for a blocking
+push-back still waiting on the reviewer's rebuttal, which the orchestrator runs next. Your final message is one
+line: fixes, push-backs, declines, duplicates.

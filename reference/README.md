@@ -6,7 +6,7 @@ Each folder here is one team's implementation of the specification: the answers 
 
 | Folder | Team | Specification revision | Packaging |
 | --- | --- | --- | --- |
-| [`closedloop/`](closedloop/) | ClosedLoop | 4, a private precursor of 5.1 | Personal Claude Code plugin laid over the team repository |
+| [`closedloop/`](closedloop/) | ClosedLoop | 4, a private precursor of 5.1; moving to 5.1 | Personal Claude Code plugin laid over the team repository |
 
 ## What each implementation contains
 

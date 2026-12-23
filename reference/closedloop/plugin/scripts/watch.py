@@ -2,7 +2,7 @@
 """Watch one unit's PR from open to merged: the wait happens in here, the orchestrator acts on each verdict.
 
 Usage:
-  watch.py start    --task-dir DIR --unit U [--delay 1800]
+  watch.py start    --task-dir DIR --unit U [--delay 1320]
   watch.py wait     --task-dir DIR --unit U [--ceiling 480] [--poll 300] [--idle-limit 14400]
   watch.py baseline --task-dir DIR --unit U [--poll 300]
   watch.py label    --task-dir DIR --unit U [--remove]
@@ -32,7 +32,7 @@ looked at at once; it removes a stale `waiting-to-queue` label. `wait` returns w
 so a killed `wait` costs the call, not the watch: the next `wait` resumes. The state is removed at closed, stuck
 and stalled.
 
-The label does not end the watch: only a merge or a close does (ISS-14 U2: the merge queue ejected a labeled
+The label does not end the watch: only a merge or a close does (ISS-13 U2: the merge queue ejected a labeled
 PR and nobody was watching). After `label`, `wait` takes the label off and returns `act` when the queue ejects the
 PR, a conflict, a failed check or a thread appears; it takes it off and goes on waiting for ready when the head
 moves or the PR stays not ready for two looks. While the PR is in the queue nothing acts, since a push would
@@ -70,14 +70,19 @@ from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import clearance  # noqa: E402
 import github  # noqa: E402
 import poll  # noqa: E402
 import release  # noqa: E402
+import support  # noqa: E402
 
 LABEL = "waiting-to-queue"
 LABEL_COLOR = "0E8A16"
 LABEL_DESC = "Resolved and green: review it, then queue it"
 MAX_CEILING = 1500
+# The first look, after the PR opened: inside the first `wait` call (MAX_CEILING), with time left for the look's
+# reads. At 1800 every first call slept its 25 minutes and returned waiting, and a second call did the look.
+FIRST_LOOK = 1320
 READY_LOOKS = 2
 RETRY = 60
 QUEUE_RECHECK = 10  # seconds before an ejection the timeline does not show is believed: it may be the merge itself
@@ -364,8 +369,34 @@ def brief(e, again=False):
     return out
 
 
-def verify(unit, head):
-    """None when the unit's worktree is at `head` and related-tests.py check says VERIFIED; else why not."""
+def ready_gates(task_dir, unit, head=None):
+    """Why the unit is not ready by the merge gates the watch runs before a ready verdict (config/gates.json `ready`,
+    each only when enabled and not shadow), or None. Revision 5.1: no stale review (base-drift) and no open blocking
+    finding (blocking-resolved) before the human is told to queue. A gate the human waived for the unit (at `head`,
+    when the waiver is bound to a commit) is not run, as transition.py would not run it."""
+    cfg = support.gates()
+    shadow = cfg.get("shadow") or []
+    state = support.read_json_or_none(os.path.join(task_dir, "state.json")) or {}
+    for name in cfg.get("ready") or []:
+        if name not in cfg.get("enabled", {}) or name in shadow:
+            continue
+        if clearance.waiver_for(state, name, unit["id"], head):
+            continue
+        gate = os.path.join(os.environ.get("DELIVERY_GATES_DIR", os.path.join(HERE, "gates")), name)
+        try:
+            p = subprocess.run([gate, "--task-dir", task_dir, "--unit", unit["id"]], capture_output=True, text=True,
+                               timeout=300)
+        except subprocess.TimeoutExpired:
+            return f"gate {name} timed out"
+        if p.returncode != 0:
+            said = (p.stdout or p.stderr).strip().splitlines()
+            return f"gate {name}: {said[0] if said else f'exit {p.returncode}'}"
+    return None
+
+
+def verify(unit, head, task_dir=None):
+    """None when the unit's worktree is at `head`, related-tests.py check says VERIFIED and the `ready` gates pass;
+    else why not."""
     wt = cwd_of(unit)
     if not wt:
         return f"no worktree on disk ({unit.get('worktree')}): no local test evidence for {head[:12]}"
@@ -379,7 +410,7 @@ def verify(unit, head):
     except subprocess.TimeoutExpired:
         return "related-tests.py check timed out"
     if p.returncode == 0:
-        return None
+        return ready_gates(task_dir, unit, head) if task_dir else None
     said = (p.stdout or p.stderr).strip()
     return said.splitlines()[0] if said else f"related-tests.py check: exit {p.returncode}"
 
@@ -432,7 +463,7 @@ def look(task_dir, unit, st, idle_limit, bots, recheck=QUEUE_RECHECK):
         st["fingerprint"], st["changed_at"] = fp, now
 
     def act(found):
-        # An approval with a note gets read, but it refutes no readiness: the label stays (ISS-1 U4: a second
+        # An approval with a note gets read, but it refutes no readiness: the label stays (ISS-5 U4: a second
         # approval overnight took the label off a ready PR). A fix it prompts moves the head, which takes it off.
         if not all(e["kind"] == "review" and e.get("state") == "APPROVED" for e in found):
             unlabel()
@@ -460,7 +491,7 @@ def look(task_dir, unit, st, idle_limit, bots, recheck=QUEUE_RECHECK):
         st["ready_head"] = head
         if st["ready_looks"] < READY_LOOKS:
             return "waiting", detail, r, noise
-        why = verify(unit, head)
+        why = verify(unit, head, task_dir)
         if why:
             return act([{"unit": unit["id"], "kind": "unverified", "id": head, "head": head, "said": why,
                          "worktree": unit.get("worktree")}])
@@ -631,7 +662,8 @@ def main(argv=None):
     for sp in parsers.values():
         sp.add_argument("--task-dir", required=True)
         sp.add_argument("--unit", required=True)
-    parsers["start"].add_argument("--delay", type=int, default=1800, help="seconds after the PR opened (1800)")
+    parsers["start"].add_argument("--delay", type=int, default=FIRST_LOOK,
+                                  help=f"seconds after the PR opened ({FIRST_LOOK})")
     parsers["wait"].add_argument("--ceiling", type=int, default=480, help=f"seconds; at most {MAX_CEILING}")
     parsers["wait"].add_argument("--poll", type=int, default=300, help="seconds between looks (300)")
     parsers["wait"].add_argument("--idle-limit", type=int, default=14400, help="seconds unchanged = stalled")

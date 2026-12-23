@@ -20,6 +20,8 @@ Refuses a shell command (`Bash`, `mcp__lc__bash`; also inside `&&`/`;`/`|` chain
    it through gh inside the script, after `wait` reported ready, which no hook sees; a role session may not run
    watch.py (unit-run.py denies it and sets DELIVERY_ROLE, which watch.py refuses). So `gh pr edit
    --add-label` on a unit's PR stays refused here, like every other edit.
+3a. Post a PR comment on a delivery unit's PR (`gh api .../issues/N/comments`) unless it answers a review or PR
+   comment finding the shepherd routed, ends with that finding's marker, and passes (3)'s rules and (4)'s once.
 3. Reply on, or resolve, a review thread of a delivery unit's PR (`gh api .../pulls/N/comments/ID/replies`,
    `.../pulls/N/comments` with `in_reply_to`, GraphQL `addPullRequestReviewThreadReply` or
    `resolveReviewThread`) unless the thread is a finding the PR shepherd routed (units/<U>/pr-threads.json)
@@ -30,10 +32,16 @@ Refuses a shell command (`Bash`, `mcp__lc__bash`; also inside `&&`/`;`/`|` chain
    thread write whose thread no delivery unit has routed is refused too (fail closed: no PR number to tell
    whose it is).
 
+4. Repeat an external action a stopped session already took (spec: State model, interrupted work). Opening a unit's
+   PR is refused when the unit records one, or when GitHub already holds an open or merged PR for its branch: the
+   earlier session opened it and stopped before recording it. A reply must carry its event marker,
+   `<!-- delivery-event:<task>/<unit>/<finding> -->`, and is refused when shepherd.json records a reply to that
+   finding or the thread on GitHub already holds a comment with that marker. GitHub is asked with a short timeout;
+   when it cannot answer, the action is refused (fail closed).
+
 Units are found as pre-push-guard.py finds them ($DELIVERY_TASKS_ROOT). Silent (exit 0) for everything else.
 """
 import glob
-import importlib.util
 import json
 import os
 import re
@@ -42,22 +50,18 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
-
-
-def _load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-pp = _load("pre_push_guard", os.path.join(HERE, "pre-push-guard.py"))
-release = _load("release", os.path.join(SCRIPTS, "release.py"))
+sys.path.insert(0, SCRIPTS)  # python3 -I leaves the plugin's scripts off sys.path
+import clearance  # noqa: E402
+import push_guard as pp  # noqa: E402
+import release  # noqa: E402
+import unit_records  # noqa: E402
 
 RELEVANT = re.compile(r"\bgh\b")
+GH_HOOK_TIMEOUT = 6  # the hook's own budget is 10 seconds
 SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
 REPLIES = re.compile(r"^/?repos/([^/]+)/([^/]+)/pulls/(\d+)/comments/(\d+)/replies/?$")
 COMMENTS = re.compile(r"^/?repos/([^/]+)/([^/]+)/pulls/(\d+)/comments/?$")
+ISSUE_COMMENTS = re.compile(r"^/?repos/([^/]+)/([^/]+)/issues/(\d+)/comments/?$")
 FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field")
 API_VALUE_FLAGS = FIELD_FLAGS + ("-H", "--header", "-X", "--method", "-q", "--jq", "-t", "--template", "--input",
                                  "--hostname", "--cache", "-p", "--preview")
@@ -126,7 +130,7 @@ def by_pr(index, owner, repo, number):
 
 
 def findings_of(task_dir, u):
-    doc = release.load(os.path.join(task_dir, "units", u["id"], "pr-threads.json"), "pr-threads.json") \
+    doc = unit_records.load(os.path.join(task_dir, "units", u["id"], "pr-threads.json"), "pr-threads.json") \
         if os.path.exists(os.path.join(task_dir, "units", u["id"], "pr-threads.json")) else {}
     return doc.get("findings") or []
 
@@ -135,7 +139,7 @@ def by_thread(index, thread_id):
     for task_dir, st, u in units(index):
         try:
             fs = [f for f in findings_of(task_dir, u) if f.get("thread") == thread_id]
-        except release.Refused as e:
+        except unit_records.Refused as e:
             pp.block(f"pr-guard: {e}")
         if fs:
             return task_dir, st, u, fs
@@ -143,6 +147,8 @@ def by_thread(index, thread_id):
 
 
 def by_place(index, cwd, head_branch):
+    if head_branch and ":" in head_branch:
+        head_branch = head_branch.split(":", 1)[1]  # `--head owner:branch` names the same branch
     real = os.path.realpath(cwd)
     for task_dir, st, u in units(index):
         wt = os.path.realpath(u["worktree"]) if u.get("worktree") else None
@@ -160,7 +166,7 @@ def cleared(st, u, need_status=pp.CLEARED):
     name = f"{st.get('task_id')}/{u['id']}"
     if u.get("status") not in need_status:
         return [f"{name} is at {u.get('status')}, not {'/'.join(need_status)}"]
-    out = pp.missing(st.get("task_id"), u, pp.required_gates())
+    out = pp.missing(st.get("task_id"), u, clearance.step_gates())
     wt = u.get("worktree")
     head = git(wt, "rev-parse", "HEAD") if wt else None
     pushed = git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{u.get('branch')}") if wt else None
@@ -178,8 +184,8 @@ def reply_problems(task_dir, st, u, fs, body=None, what="reply"):
         return [f"{name}: this thread is not a finding the PR shepherd routed (units/{u['id']}/pr-threads.json): "
                 f"it goes through triage before any {what}"]
     try:
-        items = release.triage_items(os.path.join(task_dir, "units", u["id"]))
-    except release.Refused as e:
+        items = unit_records.triage_items(os.path.join(task_dir, "units", u["id"]))
+    except unit_records.Refused as e:
         return [f"{name}: {e}"]
     out = [f"{name}: finding {f['id']} has no triage disposition: nothing is answered before triage"
            for f in fs if f["id"] not in items]
@@ -212,31 +218,14 @@ def reply_problems(task_dir, st, u, fs, body=None, what="reply"):
 
 # ---- gh commands -------------------------------------------------------------------------------------
 
-def gh_commands(cmd, cwd, depth=0):
-    """(gh argv after `gh`, cwd) for each gh command in cmd; (None, cwd) when cmd cannot be parsed."""
-    segs = pp.segments(cmd)
-    if segs is None:
-        yield None, cwd
-        return
-    for seg in segs:
-        while seg and (pp.ASSIGNMENT.match(seg[0]) or os.path.basename(seg[0]) in pp.WRAPPERS):
-            seg = seg[1:]
-        if not seg:
-            continue
-        prog = os.path.basename(seg[0])
-        if prog in ("cd", "pushd"):
-            if len(seg) == 1:
-                cwd = os.path.expanduser("~")
-            elif seg[1] != "-":
-                cwd = pp.resolve(cwd, seg[1])
-        elif prog in pp.SHELLS and "-c" in seg and depth < 3:
-            i = seg.index("-c")
-            if i + 1 < len(seg):
-                yield from gh_commands(seg[i + 1], cwd, depth + 1)
-        elif prog == "eval" and depth < 3:
-            yield from gh_commands(" ".join(seg[1:]), cwd, depth + 1)
-        elif prog == "gh":
-            yield seg[1:], cwd
+def gh_commands(cmd, cwd):
+    """(gh argv after `gh`, cwd) for each gh command in cmd, read by the pre-push guard's walker (keywords, wrappers,
+    `bash -lc`, `eval`); (None, cwd) when cmd cannot be parsed."""
+    for seg, here in pp.simple_commands(cmd, cwd):
+        if seg is None:
+            yield None, here
+        elif os.path.basename(seg[0]) == "gh":
+            yield seg[1:], here
 
 
 def options(args, value_flags):
@@ -265,6 +254,89 @@ def first(opts, *names):
     return None
 
 
+# ---- once only ---------------------------------------------------------------------------------------
+
+def gh_hook_json(argv, cwd=None):
+    """One short gh read for the hook; RuntimeError when gh cannot answer in time."""
+    try:
+        p = subprocess.run([os.environ.get("DELIVERY_GH", "gh"), *argv], cwd=cwd, capture_output=True, text=True,
+                           timeout=GH_HOOK_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(str(e))
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout).strip()[-300:])
+    try:
+        return json.loads(p.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"not JSON: {e}")
+
+
+def already_opened(name, u):
+    """Why opening the unit's PR would open a second one."""
+    if u.get("pr"):
+        return [f"{name} already has its PR ({u['pr']}): an earlier session opened it; never open a second"]
+    try:
+        prs = gh_hook_json(["pr", "list", "--head", u["branch"], "--state", "all", "--json", "number,url,state"],
+                           cwd=u.get("worktree") or None)
+    except RuntimeError as e:
+        return [f"{name}: cannot tell whether {u['branch']} already has a PR ({e}): try again"]
+    return [f"{name}: {p.get('url') or '#' + str(p.get('number'))} is already {p.get('state', '').lower()} for "
+            f"{u['branch']}: a stopped session opened it and did not record it; record it with "
+            f"`transition.py set-unit <task_dir> --unit {u['id']} --field pr --value <url>` instead"
+            for p in prs if str(p.get("state", "")).upper() in ("OPEN", "MERGED")]
+
+
+def marker(st, u, f):
+    return f"<!-- delivery-event:{st.get('task_id')}/{u['id']}/{f['id']} -->"
+
+
+def body_text(body, cwd):
+    """A reply body as gh sends it: `@file` reads the file."""
+    if body and body.startswith("@") and len(body) > 1:
+        path = body[1:] if os.path.isabs(body[1:]) else os.path.join(cwd or ".", body[1:])
+        try:
+            with open(path) as fh:
+                return fh.read()
+        except OSError:
+            return body
+    return body
+
+
+def answered_once(task_dir, st, u, fs, body):
+    """Why this reply would answer a finding a second time."""
+    name = f"{st.get('task_id')}/{u['id']}"
+    out = [f"{name}: the reply on {f['id']} carries no event marker: end it with {marker(st, u, f)}"
+           for f in fs if marker(st, u, f) not in (body or "")]
+    if out:
+        return out
+    path = os.path.join(task_dir, "units", u["id"], "shepherd.json")
+    try:
+        doc = unit_records.load(path, "shepherd.json") if os.path.exists(path) else {}
+    except unit_records.Refused as e:
+        return [f"{name}: {e}"]
+    for f in fs:
+        done = [r for r in doc.get("replies") or [] if r.get("finding") == f["id"] and r.get("reply_id")]
+        if done:
+            out.append(f"{name}: {f['id']} is already answered (reply {done[0]['reply_id']} in shepherd.json)")
+    for thread in sorted({f["thread"] for f in fs if f.get("thread")}):
+        if out:
+            break
+        q = ("query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { comments(last: 100) { "
+             "nodes { databaseId body } } } } }")
+        try:
+            data = gh_hook_json(["api", "graphql", "-f", f"query={q}", "-f", f"id={thread}"])
+            nodes = data["data"]["node"]["comments"]["nodes"]
+        except (RuntimeError, KeyError, TypeError) as e:
+            out.append(f"{name}: cannot tell whether thread {thread} already holds this reply ({e}): try again")
+            continue
+        for f in fs:
+            hit = next((c for c in nodes if marker(st, u, f) in (c.get("body") or "")), None)
+            if hit:
+                out.append(f"{name}: {f['id']} is already answered on GitHub (comment {hit.get('databaseId')}): a "
+                           "stopped session posted it; record that reply_id in shepherd.json instead of posting again")
+    return out
+
+
 def check_create(args, cwd, index):
     opts, _ = options(args, CREATE_VALUE_FLAGS)
     found = by_place(index, cwd, first(opts, "-H", "--head"))
@@ -282,6 +354,8 @@ def check_create(args, cwd, index):
     else:
         out += body_file_problems(name, st, u, body_file, cwd)
     out += cleared(st, u, need_status=("merge",))
+    if not out:
+        out += already_opened(name, u)
     return out
 
 
@@ -338,21 +412,61 @@ def check_edit(args, cwd, index):
     return out
 
 
-def check_api(args, index):
+def read_input(path, cwd):
+    """The text of a file gh sends (`--input FILE`, `-F k=@FILE`), resolved against the command's cwd; None when it
+    cannot be read here (stdin, a missing file)."""
+    if not path or path == "-":
+        return None
+    try:
+        with open(path if os.path.isabs(path) else os.path.join(cwd or ".", path)) as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def check_api(args, index, cwd=None):
     opts, pos = options(args, API_VALUE_FLAGS)
-    fields = {}
+    endpoint = pos[0] if pos else ""
+    rest = next((m for m in (r.match(endpoint) for r in (REPLIES, ISSUE_COMMENTS, COMMENTS)) if m), None)
+    guarded = endpoint.lstrip("/") == "graphql" or bool(
+        rest and by_pr(index, rest.group(1), rest.group(2), int(rest.group(3))))
+    fields, unread = {}, []
     for flag in FIELD_FLAGS:
         for v in opts.get(flag) or []:
             if v and "=" in v:
                 k, val = v.split("=", 1)
+                if flag in ("-F", "--field") and val.startswith("@") and len(val) > 1:
+                    text = read_input(val[1:], cwd)
+                    if text is None:
+                        unread.append(val)
+                    val = text if text is not None else val
                 fields[k] = val
-    endpoint = pos[0] if pos else ""
+    for path in opts.get("--input") or []:
+        # The request body from a file is the same write as its fields: a mutation, a reply, a PR comment.
+        text = read_input(path, cwd)
+        try:
+            doc = json.loads(text) if text is not None else None
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            unread.append(f"--input {path}")
+            continue
+        for k, val in doc.items():
+            fields.setdefault(k, val if isinstance(val, str) else json.dumps(val))
+    if guarded and unread:
+        return [f"pr-guard: cannot read {', '.join(unread)} here, so this write to {endpoint} cannot be checked: "
+                "pass the body inline with -f"]
     if endpoint.lstrip("/") == "graphql":
         return check_graphql(fields.get("query", ""), fields, index)
+    if (first(opts, "-X", "--method") or "").upper() == "GET":
+        return []  # fields become query parameters (per_page, page): a listing, never a post
     m = REPLIES.match(endpoint)
     if m:
         owner, repo, number, comment = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
         return check_reply(index, owner, repo, number, comment, fields.get("body"))
+    m = ISSUE_COMMENTS.match(endpoint)
+    if m and fields:
+        return check_pr_comment(index, m.group(1), m.group(2), int(m.group(3)), fields.get("body"))
     m = COMMENTS.match(endpoint)
     if m and fields:
         owner, repo, number = m.group(1), m.group(2), int(m.group(3))
@@ -378,7 +492,46 @@ def check_reply(index, owner, repo, number, comment, body):
             fs = [f for f in findings_of(task_dir, u) if f.get("comment") == comment]
         except release.Refused as e:
             return [f"pr-guard: {e}"]
-        out += reply_problems(task_dir, st, u, fs, body=body if body is not None else "", what="reply")
+        problems = reply_problems(task_dir, st, u, fs, body=body if body is not None else "", what="reply")
+        if not problems and fs:
+            problems = answered_once(task_dir, st, u, fs, body_text(body, None))
+        out += problems
+    return out
+
+
+def check_pr_comment(index, owner, repo, number, body):
+    """A PR (issue) comment on a delivery unit's PR answers a routed review or PR comment finding, with its marker,
+    under a thread reply's rules; and GitHub must not already hold a comment with that marker."""
+    found = by_pr(index, owner, repo, number)
+    if not found:
+        return []
+    text = body_text(body, None) or ""
+    out = []
+    for task_dir, st, u in found:
+        try:
+            fs = [f for f in findings_of(task_dir, u) if f.get("kind") in ("review", "comment")
+                  and marker(st, u, f) in text]
+        except release.Refused as e:
+            return [f"pr-guard: {e}"]
+        if not fs:
+            out.append(f"PR #{number} is a delivery unit's: a PR comment on it answers a routed review or PR comment "
+                       "finding (pr-review-<id>, pr-comment-<id>) and ends with that finding's event marker")
+            continue
+        problems = reply_problems(task_dir, st, u, fs, body=text, what="reply")
+        if not problems:
+            problems = answered_once(task_dir, st, u, fs, text)
+        if not problems:
+            try:
+                comments = gh_hook_json(["api", f"repos/{owner}/{repo}/issues/{number}/comments?per_page=100"])
+            except RuntimeError as e:
+                problems = [f"cannot tell whether PR #{number} already holds this answer ({e}): try again"]
+            else:
+                for f in fs:
+                    hit = next((c for c in comments or [] if marker(st, u, f) in (c.get("body") or "")), None)
+                    if hit:
+                        problems.append(f"{st.get('task_id')}/{u['id']}: {f['id']} is already answered on GitHub "
+                                        f"(comment {hit.get('id')}): record that reply_id in shepherd.json instead")
+        out += problems
     return out
 
 
@@ -412,7 +565,10 @@ def check_graphql(query, fields, index):
         body = gql_arg(query, fields, body_arg) if body_arg else None
         if body_arg and body is None:
             body = ""
-        out += reply_problems(task_dir, st, u, fs, body=body, what="resolution" if body is None else "reply")
+        problems = reply_problems(task_dir, st, u, fs, body=body, what="resolution" if body is None else "reply")
+        if not problems and body is not None:
+            problems = answered_once(task_dir, st, u, fs, body)
+        out += problems
     return out
 
 
@@ -433,7 +589,7 @@ def check(args, cwd, index_fn):
         return check_create(args[i + 1:], cwd, index_fn())
     if words[:1] == ["api"]:
         i = args.index("api")
-        return check_api(args[i + 1:], index_fn())
+        return check_api(args[i + 1:], index_fn(), cwd)
     return []
 
 
@@ -464,7 +620,7 @@ def main():
     for c in cmds:
         for args, where in gh_commands(c, cwd):
             if args is None:
-                if re.search(r"\bpr\s+(create|merge|edit)\b|replies|in_reply_to|resolveReviewThread|"
+                if re.search(r"\bpr\s+(create|merge|edit)\b|replies|in_reply_to|issues/[0-9]+/comments|resolveReviewThread|"
                              r"addPullRequestReviewThreadReply|enablePullRequestAutoMerge|requestReviews", c):
                     problems.append("pr-guard: cannot parse this command, and it writes to a pull request")
                 continue

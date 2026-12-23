@@ -2,13 +2,45 @@
 
 What changed in this implementation and why, newest first. Each entry names what prompted it: a missed pass bar, a failure on real work, or the operator's call. Build steps are the ones in the [README](README.md#status).
 
+## December 23, 2026
+
+- **A requirements document closes on evidence.** Each issue closed on its own and nothing checked the whole. A document now closes only when every issue is finished and every numbered requirement is met by merged work or dropped by the operator. Every close states what it did not check: system verification, production health and production defects.
+- **Changes to the system are on trial.** Improvements were being judged by impression. Every merged unit is now measured, each open change names its question, sample and deciding rule, and no comparison is made before the sample is full.
+
+## December 22, 2026
+
+- **The implementer runs on Opus at high effort and reviews its own diff.** First reviews found 4.2 defects per 1,000 lines, against 2.3 for the Opus and Fable builds of the skills the plugin replaced. On trial.
+- **Fewer repeat full reviews.** Reviews were 69% of unit cost in step 5's fourth attempt. A full review is now repeated at most once per unit, for ten or more fixes over more than 200 lines; any other rework gets a delta review. On trial.
+- **A rebase never gets a full review.** Seven full reviews after rebases had found nothing above medium. The review now carries over, or a delta reads only what the rebase changed. The build gates, CI and the merge queue catch what a new base breaks.
+- **Planning sessions no longer wait for each other.** The lock covered the whole machine for a reason that had gone away; it is now per task.
+- **Opus and Sonnet are pinned to 5.6.** A spike's timebox now asks for agent time and waiting time separately.
+- **The plugin was reviewed in full for the first time.** The review led to fixes in gates, waivers, finding records and limits. It also closed ways around the push, pull request and state guards, which now read what a command does through shells, wrappers and keywords. Logic that had been copied between scripts now has one owner each.
+
+## December 21, 2026
+
+- **A requirements critic.** It numbers the requirements and scenarios from the sources before it sees the issues, then traces them, so an omission shows before planning.
+- **Shadow gates.** A gate on trial runs and logs without blocking, and a report shows each gate's record. The track floor and base drift started this way.
+- **A waiver is an answer, not a command.** The operator used to be asked to run commands in a terminal. They now answer a question and the orchestrator records it.
+- **Roles may contest a judgment gate** with evidence; triage rules, and a grant holds only for that commit.
+- **The test engineer runs in an operating system sandbox** instead of behind a list of allowed command shapes, which kept refusing legitimate commands.
+- **Every fix owed reaches the implementer.** Accepted findings could be lost, and a second review then approved the commit without them. A review now refuses to run while a fix is owed.
+- **A unit is not ready while main has gained a caller of something it removes.** This follows a merge that left main broken.
+- **The first look at a new pull request fits inside one watch**, instead of the watch expiring first.
+
+## December 19, 2026
+
+- **Revision 5.1's unit rules enforced:** blocking findings must be resolved, removals stay in scope, protected machinery needs the operator, and the implementer accepts or contests each finding so that triage rules only on contests.
+- **Small stalls removed.** The critic's round budget counts per plan version, a gate enabled midway waits for the next commit, and a pull request's summary can be rewritten without a build.
+
 ## December 18, 2026
 
+- **The move to Revision 5.1 began:** record versions, leases, recovery from interrupted work, protected machinery, and usage per stage. Cost limits, conditional stages, holdouts and context packs were built and left off.
+- **Step 5's fourth attempt and step 5b were scored, and both missed bars.** See the [README](README.md#status).
 - **Planning converges or escalates.** A plan took ten critic rounds to clear, and most rounds' blockers were in text the previous revision had added. A revision now checks its own new text against the code, the critic re-reviews only what changed and reports every blocker in one pass, and a plan still blocked after three rounds goes to the operator instead of being revised again.
 - **Pull request summaries are written for reviewers.** The old summary restated the plan in detail and told a reviewer little. The implementer now writes why the change exists, its highlights and where to focus, in under 120 words. The loop's own record follows below it.
 - **An approval keeps the ready label.** An approval that carried a comment was treated as feedback to act on, which removed the `waiting-to-queue` label from a ready pull request.
 - **Switchover (build step 8).** The previous code-intelligence tool was removed from daily sessions; codebase-memory-mcp is the code index everywhere.
-- **Build step 5 delivered.** Its fourth attempt, a five-unit task, merged all five pull requests and closed. It is not yet scored against the step's pass bar.
+- **Build step 5 delivered.** Its fourth attempt, a five-unit task, merged all five pull requests and closed.
 
 ## December 17, 2026
 

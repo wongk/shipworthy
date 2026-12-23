@@ -31,4 +31,4 @@ outside systems. Components and boundaries, not tables, fields or functions.>
 
 ## Risks and spikes
 
-- **S-1** <spike>: settles <Q-n>; <what to measure>; <days>
+- **S-1** <spike>: settles <Q-n>; <what to measure>; <agent time to run it, plus any wait on people, data or a rollout>

@@ -1,0 +1,7 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "round": 1,
+  "review_commit": "<review.json commit>",
+  "items": [{"finding": "F-1", "ruling": "<withdrawn|upheld>", "reason": "<withdrawn: what the push-back showed; upheld: why the finding stands despite it>"}]
+}

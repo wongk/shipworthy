@@ -4,12 +4,15 @@
   "round": 1,
   "commit": "<HEAD the review read>",
   "base": "<unit base>",
-  "patch_id": "<git diff base...commit | git patch-id --stable>",
+  "patch_hash": "<python3 <plugin_root>/scripts/patches.py hash --base <base>: sha256 of the verbatim diff>",
   "cr_dir": "<the code-review run directory>",
   "verdict": "<approve|changes_requested>",
   "mode": "<full|delta|acceptance>",
   "prior_commit": "<delta: the commit the archived full review covered; acceptance: HEAD, the commit it re-checks; full: null>",
-  "criteria": [{"id": "AC-1", "claim": "<met|not_met|not_applicable>", "evidence": "<what the reviewer checked>"}],
+  "prior_base": "<delta after a rebase: prior_base from the task message; otherwise leave this key out>",
+  "depends_on": ["<repo-relative file the change relies on that it neither touches nor imports by a relative path>"],
+  "criteria": [{"id": "AC-1", "claim": "<met|not_met|not_applicable>", "evidence": "<what the reviewer checked>", "drops_requirement": false}],
   "assumptions": [{"id": "A-1", "claim": "<holds|false|unproven>", "evidence": "<the code or output that settles it>"}],
-  "findings": [{"id": "F-1", "severity": "<blocking|high|medium|low>", "file": "<path>", "line": 0, "text": "<defect and its consequence>", "source": "<code-review finding id | acceptance | reviewer>"}]
+  "findings": [{"id": "F-1", "severity": "<blocking|high|medium|low>", "file": "<path>", "line": 0, "text": "<defect and its consequence>", "source": "<code-review finding id | acceptance | reviewer>"}],
+  "resolutions": [{"finding": "<r<n>:F-<k>: a blocking finding of the previous round routed to fix>", "resolved": true, "evidence": "<the code or test at HEAD that shows it resolved>"}]
 }

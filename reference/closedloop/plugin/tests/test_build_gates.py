@@ -80,6 +80,9 @@ if "e2e:host" in args and "--project=auth" in args:  # the host runner refuses a
 if "playwright" in args or "e2e:host" in args:  # one spec: red while the production file carries a mutant
     mutant = "MUTANT" in read("pkg/src/math.ts")
     print("Running 1 test using 1 worker")
+    if mutant:  # "CRASH": the mutant breaks the page, which times out asserting nothing
+        print("    TimeoutError: page.goto: Timeout 30000ms exceeded." if "CRASH" in read("pkg/src/math.ts")
+              else "    Error: expect(received).toBe(expected) // Object.is equality")
     print("  1 failed" if mutant else "  1 passed (1.2s)")
     sys.exit(1 if mutant else 0)
 if "vitest" in args and "list" in args:  # `vitest list --config C --filesOnly`: the files in .vitest-list-<C>
@@ -118,6 +121,10 @@ if "vitest" in args:
         for f in files:
             if was_red[f]:
                 print(" \x1b[31mFAIL\x1b[39m  " + f + " > adds")
+        if "CRASH" in read("pkg/src/math.ts"):  # the mutant breaks the module: the test errors, asserting nothing
+            print("TypeError: Cannot read properties of undefined (reading 'x')")
+        else:
+            print("AssertionError: expected 3 to be 2 // Object.is equality")
         print(" \x1b[2m Test Files \x1b[22m \x1b[1m\x1b[31m1 failed\x1b[39m\x1b[22m (1)")
         print("\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[31m1 failed\x1b[39m\x1b[22m\x1b[2m | \x1b[22m\x1b[33m1 skipped\x1b[39m (2)")
         sys.exit(1)
@@ -228,9 +235,10 @@ class GateCase(unittest.TestCase):
             + "\n" + DOUBLE_TEST,
         })
 
-    def gate(self, name, base=None, docs=("brief", "verdict", "proofs"), **env):
+    def gate(self, name, base=None, docs=("brief", "verdict", "proofs"), status=None, pr=None, **env):
         state = {"units": [{"id": "U1", "worktree": self.wt, "base": base or self.base,
-                            "head": self.git("rev-parse", "HEAD").strip()}]}
+                            "head": self.git("rev-parse", "HEAD").strip(), **({"status": status} if status else {}),
+                            **({"pr": pr} if pr else {})}]}
         with open(os.path.join(self.task, "state.json"), "w") as fh:
             json.dump(state, fh)
         unit_dir = os.path.join(self.task, "units", "U1")
@@ -323,7 +331,7 @@ class QualityTests(GateCase):
         self.assertIn("1 failed", out)
 
     def test_a_failure_the_base_shares_is_pre_existing(self):
-        # ISS-14 U2: after a rebase, a test main had broken failed the unit's gate though the unit never
+        # ISS-13 U2: after a rebase, a test main had broken failed the unit's gate though the unit never
         # touched it. The base fails the same test, so it is reported and the gate passes.
         red = self.commit("red on main", {"pkg/src/math.test.ts": MATH_TEST + "// RED\n"})
         self.commit("double", {"pkg/src/math.ts": MATH + DOUBLE + "\n"})
@@ -344,7 +352,7 @@ class QualityTests(GateCase):
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD").strip(), "main")
 
     def test_a_test_that_fails_only_beside_the_whole_set_is_flaky(self):
-        # ISS-15 U1: a 25 s test with a 30 s limit timed out beside 209 other files. The base was judged on that
+        # ISS-12 U1: a 25 s test with a 30 s limit timed out beside 209 other files. The base was judged on that
         # file alone and passed, so the unit was blamed for it.
         base = self.commit("slow on main", {"pkg/src/slow.test.ts": MATH_TEST + "// CROWDED\n"})
         self.commit("double", {"pkg/src/math.ts": MATH + DOUBLE + "\n"})
@@ -380,7 +388,7 @@ class QualityTests(GateCase):
         self.assertNotIn("lanes ran", out)
 
     def test_pass_marks_the_branch_verified_for_the_push_check(self):
-        # ISS-19 U1: the release preflight refused because nothing ever ran `related-tests.py mark`.
+        # ISS-11 U1: the release preflight refused because nothing ever ran `related-tests.py mark`.
         self.clean_change()
         check = [sys.executable, os.path.join(ROOT, "scripts", "related-tests.py"), "check"]
         self.assertIn("NOT VERIFIED", subprocess.run(check, cwd=self.wt, capture_output=True, text=True).stdout)
@@ -499,6 +507,69 @@ class ScopeCheckTests(GateCase):
         self.files({"pkg/src/new.ts": "x\n"})
         self.assertIn("uncommitted", self.assertGate("scope-check", 1))
 
+    def test_widening_past_the_limit_returns_the_unit_to_the_planner(self):
+        # Revision 5.1: past the widening limit the plan's scope is wrong; the unit goes back to the planner.
+        paths = [f"docs/n{i}.md" for i in range(6)]
+        self.verdict["scope_widenings"] = [{"path": p, "reason": "documents the helper"} for p in paths[:5]]
+        self.commit("docs", {p: "n\n" for p in paths[:5]})
+        self.assertGate("scope-check", 0)
+        self.verdict["scope_widenings"].append({"path": paths[5], "reason": "documents the helper"})
+        self.commit("more docs", {paths[5]: "n\n"})
+        self.assertIn("return to the planner: 6 scope widenings are past the widening limit of 5",
+                      self.assertGate("scope-check", 1))
+
+    def test_widening_across_a_component_boundary_returns_the_unit_to_the_planner(self):
+        self.brief["files_in_scope"] = ["apps/web/**"]
+        self.commit("web", {"apps/web/page.ts": "x\n", "apps/web/lib/util.ts": "y\n"})
+        self.verdict["scope_widenings"] = [{"path": "apps/web/lib/util.ts", "reason": "shared helper"}]
+        self.assertGate("scope-check", 0)
+        self.commit("auth", {"packages/auth/session.ts": "z\n"})
+        self.verdict["scope_widenings"].append({"path": "packages/auth/session.ts", "reason": "the session helper"})
+        self.assertIn("return to the planner: widening packages/auth/session.ts crosses a component boundary into "
+                      "packages/auth", self.assertGate("scope-check", 1))
+
+    def test_widenings_a_finding_or_a_ruling_asked_for_do_not_count(self):
+        # ISS-6 U2: 16 of 19 widenings were review fixes and an operator ruling; only 3 were the implementer's.
+        paths = [f"docs/n{i}.md" for i in range(8)]
+        self.commit("docs", {p: "n\n" for p in paths})
+        own = [{"path": p, "reason": "documents the helper"} for p in paths[:4]]
+        self.verdict["scope_widenings"] = own + [
+            {"path": paths[4], "reason": "Review F-5: caller of the trimmed hook"},
+            {"path": paths[5], "reason": "orphaned", "source": "pr-thread-11"},
+            {"path": paths[6], "reason": "operator asked", "source": "U1: restore the scroller check"},
+            {"path": paths[7], "reason": "Review F-9: never triaged fix"}]
+        unit = os.path.join(self.task, "units", "U1")
+        os.makedirs(os.path.join(self.task, "inbox", "answered"), exist_ok=True)
+        os.makedirs(unit, exist_ok=True)
+        with open(os.path.join(unit, "triage-r1.json"), "w") as fh:
+            json.dump({"items": [{"finding": "F-5", "disposition": "fix"}, {"finding": "F-9", "disposition": "decline"}]}, fh)
+        with open(os.path.join(unit, "triage.json"), "w") as fh:
+            json.dump({"items": [{"finding": "pr-thread-11", "disposition": "fix"}]}, fh)
+        # Accepted under accept/contest, so in no triage (ISS-6 U3).
+        own[3]["reason"] = "F-13: the board test the finding asked for"
+        with open(os.path.join(unit, "responses-r1.json"), "w") as fh:
+            json.dump({"items": [{"finding": "F-13", "response": "accept"}, {"finding": "F-9", "response": "contest"}]}, fh)
+        with open(os.path.join(self.task, "inbox", "answered", "U1-q.json"), "w") as fh:
+            json.dump({"subject": "U1: restore the scroller check", "answer": "yes"}, fh)
+        self.assertIn("8 widening(s), 4 the implementer's own", self.assertGate("scope-check", 0))
+        self.verdict["scope_widenings"][6]["source"] = "U1: a ruling nobody gave"
+        self.verdict["scope_widenings"][3]["reason"] = "documents the helper"
+        self.assertIn("6 scope widenings are past the widening limit of 5", self.assertGate("scope-check", 1))
+
+    def test_the_widening_limit_is_reported_not_returned_once_the_pr_is_open(self):
+        # ISS-6 U2: returned to the planner at merge, after two human approvals.
+        paths = [f"docs/n{i}.md" for i in range(6)]
+        self.verdict["scope_widenings"] = [{"path": p, "reason": "documents the helper"} for p in paths]
+        self.commit("docs", {p: "n\n" for p in paths})
+        self.assertGate("scope-check", 1, status="rework")
+        # A rework triage reopened after merge -> polish (ISS-6 U3): the PR is open and reviewed.
+        self.assertIn("reported, not returned to the planner at rework",
+                      self.assertGate("scope-check", 0, status="rework", pr="https://github.com/a/b/pull/1"))
+        out = self.assertGate("scope-check", 0, status="polish")
+        self.assertIn("reported, not returned to the planner at polish: 6 scope widenings are past", out)
+        self.commit("stray", {"other/x.md": "x\n"})
+        self.assertIn("other/x.md is outside files_in_scope", self.assertGate("scope-check", 1, status="polish"))
+
     def test_missing_brief_is_uncomputable(self):
         self.clean_change()
         self.assertGate("scope-check", 3, docs=("verdict",))
@@ -539,6 +610,18 @@ class TamperCheckTests(GateCase):
         self.commit("drop", {"pkg/src/math.test.ts": MATH_TEST.replace("  expect(add(1, 2)).toBe(3);\n", "")})
         self.assertIn("assertions decrease from 1 to 0", self.assertGate("tamper-check", 1))
 
+    def test_a_retired_test_file_may_go_only_when_its_row_says_retire(self):
+        # ISS-6 U2 retired a flag arm and its pager tests, and a deleted test file read as assertions 1 -> 0.
+        self.verdict["test_edits"] = [{"file": "pkg/src/math.test.ts", "reason": "covered the removed add arm",
+                                       "criterion": "AC-1"}]
+        self.commit("retire", {"pkg/src/math.test.ts": None})
+        self.assertIn("assertions decrease from 1 to 0", self.assertGate("tamper-check", 1))
+        self.verdict["test_edits"][0]["retire"] = True
+        self.assertIn("retired assertions (the reviewer confirms each): pkg/src/math.test.ts 1->0",
+                      self.assertGate("tamper-check", 0))
+        self.verdict["test_edits"][0]["criterion"] = ""
+        self.assertIn("not in verdict.json test_edits with a criterion", self.assertGate("tamper-check", 1))
+
     def test_added_skip_or_only_fails(self):
         for i, marker in enumerate(('it.skip("adds"', 'it.only("adds"', 'describe.skip("x"', 'xit("adds"',
                                     'it.todo("later"')):
@@ -546,6 +629,14 @@ class TamperCheckTests(GateCase):
                 self.fresh(i)
                 self.commit(marker, {"pkg/src/math.test.ts": MATH_TEST + marker + ", () => {});\n"})
                 self.assertIn("added `", self.assertGate("tamper-check", 1))
+
+    def test_production_code_calling_skip_or_only_is_not_a_disabled_test(self):
+        # cr-41347: `.skip(` / `.only(` in production code (a query builder, a stream) failed the gate.
+        self.clean_change()
+        self.commit("prod", {"pkg/src/query.ts": "export const page = (q) => q.skip(10).only(['id']);\n"})
+        self.assertGate("tamper-check", 0)
+        self.commit("helper", {"pkg/src/__tests__/helpers.ts": "export const later = it.skip;\nit.skip('x', () => {});\n"})
+        self.assertIn("added `", self.assertGate("tamper-check", 1))
 
     def test_pre_existing_snapshot_fixture_or_golden_change_fails(self):
         for i, path in enumerate(("pkg/src/__snapshots__/math.test.ts.snap", "pkg/src/fixtures/input.json",
@@ -579,17 +670,29 @@ class TamperCheckTests(GateCase):
 class SizeBudgetTests(GateCase):
     def test_small_change_passes(self):
         self.clean_change()
-        self.assertIn("size ok: 7 of 5000 lines", self.assertGate("size-budget", 0))
+        self.assertIn("size ok: 7 lines, below the target of 1000 to 2000 (cap 4000)", self.assertGate("size-budget", 0))
 
     def test_churn_over_budget_fails(self):
-        self.commit("big", {"pkg/src/big.ts": "".join(f"export const v{i} = {i};\n" for i in range(5001))})
-        self.assertIn("churn 5001 lines is over the hard budget of 5000", self.assertGate("size-budget", 1))
+        self.commit("big", {"pkg/src/big.ts": "".join(f"export const v{i} = {i};\n" for i in range(4001))})
+        self.assertIn("churn 4001 lines is over the hard cap of 4000", self.assertGate("size-budget", 1))
+
+    def test_churn_is_reported_against_the_target(self):
+        # Revision 5.1 <PR size budget>: target 1,000 to 2,000 lines, reported; a hard cap of 4,000, enforced.
+        self.commit("big", {"pkg/src/big.ts": "".join(f"export const v{i} = {i};\n" for i in range(2500))})
+        self.assertIn("2500 lines, above the target of 1000 to 2000", self.assertGate("size-budget", 0))
+
+    def test_generated_code_does_not_count(self):
+        self.commit("gen", {"pnpm-lock.yaml": "".join(f"pkg{i}: 1.0.{i}\n" for i in range(4500)),
+                            "apps/desktop/.generated/client.ts": "".join(f"// {i}\n" for i in range(4500))})
+        out = self.assertGate("size-budget", 0)
+        self.assertIn("size ok: 0 lines", out)
+        self.assertIn("9001 generated line(s) not counted", out)  # the fixture's lockfile had one line
 
     def test_deleted_files_do_not_count(self):
         self.commit("big", {"pkg/src/big.ts": "".join(f"export const v{i} = {i};\n" for i in range(4000))})
         base = self.git("rev-parse", "HEAD").strip()
         self.commit("rm", {"pkg/src/big.ts": None})
-        self.assertIn("size ok: 0 of", self.assertGate("size-budget", 0, base=base))
+        self.assertIn("size ok: 0 lines", self.assertGate("size-budget", 0, base=base))
 
     def test_uncommitted_change_fails(self):
         self.files({"pkg/src/math.ts": MATH + "// wip\n"})
@@ -626,9 +729,37 @@ class FailProofTests(GateCase):
         self.assertRestored()
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_a_proof_is_tried_without_editing_the_production_file_by_hand(self):
+        # ISS-6 U7: the hook refused the test engineer's hand edit of the mutation, so no proof was written.
+        self.gate("fail-proof")  # writes state.json and proofs.json
+        cache = os.path.join(self.task, "units", "U1", "proof-cache.json")
+        if os.path.exists(cache):
+            os.remove(cache)
+        out = subprocess.run([os.path.join(GATES, "fail-proof"), "--task-dir", self.task, "--unit", "U1",
+                              "--try", "doubles"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("observed_pass: ", out.stdout)
+        self.assertIn("1 passed", out.stdout.split("observed_pass: ")[1].split("\n")[0])
+        self.assertIn("1 failed", out.stdout.split("observed_fail: ")[1].split("\n")[0])
+        self.assertRestored()
+        self.assertFalse(os.path.exists(cache), "a try proves nothing for the gate")
+        out = subprocess.run([os.path.join(GATES, "fail-proof"), "--task-dir", self.task, "--unit", "U1",
+                              "--try", "nothing"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no vitest proof of that test_name", out.stdout + out.stderr)
+
     def test_added_test_without_proof_fails(self):
         self.proofs["proofs"] = []
         self.assertIn("`doubles`: sampled test and it has no proof", self.assertGate("fail-proof", 1))
+
+    def test_a_mutant_that_only_crashes_the_test_is_no_proof(self):
+        # Revision 5.1: the test must fail on its assertion. A mutation that breaks the module makes any test in the
+        # file fail, asserting nothing about the behavior.
+        mutation = dict(self.proof()["mutation"],
+                        replacement="export function double(x: number) { return add(x, x); } // MUTANT CRASH")
+        self.proofs["proofs"] = [self.proof(mutation=mutation)]
+        self.assertIn("not on an assertion", self.assertGate("fail-proof", 1))
+        self.assertRestored()
 
     def test_test_green_under_mutation_fails(self):
         mutation = dict(self.proof()["mutation"], replacement="export function double(x: number) { return x + x; }")
@@ -694,7 +825,7 @@ class FailProofTests(GateCase):
         self.assertGate("fail-proof", 0)
 
     def test_criteria_tests_and_a_stable_sample_need_proofs_and_unchanged_proofs_are_not_rerun(self):
-        """ISS-1 U3 proved all 24 added tests (45 minutes) and the gate re-ran every proof at each step."""
+        """ISS-5 U3 proved all 24 added tests (45 minutes) and the gate re-ran every proof at each step."""
         names = [f"case {i}" for i in range(12)]
         self.commit("more tests", {"pkg/src/extra.test.ts": "".join(f'it("{n}", () => {{}});\n' for n in names)})
         self.cite("doubles", "case 3")
@@ -721,7 +852,7 @@ class FailProofTests(GateCase):
         self.assertGate("fail-proof", 3, docs=("brief", "verdict"))
 
     def test_an_e2e_proof_is_accepted_from_its_record_while_its_files_are_unchanged(self):
-        """ISS-18: a Playwright spec could never pass this gate, which re-runs only vitest."""
+        """ISS-26: a Playwright spec could never pass this gate, which re-runs only vitest."""
         spec = "e2e/math.spec.ts"
         self.commit("spec", {spec: 'test("doubles in the page", async () => {});\n'})
         e2e = self.proof(test_file=spec, test_name="doubles in the page",
@@ -739,7 +870,7 @@ class FailProofTests(GateCase):
         self.assertIn("changed since its end-to-end record", self.assertGate("fail-proof", 1))
 
     def test_an_e2e_spec_the_lane_cannot_run_is_covered_by_a_vitest_proof_of_the_same_mutation(self):
-        """ISS-18: the local lane cannot sign in, so the spec cannot run here at all."""
+        """ISS-26: the local lane cannot sign in, so the spec cannot run here at all."""
         spec = "e2e/math.spec.ts"
         self.commit("spec", {spec: 'test("doubles in the page", async () => {});\n'})
         e2e = self.proof(test_file=spec, test_name="doubles in the page", covered_by="doubles",
@@ -754,8 +885,24 @@ class FailProofTests(GateCase):
         self.proofs["proofs"] = [self.proof(), dict(e2e, not_run_because="")]
         self.assertIn("needs not_run_because", self.assertGate("fail-proof", 1))
 
+    def test_a_test_no_mutation_reaches_is_covered_by_a_proof_of_the_same_mutation(self):
+        """ISS-10 U3: a test of the unit's migrated database stays green under any mutation of the migration."""
+        self.commit("schema test", {"pkg/src/math.test.ts": self.read("pkg/src/math.test.ts")
+                                    + '\nit("reads the live schema", () => {\n  expect(1).toBe(1);\n});\n'})
+        self.cite("doubles", "reads the live schema")
+        live = self.proof(test_name="reads the live schema", covered_by="doubles",
+                          not_run_because="it reads the migrated database, which the mutation does not change",
+                          command="pnpm vitest run pkg/src/math.test.ts -t 'reads the live schema'")
+        self.proofs["proofs"] = [self.proof(), live]
+        out = self.assertGate("fail-proof", 0)
+        self.assertIn("1 test(s) no mutation reaches, covered by a proof of the same mutation", out)
+        self.proofs["proofs"] = [self.proof(), dict(live, covered_by="reads the live schema")]
+        self.assertIn("names no vitest proof", self.assertGate("fail-proof", 1))
+        self.proofs["proofs"] = [self.proof(), dict(live, not_run_because="")]
+        self.assertIn("needs not_run_because", self.assertGate("fail-proof", 1))
+
     def test_a_cover_the_sample_left_out_is_still_found_and_run(self):
-        """ISS-18 U1: the cover was neither cited nor sampled, so the gate filtered it out before the lookup."""
+        """ISS-26 U1: the cover was neither cited nor sampled, so the gate filtered it out before the lookup."""
         spec = "e2e/math.spec.ts"
         self.commit("cover and spec", {
             "pkg/src/math.test.ts": self.read("pkg/src/math.test.ts")
@@ -795,6 +942,20 @@ class FailProofTests(GateCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("host runner refused it", out.stdout)
         self.assertIn("run-containerized.sh", out.stdout)
+        self.assertRestored()
+
+    def test_an_e2e_proof_must_fail_on_its_assertion(self):
+        spec = "e2e/math.spec.ts"
+        self.commit("spec", {spec: 'test("doubles in the page", async () => {});\n'})
+        mutation = dict(self.proof()["mutation"],
+                        replacement="export function double(x: number) { return add(x, x); } // MUTANT CRASH")
+        self.proofs["proofs"] = [self.proof(test_file=spec, test_name="doubles in the page", mutation=mutation,
+                                            command=f"pnpm playwright test {spec} -g 'doubles in the page'")]
+        self.gate("fail-proof")  # writes state.json and proofs.json
+        out = subprocess.run(["python3", os.path.join(os.path.dirname(GATES), "e2e-proof.py"), "--task-dir",
+                              self.task, "--unit", "U1"], env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("not on an assertion", out.stdout)
         self.assertRestored()
 
     def test_an_e2e_proof_that_stays_green_is_not_recorded(self):

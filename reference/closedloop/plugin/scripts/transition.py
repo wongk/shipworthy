@@ -9,13 +9,13 @@ fails the transition. Results are bound to the unit's HEAD commit.
 Unit lifecycle:
   planned -> build -> hygiene -> review -> triage -> merge -> merged -> reconciled
   triage -> rework -> review           a fix item of medium or higher severity, or changes_requested with
-                                       any fix; counts against REWORK_LIMIT
+                                       any fix; counts against budgets.rework_rounds
   triage -> polish -> merge            the review approves and every fix item is low: the implementer
                                        applies them in one commit, which build, hygiene and a delta review
-                                       (of the interdiff only) must pass; does not count against REWORK_LIMIT
+                                       (of the interdiff only) must pass; does not count against the rework rounds
   polish -> triage                     the delta review of the polish commit has findings
   triage -> polish -> merge            again, when that delta review approves and its fix items are all low; at
-                                       most POLISH_LIMIT polishes per review cycle, then rework
+                                       most routing.POLISH_LIMIT polishes per review cycle, then rework
   merge -> polish                      HEAD moved past the reviewed commit (fixes for PR review threads):
                                        they are gated as a polish, then the unit returns to merge
   merge -> polish (rebased)            `rebased`, not `advance`: the branch was rebased onto its moved base; the
@@ -23,7 +23,7 @@ Unit lifecycle:
   triage -> merge                      the review approves and triage marks nothing fix
   merge -> merged                      refused while review.json requests changes, unless the human waives
                                        review-verdict (after adding a follow-up unit for its findings)
-Where a triaged review may go is decided from review.json and triage.json (triage_routes, polish_routes).
+Where a triaged review may go is decided from review.json and triage.json (routing.py).
 
 Usage:
   transition.py init     <task_dir> --task-id ID --track T --repo-root R [--source SLUG ...]
@@ -42,12 +42,29 @@ Usage:
   transition.py advance  <task_dir> --unit U --to STATUS
   transition.py rebased  <task_dir> --unit U             (after unit-run.py rebase: merge -> polish, new base)
   transition.py recheck  <task_dir> --unit U             (at merge: rerun the gates recorded before the last commit)
-  transition.py waive    <task_dir> --gate G [--unit U] --reason R   (human only: needs a terminal)
+  transition.py human-merged <task_dir> --unit U --reason R   (the human merged the PR before the loop's merge
+                         route reached it; facts from gh and git, merge-verify waived at that head)
+  transition.py waive    <task_dir> --gate G [--unit U] --by WHO --reason R   (the human's answer; never a role)
+  transition.py set-track <task_dir> --track T          (raise only: a track-floor failure, or judgment)
   transition.py show     <task_dir>
+  transition.py lease    <record_dir> --holder H [--seconds N]   take or renew the time-limited lease on a task
+                                                     (state.json) or workstream (workstream.json) record
+  transition.py release  <record_dir> --holder H      give the lease back
+  transition.py recover  <task_dir>                   finish an intent a stopped session left in in_flight
+  transition.py migrate  [<record_dir> ...] [--root DIR] [--dry-run]
+                                                     backfill version 1, lease and in_flight null on open task and
+                                                     workstream records written before those fields existed
+
+Concurrency (records.py, spec State model): every write bumps the record's `version`; a command given
+--expect-version N is refused when the record has moved past N. While a live lease is held, only its holder
+(--holder, or $DELIVERY_LEASE_HOLDER) may write; `waive` is the human's and ignores leases. An advance records its
+intent in `in_flight` together with the move, updates the tracker, then clears it; the next write that finds an
+intent left behind finishes it first. `advance --event ID` is applied once: the same ID again is answered, not
+applied. Gates run only from the plugin: a DELIVERY_GATES_DIR or DELIVERY_GATES_CONFIG inside the task's repository
+or a unit worktree is refused, so a change cannot be judged by its own copy of a gate.
 """
 import argparse
 import datetime
-import fcntl
 import json
 import os
 import re
@@ -57,15 +74,29 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from schemas import TRACKS, UNIT_STATUSES, validate  # noqa: E402
+import branch_facts as facts  # noqa: E402
+import clearance  # noqa: E402
+import records as rc  # noqa: E402
+import reconcile  # noqa: E402
+import routing  # noqa: E402
+import support  # noqa: E402
+from support import read_json_or_none as read_json_if, same_sha  # noqa: E402
+import stacking  # noqa: E402
+from schemas import TRACKS, UNIT_STATUSES, UNIT_TERMINAL, validate  # noqa: E402
+import veto_screens  # noqa: E402
+# The ClosedLoop issue sync is tracker.py's; re-exported for callers that reach it here.
+from tracker import ISSUE_ORDER, UNIT_IN_REVIEW, issue_status_for, sync_issue_status  # noqa: E402,F401
 
 PLUGIN = os.path.dirname(HERE)
 GATES_DIR = os.environ.get("DELIVERY_GATES_DIR", os.path.join(HERE, "gates"))
-GATES_CONFIG = os.environ.get("DELIVERY_GATES_CONFIG", os.path.join(PLUGIN, "config", "gates.json"))
+GATES_CONFIG = support.gates_path()
 GATE_TIMEOUT = 600
+MEASURE_TIMEOUT = 300  # every unmeasured merged unit, one GitHub read each
+# Defaults for params.json budgets.rework_rounds and budgets.max_units_in_review when it does not set them.
 REWORK_LIMIT = 2
+MAX_UNITS_IN_REVIEW = 3
+IN_REVIEW = ("build", "hygiene", "review", "triage", "rework", "polish", "merge")
 REWORK_GRANT = "rework-limit"  # the waiver kind `allow-rework` records: one more round, on the human's yes
-POLISH_LIMIT = 2
 
 STAGE_NEXT = {
     "intake": {"fix": ["units", "plan"], "change": ["requirements"], "capability": ["requirements"],
@@ -79,7 +110,7 @@ STAGE_NEXT = {
 }
 UNIT_NEXT = {
     "planned": ["build"],
-    "build": ["hygiene"],
+    "build": ["hygiene", "review"],  # review: only when the hygiene trigger is absent (no test or comment change)
     "hygiene": ["review"],
     "review": ["triage"],
     "triage": ["rework", "polish", "merge"],
@@ -88,11 +119,14 @@ UNIT_NEXT = {
     "merge": ["merged", "polish"],
     "merged": ["reconciled"],
 }
-TERMINAL = ("reconciled", "abandoned", "superseded")
+TERMINAL = UNIT_TERMINAL
 NO_GATE = ("parked", "abandoned", "superseded")
 # title: the PR title's description; the orchestrator shortens a plan heading that does not fit repo.pr.title_max
-# (ISS-1 U1: the release engineer shortened it twice into its opposite, "Stop unversioned ... storage").
+# (ISS-5 U1: the release engineer shortened it twice into its opposite, "Stop unversioned ... storage").
 SETTABLE = ("branch", "worktree", "pr", "base", "merge_commit", "churn", "stacked_on", "title")
+# What a role session may set: the release engineer records the PR it opened and the churn its preflight measured.
+# The rest are the orchestrator's and unit-run.py's: a role resetting `base` to HEAD would empty every gate's diff.
+ROLE_SETTABLE = ("pr", "churn")
 # Not a gate script: the waiver name for leaving merge under a review that requests changes.
 REVIEW_VERDICT = "review-verdict"
 
@@ -101,12 +135,10 @@ class Refused(Exception):
     pass
 
 
-def read_json_if(path):
-    try:
-        with open(path) as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
+def budget(key, default):
+    """params.json budgets.<key> ($DELIVERY_PARAMS, else config/params.json), or default when it is not set."""
+    value = (support.params().get("budgets") or {}).get(key)
+    return default if value is None else value
 
 
 def now():
@@ -117,20 +149,11 @@ def state_path(task_dir):
     return os.path.join(task_dir, "state.json")
 
 
-class Locked:
+class Locked(support.FileLock):
     """Exclusive lock on the task dir for the read-modify-write of state.json."""
 
     def __init__(self, task_dir):
-        self.path = os.path.join(task_dir, "state.lock")
-
-    def __enter__(self):
-        self.fh = open(self.path, "w")
-        fcntl.flock(self.fh, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *exc):
-        fcntl.flock(self.fh, fcntl.LOCK_UN)
-        self.fh.close()
+        super().__init__(os.path.join(task_dir, "state.lock"))
 
 
 def load(task_dir):
@@ -142,7 +165,9 @@ def load(task_dir):
     return state
 
 
-def save(task_dir, state):
+def save(task_dir, state, bump=True):
+    if bump:
+        rc.bump(state)
     errors, drift = validate("state", state)
     if errors or drift:
         raise Refused("refusing to write an invalid state:\n  " + "\n  ".join(errors + drift))
@@ -151,6 +176,43 @@ def save(task_dir, state):
         json.dump(state, fh, indent=2)
         fh.write("\n")
     os.replace(tmp, state_path(task_dir))
+
+
+def open_for_write(a, decision=False, lease=True):
+    """The task record, for a write: migrated, not leased to another holder, computed from its current version when
+    the caller names it (always, for a decision, once params state.require_expected_version is set), and with any
+    intent a stopped session left behind finished first."""
+    state = load(a.task_dir)
+    who = rc.holder(getattr(a, "holder", None))
+    try:
+        rc.require_migrated(state, a.task_dir, "state.json")
+        if lease:
+            rc.check_lease(state, who)
+        expected = getattr(a, "expect_version", None)
+        if decision and expected is None and rc.require_expected_version():
+            raise rc.Conflict("--expect-version is required (params state.require_expected_version): read the "
+                              "record with `transition.py show` and pass the version it prints")
+        rc.check_version(state, expected)
+    except rc.Conflict as e:
+        raise Refused(str(e))
+    if state.get("in_flight"):
+        recover_in_flight(a.task_dir, state)
+    rc.renew(state, who)
+    return state
+
+
+def recover_in_flight(task_dir, state):
+    """Finish the intent a stopped session left in in_flight (under the lock). An advance writes its move and its
+    intent together, so finishing it is only its tracker update, which is idempotent: forward only, from the
+    status the tracker holds now."""
+    inf = state["in_flight"]
+    if inf["transition"] != "advance":
+        raise Refused(f"in_flight {inf['transition']} ({inf['event']}, since {inf['started_at']}) was left behind and "
+                      "transition.py cannot finish it: ask the human")
+    sync_issue_status(state)
+    rc.clear(state, inf["event"])
+    save(task_dir, state)
+    print(f"RECOVERED {inf['event']}: the {inf['transition']} was recorded; its tracker update is finished")
 
 
 def unit_of(state, uid):
@@ -179,14 +241,31 @@ def builtin(name, task_dir, state, unit):
     return None
 
 
+def conditional():
+    """{gate: trigger} of the conditional gates, or {} while gates.json conditional.on is false."""
+    with open(GATES_CONFIG) as fh:
+        cond = json.load(fh).get("conditional") or {}
+    return {k: v for k, v in cond.items() if not k.startswith("_") and k != "on"} if cond.get("on") else {}
+
+
 def run_gate(name, task_dir, state, unit):
     """Return (result, detail) for one gate."""
-    for w in state["waivers"]:
-        if w["gate"] == name and w["unit"] == (unit["id"] if unit else None):
-            return "waived", f"waived by {w['by']}: {w['reason']}"
+    w = clearance.waiver_for(state, name, unit["id"] if unit else None, head_of(unit))
+    if w:
+        return "waived", f"waived by {w['by']}: {w['reason']}"
     b = builtin(name, task_dir, state, unit)
     if b:
         return b
+    trigger = conditional().get(name)
+    if trigger and unit:
+        # A conditional gate runs only when its stage's trigger fires; the skip is recorded with its reason.
+        import triggers
+        try:
+            on, why = triggers.fired(trigger, task_dir, unit["id"])
+        except triggers.Uncomputable as e:
+            return "uncomputable", f"trigger {trigger}: {e}"
+        if not on:
+            return "skipped", f"trigger {trigger} absent: {'; '.join(why)[:400]}"
     exe = next((p for p in (os.path.join(GATES_DIR, name + ext) for ext in ("", ".py", ".sh"))
                 if os.path.isfile(p) and os.access(p, os.X_OK)), None)
     if not exe:
@@ -214,26 +293,52 @@ def run_gate(name, task_dir, state, unit):
 COMMIT_ONLY = {"quality"}
 
 
+def trusted_gates(state):
+    """Refused when the gates or their config would come from the change under test: the task's repository or a
+    unit worktree (a gate script a unit edits never judges that unit)."""
+    roots = [u["worktree"] for u in state.get("units", []) if u.get("worktree")]
+    repo = state.get("repo_root")
+    if repo and os.path.isdir(os.path.join(repo, ".git")):
+        roots.append(repo)
+    roots.append(os.path.expanduser("~/.cache/delivery/worktrees"))
+    for what, path in (("DELIVERY_GATES_DIR", GATES_DIR), ("DELIVERY_GATES_CONFIG", GATES_CONFIG)):
+        real = os.path.realpath(path)
+        for root in roots:
+            r = os.path.realpath(root)
+            if real == r or real.startswith(r + os.sep):
+                raise Refused(f"{what} {path} is inside {root}: gates run only from the plugin, never from the "
+                              "change under test")
+
+
 def run_gates(names, task_dir, state, unit):
     """Run each enforced gate; return ({name: gate_record}, failures, not_enforced)."""
+    trusted_gates(state)
     with open(GATES_CONFIG) as fh:
-        enabled = json.load(fh)["enabled"]
+        cfg = json.load(fh)
+    enabled, shadow = cfg["enabled"], cfg.get("shadow") or []
     commit = head_of(unit)
     records, failures, skipped = {}, [], []
     for name in names:
+        if name in shadow:
+            # Shadow: run and log, never block or record on the unit (gates.json _shadow).
+            result, detail = run_gate(name, task_dir, state, unit)
+            with open(os.path.join(task_dir, "shadow-gates.jsonl"), "a") as fh:
+                fh.write(json.dumps({"at": now(), "unit": (unit or {}).get("id"), "gate": name, "commit": commit,
+                                     "result": result, "detail": str(detail)[:400]}) + "\n")
+            continue
         if name not in enabled:
             skipped.append(name)
             continue
         last = ((unit or {}).get("gates") or {}).get(name) or {}
         if name in COMMIT_ONLY and commit and last.get("result") == "pass" and same_sha(last.get("commit") or "", commit):
-            # Passed at this very commit: its answer cannot have changed (ISS-1 U3 re-ran the whole quality
+            # Passed at this very commit: its answer cannot have changed (ISS-5 U3 re-ran the whole quality
             # gate, 8 minutes, on a retried move whose only failure was another gate).
             records[name] = dict(last, detail=f"reused: passed at this commit {last.get('at')}: {last.get('detail')}"
                                  if not str(last.get("detail", "")).startswith("reused") else last["detail"])
             continue
         result, detail = run_gate(name, task_dir, state, unit)
         records[name] = {"result": result, "commit": commit, "at": now(), "detail": detail}
-        if result not in ("pass", "waived"):
+        if result not in ("pass", "waived", "skipped"):
             failures.append(f"{name}: {result}: {detail}")
     return records, failures, skipped
 
@@ -263,13 +368,9 @@ def outline_was_asked(task_dir, state):
     """Refused unless the current plan text's outline has reached the operator in a digest. The outline is for
     veto and nothing waits on an answer, so having asked is enough; question-digest.py asks it once per plan text
     while the task is in stage plan, and its digests are the record."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("question_digest", os.path.join(HERE, "question-digest.py"))
-    qd = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(qd)
     try:
-        asked, item = qd.outline_asked(task_dir, state)
-    except qd.Rejected as e:
+        asked, item = veto_screens.outline_asked(task_dir, state)
+    except veto_screens.Rejected as e:
         raise Refused(f"plan -> units: cannot tell whether the outline was asked: {e}")
     if not asked:
         root = os.path.dirname(os.path.abspath(task_dir))
@@ -279,27 +380,26 @@ def outline_was_asked(task_dir, state):
 
 
 def reviewed_patch(task_dir, uid):
-    """(patch_id, None) from the unit's review.json, or (None, why) when it cannot be read."""
+    """(patch, None) from the unit's review.json, or (None, why) when it cannot be read. The patch is its verbatim
+    `patch_hash` (`sha256:...`); a legacy review's `patch_id` is recorded as it is, and merge-verify compares each
+    kind only with its own kind."""
     path = os.path.join(task_dir, "units", uid, "review.json")
     try:
         with open(path) as fh:
-            patch = json.load(fh).get("patch_id")
+            doc = json.load(fh)
+        patch = doc.get("patch_hash") or doc.get("patch_id")
     except FileNotFoundError:
         return None, f"no {path}: the review that passed is not recorded"
     except (ValueError, AttributeError) as e:
         return None, f"{path} is unreadable: {e}"
     if not isinstance(patch, str) or not patch.strip():
-        return None, f"{path} has no patch_id"
+        return None, f"{path} has no patch_hash"
     return patch, None
 
 
-def same_sha(a, b):
-    a, b = (a or "").lower(), (b or "").lower()
-    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
-
-
 def unit_doc(task_dir, uid, kind):
-    """A unit's review.json or triage.json, valid against its schema, or Refused: a unit is not routed blind."""
+    """A unit's review.json, triage.json or responses.json, valid against its schema, or Refused: a unit is not
+    routed blind."""
     rel = f"units/{uid}/{kind}.json"
     try:
         with open(os.path.join(task_dir, "units", uid, f"{kind}.json")) as fh:
@@ -330,84 +430,44 @@ def polishes(task_dir, uid):
     return n
 
 
+def responses_of(task_dir, uid, review):
+    """The unit's responses.json, which must answer `review`; None when there is none."""
+    if not os.path.exists(os.path.join(task_dir, "units", uid, "responses.json")):
+        return None
+    responses = unit_doc(task_dir, uid, "responses")
+    if not same_sha(responses["review_commit"], review["commit"]):
+        raise Refused(f"units/{uid}/responses.json answers review {responses['review_commit'][:12]}, not the current "
+                      f"{review['commit'][:12]}: the implementer answers the current review first")
+    return responses
+
+
 def triage_routes(task_dir, uid):
-    """(statuses a triaged unit may move to, why)."""
+    """(statuses a triaged unit may move to, why): routing.triage_routes over its records."""
     review = unit_doc(task_dir, uid, "review")
     triage = unit_doc(task_dir, uid, "triage")
-    severity = {f["id"]: f["severity"] for f in review["findings"]}
-
-    def counted(i):
-        # A late finding (on lines the last rework left alone, or a re-raise) cannot reopen rework on its own: a
-        # medium one goes in a polish (ISS-1 U2, U5: each full re-review found new mediums in code earlier rounds
-        # had already read, and every unit hit the rework limit).
-        # lc-debt: `late` is triage's claim, not checked against the interdiff; upgrade: a gate diffing each late
-        # finding's file:line against the previous review commit.
-        s = severity.get(i["finding"], "unknown")
-        return "low" if i.get("late") and s == "medium" else s
-    fixes = [counted(i) for i in triage["items"] if i["disposition"] == "fix"]
-    approve = review["verdict"] == "approve"
-    if approve and not fixes:
-        return ["merge"], "the review approves and triage marks nothing fix"
-    if approve and fixes and review["mode"] == "delta" and all(s in ("low", "medium") for s in fixes) \
-            and polishes(task_dir, uid) < POLISH_LIMIT:
-        # A medium finding on a polish commit is nearly always the polish's own fix left half done (ISS-1 U5,
-        # a PR thread): another polish finishes it; a full rework cycle re-reviews the whole branch for it.
-        return ["polish"], f"the delta review approves and its {len(fixes)} fix item(s) are low or medium: polish"
-    if approve and all(s == "low" for s in fixes):
-        if review["mode"] == "delta" and polishes(task_dir, uid) >= POLISH_LIMIT:
-            return ["rework"], f"these low fixes are findings on the last of {POLISH_LIMIT} polishes"
-        return ["polish"], f"the review approves and all {len(fixes)} fix item(s) are low: polish, not rework"
-    if not fixes:
-        return ["rework", "merge"], "changes requested, and triage marks nothing fix"
-    worst = [s for s in fixes if s != "low"]
-    return ["rework"], (f"{len(worst)} fix item(s) are {'/'.join(sorted(set(worst)))}" if worst
-                        else "the review requests changes")
+    accepted = routing.accepted_findings(review, responses_of(task_dir, uid, review))
+    return routing.triage_routes(review, triage, accepted, lambda: polishes(task_dir, uid))
 
 
 def polish_routes(task_dir, uid):
-    """(statuses a polished unit may move to, why)."""
+    """(statuses a polished unit may move to, why): routing.polish_routes over its records."""
     review = unit_doc(task_dir, uid, "review")
     triage = unit_doc(task_dir, uid, "triage")
-    if same_sha(review["commit"], triage["review_commit"]):
-        return ["triage"], ("review.json is still the review polish started from: review the polish commit "
-                            "(a delta review) before it merges")
-    if review["verdict"] == "approve" and not review["findings"]:
-        return ["merge"], "the review of the polish commit approves with no findings"
-    if review.get("carried_from") and review["verdict"] == "approve":
-        # The same change it was before the rebase: its findings were triaged then.
-        return ["merge"], f"the review of {review['carried_from'][:12]} carries over the rebase unchanged"
-    return ["triage"], (f"the review of the polish commit is {review['verdict']} with {len(review['findings'])} "
-                        "finding(s): triage them")
+    return routing.polish_routes(review, triage)
 
 
 def merge_routes(task_dir, uid, unit):
-    """(statuses a unit at merge may move to, why). Commits made after the PR opened (PR review fixes) were
-    never gated, so they go back through polish: build, hygiene and a delta review, then merge again."""
+    """(statuses a unit at merge may move to, why): routing.merge_routes over its records and HEAD."""
     review = unit_doc(task_dir, uid, "review")
     head = head_of(unit)
-    if not head:
-        # No worktree to compare against: leaving merge still runs review-coverage, which fails closed.
-        return ["merged"], "the unit has no worktree HEAD to compare with the review"
-    if same_sha(review["commit"], head):
-        # A PR thread triage marked fix (ISS-14 U2): the implementer fixes it only in polish, so polish opens
-        # before the fix commit exists. Merged stays open: the PR can be merged by someone regardless.
-        try:
-            triage = unit_doc(task_dir, uid, "triage")
-        except Refused:
-            triage = None
-        reviewed = {f["id"] for f in review["findings"]}
-        pr_fixes = [i["finding"] for i in (triage or {}).get("items", [])
-                    if i["disposition"] == "fix" and i["finding"] not in reviewed
-                    and same_sha(triage["review_commit"], head)]
-        if pr_fixes:
-            return ["polish", "merged"], f"triage marks {len(pr_fixes)} PR finding(s) fix at the reviewed HEAD"
-        # The push was refused at the reviewed HEAD (the repo's pre-push hook; ISS-1 U3): the fix is a polish.
-        refusal = read_json_if(os.path.join(task_dir, "units", uid, "push-refusal.json")) or {}
-        if not unit.get("pr") and same_sha(refusal.get("commit") or "", head) and (refusal.get("output") or "").strip():
-            return ["polish", "merged"], "the push was refused at the reviewed HEAD (units/<U>/push-refusal.json)"
-        return ["merged"], "the review covers HEAD"
-    return ["polish"], (f"HEAD {head[:12]} is past the reviewed commit {str(review['commit'])[:12]}: commits made "
-                        "after the PR opened go through polish (build, hygiene, a delta review) before merging")
+    try:
+        triage = unit_doc(task_dir, uid, "triage")
+    except Refused:
+        triage = None
+    d = os.path.join(task_dir, "units", uid)
+    return routing.merge_routes(review, head, triage, unit.get("pr"),
+                                read_json_if(os.path.join(d, "push-refusal.json")) or {},
+                                read_json_if(os.path.join(d, "local-failure.json")) or {})
 
 
 def merge_verdict_waiver(task_dir, state, uid):
@@ -422,7 +482,8 @@ def merge_verdict_waiver(task_dir, state, uid):
         f"unit {uid}: merge -> merged refused: the review of HEAD ({str(review['commit'])[:12]}, "
         f"units/{uid}/review.json) requests changes with {len(review['findings'])} finding(s); if the PR has "
         f"already merged, add a follow-up unit (`transition.py add-unit`) for its findings, after which the "
-        f"operator may waive (`transition.py waive --gate {REVIEW_VERDICT} --unit {uid}`, human only)")
+        f"operator may waive it: ask in the digest, and on their yes record `transition.py waive --gate {REVIEW_VERDICT} "
+        f"--unit {uid} --by <who> --reason <what they approved>`")
 
 
 def brief_matches_plan(task_dir, state, uid):
@@ -445,6 +506,23 @@ def brief_matches_plan(task_dir, state, uid):
         raise Refused(f"unit {uid}: {rel} was written from plan v{brief.get('plan_version')}, and the plan is now "
                       f"v{version}: regenerate the brief from the current plan (plan_version {version}) before the "
                       "unit leaves planned")
+
+
+def hygiene_skip(task_dir, uid, unit):
+    """build -> review skips hygiene only when its trigger is absent; the reason, or Refused."""
+    if not conditional():
+        raise Refused(f"unit {uid}: build -> review skips hygiene, and conditional stages are off "
+                      "(gates.json conditional.on); go through hygiene")
+    import triggers
+    try:
+        on, why = triggers.fired("hygiene", task_dir, uid)
+    except triggers.Uncomputable as e:
+        raise Refused(f"unit {uid}: build -> review skips hygiene only when its trigger is absent, and it "
+                      f"cannot be computed ({e}); go through hygiene")
+    if on:
+        raise Refused(f"unit {uid}: build -> review refused: the hygiene trigger fired ({'; '.join(why)[:300]}); "
+                      "go through hygiene")
+    return f"hygiene skipped: trigger absent: {'; '.join(why)[:400]}"
 
 
 def stale_gates(unit, *steps):
@@ -485,6 +563,12 @@ def advance_unit(task_dir, state, uid, to):
         if blocked:
             raise Refused(f"unit {uid} depends on unreconciled {blocked}"
                           + (f" (stacked on {parent}, which may be at merge)" if parent else ""))
+        cap = budget("max_units_in_review", MAX_UNITS_IN_REVIEW)
+        in_review = [u["id"] for u in state["units"] if u["status"] in IN_REVIEW]
+        if len(in_review) >= cap:
+            raise Refused(f"unit {uid} may not start: {len(in_review)} unit(s) are between build and merge "
+                          f"({', '.join(in_review)}), the most budgets.max_units_in_review allows ({cap}); "
+                          "start it when one of them merges")
         brief_matches_plan(task_dir, state, uid)
         unit.pop("rebrief_needed", None)
     if cur in ("triage", "polish"):
@@ -500,15 +584,27 @@ def advance_unit(task_dir, state, uid, to):
     if to == "rework" and unit["rework_rounds"] >= rework_limit(state, uid):
         raise Refused(f"unit {uid} used its {rework_limit(state, uid)} rework rounds; escalate to the human "
                       "(on their yes: transition.py allow-rework)")
+    skip_note = hygiene_skip(task_dir, uid, unit) if (cur, to) == ("build", "review") else None
     waiver = merge_verdict_waiver(task_dir, state, uid) if cur == "merge" else None
     step_gates = gate_names("steps", cur)
     if cur == "triage" and to in ("merge", "polish") and "acceptance-reconcile" in gate_names("steps", "review"):
         # Leaving review lets a flagged unmet criterion through to rework; nothing unmet goes toward merge.
         step_gates = list(step_gates) + ["acceptance-reconcile"]
     if cur == "hygiene":
-        # The test engineer may commit (ISS-15 U1): the build gates passed at the commit before it.
+        # The test engineer may commit (ISS-12 U1): the build gates passed at the commit before it.
         step_gates = list(step_gates) + [g for g in stale_gates(unit, "build") if g not in step_gates]
+    cond = conditional() if skip_note else {}
+    if skip_note:
+        # A hygiene gate that does not hang on the trigger (removal-scope) still runs, here: the push and PR guards
+        # need every enabled hygiene gate recorded at HEAD, and skipping hygiene skips the test engineer, not it.
+        step_gates = list(step_gates) + [g for g in gate_names("steps", "hygiene")
+                                         if cond.get(g) != "hygiene" and g not in step_gates]
     records, failures, skipped = run_gates(step_gates, task_dir, state, unit)
+    if skip_note:
+        # The hygiene gates that hang on the trigger are recorded skipped at this commit, so the pre-push checks
+        # (every enabled hygiene gate recorded at HEAD) read why they did not run; tamper-check ran at build.
+        for g in ["step:hygiene"] + [g for g in gate_names("steps", "hygiene") if cond.get(g) == "hygiene"]:
+            records[g] = {"result": "skipped", "commit": head_of(unit), "at": now(), "detail": skip_note}
     if waiver:
         records[REVIEW_VERDICT] = {"result": "waived", "commit": head_of(unit), "at": now(),
                                    "detail": f"waived by {waiver['by']}: {waiver['reason']}"}
@@ -524,49 +620,54 @@ def advance_unit(task_dir, state, uid, to):
             failures.append(f"reviewed_patch: {why}")
     if not failures and to == "rework":
         unit["rework_rounds"] += 1
+    if not failures and cur == "merged" and not unit.get("merge_commit") and unit.get("pr"):
+        # merge-verify passed: the PR merged onto main. Record its merge commit, which the re-plan reads (ISS-6
+        # U6: plan-run.py refused for want of merge_commit), from GitHub's own answer, not the gate's prose.
+        repo = unit.get("worktree") if os.path.isdir(unit.get("worktree") or "") else state.get("repo_root")
+        view, _ = facts.pr_merge_view(unit["pr"], repo) if repo else (None, None)
+        mc = ((view or {}).get("mergeCommit") or {}).get("oid")
+        if mc:
+            p = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", mc + "^{commit}"],
+                               capture_output=True, text=True)
+            if p.returncode == 0:
+                unit["merge_commit"] = p.stdout.strip()
     return cur, records, failures, skipped
 
 
 def cmd_rebased(a):
-    """Record a finished rebase of a unit at merge: the new base, and merge -> polish, whose exit gates and full
-    review then judge the rebased commits. Everything is read from git; nothing is taken from the caller."""
-    def git(*argv):
-        p = subprocess.run(["git", "-C", wt, *argv], capture_output=True, text=True)
-        return p.returncode, p.stdout.strip()
+    """Record a finished rebase of a unit at merge: the new base, and merge -> polish, whose exit gates and
+    review then judge the rebased commits. Everything is read from git (branch_facts); nothing is taken from the
+    caller."""
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a, decision=True)
         unit = unit_of(state, a.unit)
         wt, old = unit.get("worktree"), unit.get("base")
         if unit["status"] != "merge":
             raise Refused(f"unit {a.unit} is {unit['status']}: a unit is rebased at merge")
         if not wt or not old or not head_of(unit):
             raise Refused(f"unit {a.unit} has no worktree or no base")
-        for name in ("rebase-merge", "rebase-apply"):
-            if os.path.exists(os.path.join(wt, git("rev-parse", "--git-path", name)[1])):
-                raise Refused(f"unit {a.unit}: a rebase is still in progress in {wt}")
-        if git("status", "--porcelain")[1]:
+        if facts.rebase_in_progress(wt):
+            raise Refused(f"unit {a.unit}: a rebase is still in progress in {wt}")
+        if facts.uncommitted(wt):
             raise Refused(f"unit {a.unit}: the worktree has uncommitted changes")
         parent = unit.get("stacked_on") and unit_of(state, unit["stacked_on"])
-        if parent and parent["status"] not in TERMINAL + ("merged",):
-            target = f"origin/{parent['branch']}"
-        else:
-            with open(os.path.join(PLUGIN, "config", "params.json")) as fh:
-                target = "origin/" + json.load(fh)["repo"]["default_branch"]
-        code, base = git("merge-base", "HEAD", target)
+        target = "origin/" + stacking.rebase_target(parent, support.plugin_params()["repo"]["default_branch"])
+        code, base = facts.fork_point(wt, target)
         if code:
             raise Refused(f"unit {a.unit}: no merge base with {target}")
         if base == old:
             raise Refused(f"unit {a.unit}: HEAD still forks from {target} at its recorded base {old[:12]}: not rebased")
-        if not parent and git("merge-base", "--is-ancestor", old, base)[0]:
+        if not parent and not facts.contains(wt, old, base):
             raise Refused(f"unit {a.unit}: the new base {base[:12]} does not contain the recorded base {old[:12]}")
-        if git("rev-list", "--merges", f"{base}..HEAD")[1]:
+        if facts.merge_commits(wt, base):
             raise Refused(f"unit {a.unit}: the branch holds a merge commit: rebase it, do not merge main in")
-        if git("rev-list", "--count", f"{base}..HEAD")[1] == "0":
+        if facts.commit_count(wt, base) == "0":
             raise Refused(f"unit {a.unit}: no commit left over {target}")
         unit.update(base=base, head=head_of(unit), status="polish")
         state["history"].append({"at": now(), "unit": a.unit, "from": "merge", "to": "polish", "gates": {}})
         save(a.task_dir, state)
-    print(f"OK {a.unit} merge -> polish: rebased {old[:12]} -> {base[:12]}; next a full review")
+    print(f"OK {a.unit} merge -> polish: rebased {old[:12]} -> {base[:12]}; next the build gates, then the "
+          "reviewer (only what the rebase changed)")
 
 
 def cmd_init(a):
@@ -574,7 +675,8 @@ def cmd_init(a):
     if os.path.exists(state_path(a.task_dir)):
         raise Refused("state.json already exists")
     state = {
-        "schema_version": 1, "task_id": a.task_id, "repo_root": os.path.abspath(a.repo_root),
+        "schema_version": 1, "version": 0, "lease": None, "in_flight": None, "events": [],
+        "task_id": a.task_id, "repo_root": os.path.abspath(a.repo_root),
         "source": a.source or [], "track": a.track, "track_floor": a.track, "stage": "intake",
         "status": "active", "records_relied_on": [], "units": [], "stage_gates": {},
         "plan": {"path": None, "slug": None, "version": None, "sha256": None},
@@ -588,7 +690,7 @@ def cmd_init(a):
 
 def cmd_add_unit(a):
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a)
         if state["stage"] not in ("intake", "plan", "investigate", "units"):
             raise Refused(f"units are added during planning, not in stage {state['stage']}")
         if any(u["id"] == a.id for u in state["units"]):
@@ -606,13 +708,16 @@ def cmd_add_unit(a):
 def cmd_set_unit(a):
     if a.field not in SETTABLE:
         raise Refused(f"field must be one of {SETTABLE}")
+    role = os.environ.get("DELIVERY_ROLE")
+    if role and a.field not in ROLE_SETTABLE:
+        raise Refused(f"a {role} session may set only {ROLE_SETTABLE}; {a.field} is the orchestrator's")
     value = a.value
     if a.field == "churn":
         if not a.value.isdigit():
             raise Refused(f"churn is a count of lines, not {a.value!r}")
         value = int(a.value)
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a)
         unit_of(state, a.unit)[a.field] = value
         save(a.task_dir, state)
     print(f"OK unit {a.unit} {a.field}={a.value}")
@@ -631,7 +736,7 @@ def cmd_set_plan(a):
         _, version, sha = closedloop.Client().content(a.slug)
         plan = {"path": None, "slug": a.slug, "version": version, "sha256": sha}
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a)
         if state["stage"] not in ("intake", "requirements", "plan", "investigate"):
             raise Refused(f"the plan is set during planning, not in stage {state['stage']}")
         state["plan"] = plan
@@ -644,7 +749,7 @@ def cmd_plan_revised(a):
     unit must be re-briefed from it before it starts."""
     import hashlib
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a, decision=True)
         if state["stage"] != "units":
             raise Refused(f"plan-revised records a re-plan in stage units; in stage {state['stage']} use set-plan")
         old = dict(state["plan"])
@@ -657,16 +762,28 @@ def cmd_plan_revised(a):
             if a.path:
                 raise Refused(f"the plan is {old['slug']} in ClosedLoop; --path does not apply")
             import closedloop
-            _, version, sha = closedloop.Client().content(old["slug"])
+            text, version, sha = closedloop.Client().content(old["slug"])
             if (version, sha) != (a.version, a.sha256):
                 raise Refused(f"{old['slug']} is v{version} sha256 {sha[:12]} in ClosedLoop, not v{a.version} "
                               f"{a.sha256[:12]}")
         else:
             plan["path"] = os.path.abspath(a.path) if a.path else old["path"]
             with open(plan["path"], encoding="utf-8") as fh:
-                sha = hashlib.sha256(fh.read().encode()).hexdigest()
+                text = fh.read()
+            sha = hashlib.sha256(text.encode()).hexdigest()
             if sha != a.sha256:
                 raise Refused(f"{plan['path']} has sha256 {sha[:12]}, not {a.sha256[:12]}")
+        # A planned unit's dependencies follow the new plan's `Depends on` (ISS-10: v2 moved U3 behind a new U6,
+        # and the record kept U3 behind U2 only). A dependency on a unit the record lacks is refused: add-unit first.
+        import plan as plan_md
+        known = {u["id"] for u in state["units"]}
+        deps = {}
+        for pu in plan_md.units(text):
+            unknown = sorted(set(pu["depends_on"]) - known - {pu["id"]})
+            if unknown:
+                raise Refused(f"plan v{a.version}: {pu['id']} depends on {', '.join(unknown)}, which the record does "
+                              "not have: add-unit it first")
+            deps[pu["id"]] = [d for d in pu["depends_on"] if d != pu["id"]]
         # Gates read state.json from disk, so the new version is written before they run and undone on a failure.
         state["plan"] = plan
         save(a.task_dir, state)
@@ -680,9 +797,14 @@ def cmd_plan_revised(a):
         rebrief = [] if failures else [u["id"] for u in state["units"] if u["status"] == "planned"]
         if failures:
             state["plan"] = old
+        moved = []
         for u in state["units"]:
             if u["id"] in rebrief:
                 u["rebrief_needed"] = True
+                if u["id"] in deps and deps[u["id"]] != (u.get("depends_on") or []):
+                    moved.append(f"{u['id']} depends on {', '.join(deps[u['id']]) or 'nothing'} (was "
+                                 f"{', '.join(u.get('depends_on') or []) or 'nothing'})")
+                    u["depends_on"] = deps[u["id"]]
         state["history"].append({"at": now(), "unit": None, "from": f"plan v{old['version']}",
                                  "to": f"plan v{old['version'] if failures else a.version}",
                                  "gates": {k: v["result"] for k, v in records.items()}})
@@ -696,6 +818,8 @@ def cmd_plan_revised(a):
         for f in failures:
             print(f"  {f}")
         return 1
+    for m in moved:
+        print(f"DEPENDS {m}")
     print(f"OK plan v{a.version} sha256={a.sha256[:12]}; rebrief before starting: {', '.join(rebrief) or 'none'}")
     return 0
 
@@ -707,7 +831,7 @@ def cmd_approve_record(a):
         raise Refused(f"{a.slug} is {doc.get('status')} in ClosedLoop, not APPROVED")
     approver = (doc.get("approver") or {}).get("email") or doc.get("approverId") or "closedloop"
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a)
         what = f"{a.slug}@v{doc['latestVersion']}"
         if not any(ap["what"].startswith(a.slug + "@") for ap in state["approvals"]):
             state["approvals"].append({"what": what, "by": approver, "at": now()})
@@ -715,53 +839,6 @@ def cmd_approve_record(a):
             state["records_relied_on"].append(a.slug)
         save(a.task_dir, state)
     print(f"OK {what} approved by {approver}")
-
-
-# ClosedLoop issue lifecycle, moved by the loop itself as the task moves (operator, 2026-12-17: the operator is not
-# asked each time an artifact should be updated in ClosedLoop; the plugin does it). Approvals stay
-# human: nothing here sets APPROVED. Forward only: a status a person set further along, or BLOCKED or CANCELED,
-# is left alone.
-ISSUE_ORDER = ("TRIAGE", "BACKLOG", "TODO", "IN_PROGRESS", "IN_REVIEW", "DONE")
-UNIT_IN_REVIEW = ("merge", "merged", "reconciled", "parked", "abandoned", "superseded")
-
-
-def issue_status_for(state):
-    """The ClosedLoop status the task's issues should have now, or None to leave them."""
-    if state["status"] != "active":
-        return None
-    if any(x.upper().startswith("PRD-") for x in state.get("source", [])):
-        return None  # a PRD's requirements task only writes issues; each issue's own task moves its status
-    if state["stage"] == "closed":
-        return "DONE"
-    if state["stage"] == "intake":
-        return None
-    live = [u for u in state.get("units", []) if u["status"] not in ("abandoned", "superseded")]
-    if live and all(u["status"] in UNIT_IN_REVIEW for u in live) and \
-            any(u["status"] == "merge" for u in live):
-        return "IN_REVIEW"  # every remaining unit has its PR open: nothing left to build
-    return "IN_PROGRESS"
-
-
-def sync_issue_status(state):
-    """Move each source issue forward to issue_status_for(state). Best effort: the transition has committed, and a
-    ClosedLoop failure is printed, never raised."""
-    want = issue_status_for(state)
-    if not want or os.environ.get("DELIVERY_CLOSEDLOOP_SYNC", "1") == "0":
-        return
-    slugs = [x for x in state.get("source", []) if re.match(r"(ISS|FEA)-\d+$", x)]
-    if not slugs:
-        return
-    try:
-        import closedloop
-        cl = closedloop.Client(write=True)
-        for slug in slugs:
-            cur = cl.call("get-document", documentId=slug).get("status")
-            if cur not in ISSUE_ORDER or ISSUE_ORDER.index(cur) >= ISSUE_ORDER.index(want):
-                continue
-            cl.call("update-document", documentId=slug, status=want, expectedStatus=cur)
-            print(f"CLOSEDLOOP {slug} {cur} -> {want}")
-    except Exception as e:  # noqa: BLE001 - never fail a committed transition on the tracker
-        print(f"CLOSEDLOOP WARN status not synced ({want}): {e}")
 
 
 def cmd_sync_status(a):
@@ -772,7 +849,10 @@ def cmd_sync_status(a):
 
 def cmd_advance(a):
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a, decision=True)
+        if rc.seen(state, a.event):
+            print(f"OK already processed {a.event}: nothing applied twice")
+            return 0
         if a.unit:
             cur, records, failures, skipped = advance_unit(a.task_dir, state, a.unit, a.to)
         else:
@@ -781,11 +861,16 @@ def cmd_advance(a):
             print(f"NOT ENFORCED {name}")
         for name, r in records.items():
             print(f"GATE {name} {r['result']} {r['detail']}")
+        event = a.event or f"{state['task_id']}:{a.unit or 'task'}:{cur}->{a.to}:v{state['version']}"
         if not failures:
             if a.unit:
                 unit_of(state, a.unit)["status"] = a.to
             else:
                 state["stage"] = a.to
+            # The move and the intent to update the tracker are one write; the intent is cleared once it is done.
+            rc.begin(state, event, "advance", unit=a.unit, frm=cur, to=a.to)
+            if a.event:
+                rc.mark(state, a.event)
         state["history"].append({"at": now(), "unit": a.unit, "from": cur,
                                  "to": a.to if not failures else cur,
                                  "gates": {k: v["result"] for k, v in records.items()}})
@@ -795,15 +880,54 @@ def cmd_advance(a):
         for f in failures:
             print(f"  {f}")
         return 1
-    print(f"OK {a.unit or 'task'} {cur} -> {a.to}")
-    sync_issue_status(state)
+    print(f"OK {a.unit or 'task'} {cur} -> {a.to} (version {state['version']})")
+    finish_advance(a.task_dir, event)
+    if a.unit and a.to == "reconciled":
+        measure_units(a.task_dir)
+    if not a.unit and a.to == "closed":
+        report_prds(a.task_dir, state)
     return 0
+
+
+def report_prds(task_dir, state):
+    """How much of the closed task's PRD is left (reconcile.py). A record that cannot be read is printed, and the
+    advance stands."""
+    try:
+        for line in reconcile.progress(task_dir, state):
+            print(line)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"PRD PROGRESS UNKNOWN {type(e).__name__}: {e}")
+
+
+def finish_advance(task_dir, event):
+    """The advance is recorded with its intent: update the tracker, then clear the intent. A session stopped between
+    the two leaves the intent for the next write to finish (recover_in_flight)."""
+    sync_issue_status(load(task_dir))
+    with Locked(task_dir):
+        state = load(task_dir)
+        if (state.get("in_flight") or {}).get("event") == event:
+            rc.clear(state, event)
+            save(task_dir, state)
+
+
+def measure_units(task_dir):
+    """Keep what the merged units took and caught (measure.py), while their records and commits still exist. It is
+    bookkeeping: whatever goes wrong is printed and the advance stands; the next collect tries the unit again."""
+    if os.environ.get("DELIVERY_CLOSEDLOOP_SYNC", "1") == "0":
+        return  # a test or a dry run: nothing outside the record is read or written
+    cmd = [sys.executable, os.path.join(HERE, "measure.py"), "collect", "--root",
+           os.path.dirname(os.path.abspath(task_dir))]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=MEASURE_TIMEOUT)
+        print(p.stdout.strip() if p.returncode == 0 else f"NOT MEASURED {p.stderr.strip()[-300:]}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"NOT MEASURED {e}")
 
 
 def cmd_recheck(a):
     """Rerun, at HEAD, the gates of a unit at merge that were recorded at an earlier commit. Moves nothing."""
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a)
         unit = unit_of(state, a.unit)
         if unit["status"] != "merge":
             raise Refused(f"unit {a.unit} is at {unit['status']}: recheck is for a unit at merge")
@@ -822,8 +946,9 @@ def cmd_recheck(a):
 
 
 def rework_limit(state, uid):
-    """REWORK_LIMIT, plus one round for each the human granted the unit (`allow-rework`, kept as a waiver)."""
-    return REWORK_LIMIT + sum(1 for w in state["waivers"] if w["gate"] == REWORK_GRANT and w["unit"] == uid)
+    """budgets.rework_rounds, plus one round for each the human granted the unit (`allow-rework`, kept as a waiver)."""
+    granted = sum(1 for w in state["waivers"] if w["gate"] == REWORK_GRANT and w["unit"] == uid)
+    return budget("rework_rounds", REWORK_LIMIT) + granted
 
 
 def cmd_allow_rework(a):
@@ -833,7 +958,7 @@ def cmd_allow_rework(a):
     if role:
         raise Refused(f"allow-rework records the human's answer; a {role} session may not run it")
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a)
         unit = unit_of(state, a.unit)
         limit = rework_limit(state, a.unit)
         if unit["status"] != "triage" or unit["rework_rounds"] < limit:
@@ -847,28 +972,277 @@ def cmd_allow_rework(a):
     print(f"OK unit {a.unit} may take rework round {limit + 1} (granted by {a.by})")
 
 
-def cmd_waive(a):
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise Refused("a waiver is human-only: run it from a terminal")
-    typed = input(f"Type the gate name to waive {a.gate} for {a.unit or 'the task'}: ").strip()
-    if typed != a.gate:
-        raise Refused("gate name did not match")
+HUMAN_MERGE_FROM = ("review", "triage", "rework", "polish", "merge")
+
+
+def cmd_human_merged(a):
+    """Record that the human merged a unit's PR before the loop's merge route reached it (ISS-10 U3: merged from
+    polish, with a 2-line test-only fix the operator chose not to have re-reviewed). The merge is the human's act
+    and the authority; every fact comes from GitHub and git, not the caller: the PR is MERGED, its merge commit is
+    on origin/<default branch>, and its head is the unit worktree's HEAD. History records the files that changed
+    after the last review, and merge-verify is waived at that head only, by whoever GitHub says merged it, so
+    merged -> reconciled does not refuse the unreviewed interdiff. A review that covers the merged head records its
+    patch as reviewed_patch instead, which merge-verify then checks. A role session may not run it."""
+    role = os.environ.get("DELIVERY_ROLE")
+    if role:
+        raise Refused(f"human-merged records the human's merge; a {role} session may not run it")
     with Locked(a.task_dir):
-        state = load(a.task_dir)
+        state = open_for_write(a, decision=True)
+        unit = unit_of(state, a.unit)
+        cur = unit["status"]
+        if cur not in HUMAN_MERGE_FROM:
+            raise Refused(f"unit {a.unit} is {cur}: human-merged records a PR merged while the unit was at one of "
+                          f"{', '.join(HUMAN_MERGE_FROM)}")
+        if cur == "merge":
+            allowed, why = merge_routes(a.task_dir, a.unit, unit)
+            if "merged" in allowed:
+                raise Refused(f"unit {a.unit} may advance --to merged ({why}): use that")
+        if not unit.get("pr"):
+            raise Refused(f"unit {a.unit} has no PR recorded")
+        wt = unit.get("worktree")
+        if not wt or not os.path.isdir(wt):
+            raise Refused(f"unit {a.unit} has no worktree on disk to compare with the merged head")
+        view, err = facts.pr_merge_view(unit["pr"], wt)
+        if not view:
+            raise Refused(f"gh pr view {unit['pr']}: {err}")
+        if view.get("state") != "MERGED":
+            raise Refused(f"PR {unit['pr']} is {view.get('state')}, not MERGED")
+        mc, pr_head = (view.get("mergeCommit") or {}).get("oid"), view.get("headRefOid") or ""
+        by = (view.get("mergedBy") or {}).get("login") or "the human"
+        head = head_of(unit) or ""
+        if not same_sha(pr_head, head):
+            raise Refused(f"PR {unit['pr']} merged at head {pr_head[:12]}, the worktree is at {head[:12]}: the record "
+                          "would describe another commit")
+        branch = support.plugin_params()["repo"]["default_branch"]
+        on, err = facts.on_remote_branch(wt, mc, branch)
+        if not on:
+            raise Refused(f"merge commit {str(mc)[:12]} is not on origin/{branch}: {err}")
+        reviewed = (read_json_if(os.path.join(a.task_dir, "units", a.unit, "review.json")) or {}).get("commit")
+        unreviewed = []
+        if reviewed and not same_sha(reviewed, head):
+            changed = facts.changed_files(wt, reviewed, head)
+            unreviewed = changed if changed is not None else ["(the interdiff could not be read)"]
+        note = f"merged by {by} at {cur}; " + (
+            "no review was recorded" if not reviewed else
+            f"unreviewed after {str(reviewed)[:12]}: {', '.join(unreviewed)}" if unreviewed else
+            "the review covers the merged head")
+        # merge-verify compares the merge with reviewed_patch: a covering review's patch, else the waiver answers it.
+        patch, why = reviewed_patch(a.task_dir, a.unit) if reviewed and not unreviewed else (None, None)
+        if why:
+            note += f", but its patch cannot be read ({why})"
+        unit.update(status="merged", merge_commit=mc, head=head)
+        if patch:
+            unit["reviewed_patch"] = patch
+        else:
+            state["waivers"].append({"gate": "merge-verify", "unit": a.unit, "by": f"{by} (merged the PR)",
+                                     "reason": f"{note}. {a.reason}", "at": now(), "commit": head})
+        event = f"{state['task_id']}:{a.unit}:{cur}->merged:human:v{state['version']}"
+        rc.begin(state, event, "advance", unit=a.unit, frm=cur, to="merged")
+        state["history"].append({"at": now(), "unit": a.unit, "from": cur, "to": "merged", "gates": {},
+                                 "human_merge": {"by": by, "merge_commit": mc, "unreviewed": unreviewed,
+                                                 "reason": a.reason}})
+        save(a.task_dir, state)
+    print(f"OK {a.unit} {cur} -> merged ({note})")
+    finish_advance(a.task_dir, event)
+    return 0
+
+
+def cmd_waive(a):
+    """The human's waiver, recorded by the orchestrator on their answer to its question (`--by` who said yes,
+    `--reason` what they were asked and answered), like allow-rework. A role session may not record one. It needed a
+    terminal before, and the operator had to run commands by hand for a one-line approval."""
+    role = os.environ.get("DELIVERY_ROLE")
+    if role:
+        raise Refused(f"a waiver records the human's answer; a {role} session may not run it")
+    with Locked(a.task_dir):
+        state = open_for_write(a, lease=False)
         if a.unit:
             unit_of(state, a.unit)
-        state["waivers"].append({"gate": a.gate, "unit": a.unit, "by": os.environ.get("USER", "human"),
-                                 "reason": a.reason, "at": now()})
+        waiver = {"gate": a.gate, "unit": a.unit, "by": a.by, "reason": a.reason, "at": now()}
+        if a.gate.startswith("rebuttal:"):
+            # Finding ids restart every round: the human's side settles the finding of the review they were asked
+            # about, the unit's review.json now, and no later round's finding of the same id.
+            if not a.unit:
+                raise Refused(f"{a.gate} settles one unit's finding: name the unit")
+            waiver["review_commit"] = unit_doc(a.task_dir, a.unit, "review")["commit"]
+        state["waivers"].append(waiver)
         save(a.task_dir, state)
     print(f"OK waived {a.gate}")
+
+
+def contestable():
+    with open(GATES_CONFIG) as fh:
+        return json.load(fh).get("contestable") or []
+
+
+def cmd_grant_contest(a):
+    """Record triage's grant of a role's gate contest as a waiver bound to the unit's HEAD: the orchestrator runs it
+    after unit-run.py role --role triage --mode contest; a role session may not."""
+    role = os.environ.get("DELIVERY_ROLE")
+    if role:
+        raise Refused(f"grant-contest records triage's ruling for the orchestrator; a {role} session may not run it")
+    if a.gate not in contestable():
+        raise Refused(f"{a.gate} is not contestable (gates.json contestable): only the human waives it")
+    with Locked(a.task_dir):
+        state = open_for_write(a)
+        unit = unit_of(state, a.unit)
+        head = head_of(unit)
+        if not head:
+            raise Refused(f"unit {a.unit} has no worktree HEAD to bind the grant to")
+        d = os.path.join(a.task_dir, "units", a.unit)
+        docs = {}
+        for kind, name in (("gate_contests", "gate-contests.json"), ("gate_rulings", "gate-rulings.json")):
+            try:
+                with open(os.path.join(d, name)) as fh:
+                    docs[kind] = json.load(fh)
+            except (OSError, ValueError) as e:
+                raise Refused(f"units/{a.unit}/{name}: {e}")
+            errors, _ = validate(kind, docs[kind])
+            if errors:
+                raise Refused(f"units/{a.unit}/{name} is invalid: {errors[0]}")
+        at = lambda doc: [i for i in doc["items"] if i["gate"] == a.gate and head.startswith(i["commit"])]
+        if not at(docs["gate_contests"]):
+            raise Refused(f"no contest of {a.gate} at HEAD {head[:12]} in units/{a.unit}/gate-contests.json")
+        ruling = at(docs["gate_rulings"])
+        if not ruling or ruling[-1]["ruling"] != "grant":
+            raise Refused(f"triage did not grant the contest of {a.gate} at HEAD {head[:12]}"
+                          + (f": it upheld the gate ({ruling[-1]['reason'][:200]})" if ruling else ""))
+        state["waivers"].append({"gate": a.gate, "unit": a.unit, "by": "triage (contest)",
+                                 "reason": ruling[-1]["reason"], "at": now(), "commit": head})
+        save(a.task_dir, state)
+    print(f"OK {a.gate} waived for {a.unit} at {head[:12]} by triage's grant; a new commit runs it again")
+
+
+def cmd_set_track(a):
+    """Raise the task's track (the orchestrator, on judgment or a track-floor failure). Lowering is refused: going
+    below the floor is the human's waiver of track-floor. Units already merged are not reopened."""
+    order = ("fix", "change", "capability")
+    with Locked(a.task_dir):
+        state = open_for_write(a)
+        cur = state["track"]
+        if cur == "operate" or a.track == "operate":
+            raise Refused("operate is not raised into or out of: its fixes re-enter as their own tasks")
+        if order.index(a.track) <= order.index(cur):
+            raise Refused(f"track {cur} -> {a.track} is not a raise; going below the floor needs the human's "
+                          "waiver of track-floor")
+        state["track"] = a.track
+        state["history"].append({"at": now(), "unit": None, "from": f"track:{cur}", "to": f"track:{a.track}",
+                                 "gates": {}})
+        save(a.task_dir, state)
+    print(f"OK track {cur} -> {a.track}: return to the earliest stage the new track requires "
+          "(references/orchestrator.md, Track floor); merged units are not reopened")
+    return 0
 
 
 def cmd_show(a):
     state = load(a.task_dir)
     print(f"{state['task_id']} track={state['track']} stage={state['stage']} status={state['status']}")
+    if rc.migrated(state):
+        lease, inf = state["lease"], state["in_flight"]
+        print(f"  version={state['version']} lease={lease['holder'] + ' until ' + lease['expires_at'] if lease else '-'} "
+              f"in_flight={inf['transition'] + ' ' + inf['event'] if inf else '-'}")
+    else:
+        print(f"  version=- (not migrated: {rc.migrate_hint(a.task_dir)})")
     for u in state["units"]:
         rebrief = " REBRIEF" if u.get("rebrief_needed") else ""
         print(f"  {u['id']} {u['status']}{rebrief} rework={u['rework_rounds']} pr={u['pr']} {u['title']}")
+
+
+def record_kind(d):
+    if os.path.exists(state_path(d)):
+        return "task"
+    if os.path.exists(rc.ws_path(d)):
+        return "workstream"
+    raise Refused(f"{d} holds neither state.json nor workstream.json")
+
+
+def with_record(d, fn):
+    """Apply fn(record) to a task or workstream record under its lock, then write it; returns fn's result."""
+    if record_kind(d) == "task":
+        with Locked(d):
+            state = load(d)
+            try:
+                rc.require_migrated(state, d, "state.json")
+                out = fn(state)
+            except rc.Conflict as e:
+                raise Refused(str(e))
+            save(d, state)
+            return out, state["version"]
+    with rc.ws_lock(d):
+        ws = rc.ws_load(d)
+        try:
+            rc.require_migrated(ws, d, "workstream.json")
+            out = fn(ws)
+            rc.ws_save(d, ws)
+        except rc.Conflict as e:
+            raise Refused(str(e))
+        return out, ws["version"]
+
+
+def cmd_lease(a):
+    lease, version = with_record(a.record_dir, lambda r: rc.take_lease(r, rc.holder(a.holder), a.seconds))
+    print(f"OK lease {lease['holder']} until {lease['expires_at']} (version {version})")
+
+
+def cmd_release(a):
+    _, version = with_record(a.record_dir, lambda r: rc.release_lease(r, rc.holder(a.holder)))
+    print(f"OK lease released (version {version})")
+
+
+def cmd_recover(a):
+    if record_kind(a.task_dir) == "workstream":
+        raise Refused(f"{a.task_dir} is a workstream: `arch-run.py recover --dir {a.task_dir}` finishes its intents")
+    with Locked(a.task_dir):
+        open_for_write(a)  # finishes and records an intent left behind, printing RECOVERED
+    print("OK nothing left in flight")
+
+
+def migrate_one(d, dry):
+    """One line on what migrating the record in d does (or would do)."""
+    kind = record_kind(d)
+    import contextlib
+    lock = contextlib.nullcontext() if dry else Locked(d) if kind == "task" else rc.ws_lock(d)
+    with lock:
+        if kind == "task":
+            with open(state_path(d)) as fh:
+                rec = json.load(fh)
+        else:
+            rec = rc.ws_load(d)
+        if rc.migrated(rec):
+            return f"ok       {d} ({kind}, version {rec['version']})"
+        if kind == "task" and rec.get("stage") == "closed":
+            return f"left     {d} (task, closed: closed work is left as it is)"
+        rc.backfill(rec)
+        if kind == "task":
+            rec.setdefault("events", [])
+            errors, drift = validate("state", rec)
+            if errors or drift:
+                return f"INVALID  {d} (task): " + "; ".join((errors + drift)[:3])
+        if dry:
+            return f"would    {d} ({kind}: version 1, lease null, in_flight null)"
+        if kind == "task":
+            save(d, rec, bump=False)
+        else:
+            rc.ws_save(d, rec, bump_version=False)
+        return f"migrated {d} ({kind}: version 1, lease null, in_flight null)"
+
+
+def cmd_migrate(a):
+    if os.environ.get("DELIVERY_ROLE"):
+        raise Refused("a role session may not migrate records")
+    dirs = a.record_dirs
+    if not dirs:
+        root = a.root or support.tasks_root()
+        dirs = sorted(os.path.join(root, n) for n in os.listdir(root)
+                      if os.path.exists(state_path(os.path.join(root, n)))
+                      or os.path.exists(rc.ws_path(os.path.join(root, n))))
+    bad = 0
+    for d in dirs:
+        line = migrate_one(d, a.dry_run)
+        bad += line.startswith("INVALID")
+        print(line)
+    print(f"{'DRY RUN: nothing written; ' if a.dry_run else ''}{len(dirs)} record(s)")
+    return 1 if bad else 0
 
 
 def main(argv=None):
@@ -880,6 +1254,9 @@ def main(argv=None):
     s.add_argument("--track", required=True, choices=TRACKS)
     s.add_argument("--repo-root", required=True)
     s.add_argument("--source", nargs="*")
+    s = sub.add_parser("set-track")
+    s.add_argument("task_dir")
+    s.add_argument("--track", required=True, choices=TRACKS)
     s = sub.add_parser("add-unit")
     s.add_argument("task_dir")
     s.add_argument("--id", required=True)
@@ -918,20 +1295,50 @@ def main(argv=None):
     s.add_argument("task_dir")
     s.add_argument("--gate", required=True)
     s.add_argument("--unit")
-    s.add_argument("--reason", required=True)
+    s.add_argument("--by", required=True, help="the human who said yes")
+    s.add_argument("--reason", required=True, help="what they were asked and answered")
+    s = sub.add_parser("grant-contest")
+    s.add_argument("task_dir")
+    s.add_argument("--unit", required=True)
+    s.add_argument("--gate", required=True)
     s = sub.add_parser("allow-rework")
     s.add_argument("task_dir")
     s.add_argument("--unit", required=True)
     s.add_argument("--by", required=True, help="the human who said yes")
     s.add_argument("--reason", required=True, help="what they were told and answered")
+    s = sub.add_parser("human-merged")
+    s.add_argument("task_dir")
+    s.add_argument("--unit", required=True)
+    s.add_argument("--reason", required=True, help="what the operator said, or why the loop's route did not reach merge")
     s = sub.add_parser("show")
     s.add_argument("task_dir")
+    for name in ("add-unit", "set-unit", "set-plan", "plan-revised", "approve-record", "advance", "rebased",
+                 "recheck", "waive", "allow-rework", "grant-contest", "human-merged", "set-track"):
+        s = sub.choices[name]
+        s.add_argument("--expect-version", type=int, help="the record version this request was computed from")
+        s.add_argument("--holder", help="the lease holder making the request (default $DELIVERY_LEASE_HOLDER)")
+    sub.choices["advance"].add_argument("--event", help="the event id this advance answers; applied once")
+    s = sub.add_parser("lease")
+    s.add_argument("record_dir")
+    s.add_argument("--holder")
+    s.add_argument("--seconds", type=int)
+    s = sub.add_parser("release")
+    s.add_argument("record_dir")
+    s.add_argument("--holder")
+    s = sub.add_parser("recover")
+    s.add_argument("task_dir")
+    s.add_argument("--holder")
+    s = sub.add_parser("migrate")
+    s.add_argument("record_dirs", nargs="*")
+    s.add_argument("--root")
+    s.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     try:
         return {"init": cmd_init, "add-unit": cmd_add_unit, "set-unit": cmd_set_unit, "set-plan": cmd_set_plan,
                 "plan-revised": cmd_plan_revised, "sync-status": cmd_sync_status, "approve-record": cmd_approve_record, "advance": cmd_advance,
                 "rebased": cmd_rebased, "recheck": cmd_recheck, "allow-rework": cmd_allow_rework,
-                "waive": cmd_waive, "show": cmd_show}[a.cmd](a) or 0
+                "waive": cmd_waive, "grant-contest": cmd_grant_contest, "human-merged": cmd_human_merged, "set-track": cmd_set_track, "show": cmd_show, "lease": cmd_lease, "release": cmd_release,
+                "recover": cmd_recover, "migrate": cmd_migrate}[a.cmd](a) or 0
     except Refused as e:
         print(f"REFUSED {e}")
         return 1

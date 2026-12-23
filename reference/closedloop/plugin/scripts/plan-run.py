@@ -18,19 +18,28 @@ Usage:
               findings. Then: the critic, and `transition.py plan-revised --version N+1`
       --answers (plan, replan): the operator's planning rulings; resumes the last planner session if any
   plan-run.py critic    --task-dir DIR [--model TIER]   writes critic/findings.json, which critic-clear reads
+  plan-run.py req-critic --task-dir DIR --phase derive|compare|reconcile [--model TIER]
+      The requirements critic (Revision 5.1 chunk 4; PRD sets and params requirements_critique.tracks).
+      derive     stage requirements: from the sources alone, requirements/critic/expected.json; the analyst's
+                 issues and readiness are denied to it, and a run whose transcript touched them is invalid
+      compare    resumes that session with the analyst's output open: requirements/critic/findings.json, which
+                 the requirements-critique gate reads (the last round's archived as findings.r<n>.json)
+      reconcile  stage close, a standalone task: requirements/critic/reconcile.json, one row per requirement,
+                 which the requirements-reconcile gate reads
+  plan-run.py requirements --task-dir DIR --critique [--extra-rounds N]
+      The analyst answers the critic's findings.json (focus `critique`); then req-critic --phase compare again.
+      Refused after budgets.critic_rounds rounds still blocked, unless the operator grants --extra-rounds.
   plan-run.py teardown  --task-dir DIR                  at close: remove the planning worktree and its index
 
 Every role reads the task's planning worktree, a detached checkout of origin/<default branch> at
-~/.cache/delivery/worktrees/<task>-plan, indexed by codebase-memory-mcp in the task's own cache root
-(~/.cache/delivery/cbm/<task>); planning.json in the task dir records it. Sessions run one at a time under one
-lock. Each run leaves runs/<nnn>-<role>-<mode>[-r<n>].{meta.json,brief.json,json,err} in the task dir.
+~/.cache/delivery/worktrees/<task>-plan, indexed by codebase-memory-mcp in the cache root every
+delivery session shares; planning.json in the task dir records it. A task's sessions run one at a time under the
+task's own lock; other tasks plan side by side. Each run leaves
+runs/<nnn>-<role>-<mode>[-r<n>].{meta.json,brief.json,json,err} in the task dir.
 State moves only through transition.py; this script never advances the task.
 """
 import argparse
-import contextlib
-import fcntl
 import glob
-import hashlib
 import json
 import os
 import re
@@ -42,80 +51,48 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import sessions  # noqa: E402
+import unit_records  # noqa: E402
+from support import plugin_params as params, read_json_or_exit as read_json, same_sha, write_json  # noqa: E402
 from schemas import validate  # noqa: E402
+from sessions import (check_script, gate_cmd, keep_answers, last_session, need, now, outputs,  # noqa: E402
+                      planning_path, rule, runs_dir, sha256)
 
-PLUGIN = os.path.dirname(HERE)
-LAUNCHER = os.path.join(PLUGIN, "profile", "delivery-claude")
-TRANSITION = os.path.join(HERE, "transition.py")
-GATES = os.path.join(HERE, "gates")
-REFERENCES = os.path.join(PLUGIN, "references")
-SKELETONS = os.path.join(PLUGIN, "skeletons")
-WORKTREES = os.path.expanduser("~/.cache/delivery/worktrees")
+LAUNCHER = sessions.LAUNCHER
+TRANSITION = sessions.TRANSITION
+GATES = sessions.GATES
+REFERENCES = sessions.REFERENCES
+SKELETONS = sessions.SKELETONS
+WORKTREES = sessions.WORKTREES
 # The planning worktree is indexed into the shared params code_intelligence.cache_dir, as unit worktrees are: one
 # daemon per machine refuses a second cache root (params _one_cache_root), and a re-plan runs while units are in
 # flight. Teardown deletes the planning project from it, not the directory.
 CBM_ROOT = None  # None: params code_intelligence.cache_dir
-MCP_DIR = os.path.expanduser("~/.cache/delivery/mcp")
-LOCK = os.path.expanduser("~/.cache/delivery/plan-cbm.lock")
-TRANSCRIPTS = os.path.expanduser("~/.claude/projects")
+MCP_DIR = sessions.MCP_DIR
+LOCKS = sessions.PLAN_LOCKS
+TRANSCRIPTS = sessions.TRANSCRIPTS
 CBM = None  # the codebase-memory-mcp command; None: npx at params code_intelligence.version
-ROLES = {"requirements": "requirements-analyst", "planner": "planner", "critic": "plan-critic"}
-ROLE_TIER = {"requirements-analyst": "opus", "planner": "opus", "plan-critic": "opus"}
-# No planning role talks to GitHub or ClosedLoop: the driver fetches what they need.
-SECRET_ENV = ("CLOSEDLOOP_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
-# Isolation as in evals/replan-proof.py: the role reads the planning worktree, the task dir, and the plugin's rules
-# and skeletons; no git, gh, network, interpreters, subagents or ClosedLoop. It writes only its own outputs.
-ALLOW = ["Read", "Grep", "Glob", "mcp__cbm", "Bash(shasum *)", "Bash(ls *)", "Bash(wc *)"]
-DENY = ["Bash(git *)", "Bash(gh *)", "Bash(curl *)", "Bash(wget *)", "Bash(python3 *)", "Bash(python *)",
-        "Bash(node *)", "Bash(npx *)", "Bash(uv *)", "WebFetch", "WebSearch", "Agent", "Task",
-        "mcp__closedloop", "mcp__closedloop-graph",
-        "mcp__cbm__delete_project", "mcp__cbm__index_repository", "mcp__cbm__manage_adr", "mcp__cbm__ingest_traces",
-        "Read(~/.claude/projects/**)", "Read(~/.claude/plugins/**)", f"Read(/{os.path.join(PLUGIN, 'evals')}/**)",
-        # A headless role that parks itself never exits (unit-run.py DENY).
-        "ScheduleWakeup", "Monitor", "CronCreate", "RemoteTrigger"]
-ROLE_TIMEOUT = 75 * 60
+ROLES = {"requirements": "requirements-analyst", "planner": "planner", "critic": "plan-critic",
+         "req-critic": "requirements-critic"}
+ROLE_TIER = {"requirements-analyst": "opus", "requirements-critic": "opus", "planner": "opus", "plan-critic": "opus"}
+# Roles whose rules rest on the index's traces (planning.md §2: trace_path for every caller), so a run that never
+# called it is invalid. The analyst checks the issue's claims, often literal line references a text search settles:
+# its run is valid when the index was there to use (ISS-5: two analyst runs had it and grepped instead).
+MUST_CALL_CBM = ("planner", "plan-critic")
+# No planning role talks to GitHub or ClosedLoop: the driver fetches what they need (sessions.SECRET_ENV). Their
+# isolation is sessions.PLANNING_ALLOW and PLANNING_DENY.
 
 
-def params():
-    with open(os.path.join(PLUGIN, "config", "params.json")) as fh:
-        return json.load(fh)
+def planning():
+    """The planning-session runner, from this module's settings as they are at the call (tests point them at a
+    sandbox)."""
+    return sessions.Planning(sessions.Roles(ROLE_TIER, MUST_CALL_CBM), params=params, worktrees=WORKTREES,
+                             cbm_root=CBM_ROOT, mcp_dir=MCP_DIR, locks=LOCKS, transcripts=TRANSCRIPTS,
+                             launcher=LAUNCHER, cbm=CBM)
 
 
-def sh(*cmd, cwd=None, env=None, check=True, inp=None):
-    p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, input=inp)
-    if check and p.returncode != 0:
-        sys.exit(f"{' '.join(cmd)}: {p.stderr.strip()[-1500:] or p.stdout.strip()[-1500:]}")
-    return p.stdout.strip()
-
-
-def need(ok, msg):
-    if not ok:
-        sys.exit(msg)
-
-
-def now():
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-
-def read_json(path):
-    try:
-        with open(path) as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        return None
-    except ValueError as e:
-        sys.exit(f"{path} is not JSON: {e}")
-
-
-def write_json(path, doc):
-    with open(path, "w") as fh:
-        json.dump(doc, fh, indent=2)
-        fh.write("\n")
-
-
-def sha256(path):
-    with open(path, encoding="utf-8") as fh:
-        return hashlib.sha256(fh.read().encode()).hexdigest()
+def workspace(task_dir, st):
+    return sessions.Workspace(task_dir, st.get("task_id"))
 
 
 def state(task_dir):
@@ -124,93 +101,21 @@ def state(task_dir):
     return st
 
 
-def rule(tool, path, tree=False):
-    """A permission rule on an absolute path (`//abs/path`, or `//abs/path/**` for a tree)."""
-    return f"{tool}(/{os.path.abspath(path)}{'/**' if tree else ''})"
-
-
-def task_key(st):
-    return st["task_id"].lower()
-
-
-def cache_dir(st):
-    return CBM_ROOT or os.path.expanduser(params()["code_intelligence"]["cache_dir"])
-
-
-def planning_path(task_dir):
-    return os.path.join(task_dir, "planning.json")
-
-
-# The planning worktree and its index
-
-def origin_tip():
-    p = params()["repo"]
-    repo = os.path.expanduser(p["root"])
-    sh("git", "-C", repo, "fetch", "-q", "origin", p["default_branch"])
-    return sh("git", "-C", repo, "rev-parse", f"origin/{p['default_branch']}")
-
-
-def worktree(st, tip=None):
-    """(path, HEAD) of the task's planning worktree: a detached checkout of origin/<default>, created at the
-    current tip when missing, moved to `tip` when one is given, and otherwise left where it is."""
-    repo = os.path.expanduser(params()["repo"]["root"])
-    wt = os.path.join(WORKTREES, f"{task_key(st)}-plan")
-    if os.path.isdir(wt):
-        if tip:
-            sh("git", "-C", wt, "checkout", "-q", "--detach", tip)
-        return wt, sh("git", "-C", wt, "rev-parse", "HEAD")
-    tip = tip or origin_tip()
-    os.makedirs(WORKTREES, exist_ok=True)
-    sh("git", "-C", repo, "worktree", "add", "-q", "--detach", wt, tip)
-    return wt, tip
-
-
-def cbm(st, tool, args):
-    cmd = CBM or ["npx", "-y", f"codebase-memory-mcp@{params()['code_intelligence']['version']}"]
-    out = sh(*cmd, "cli", "--quiet", tool, env=dict(os.environ, CBM_CACHE_DIR=cache_dir(st)), inp=json.dumps(args))
-    try:
-        return json.loads(out)
-    except ValueError:
-        return out
-
-
-def index(task_dir, st, wt, head):
-    """planning.json, after (re)indexing the worktree in the task's cache root when its HEAD moved."""
-    rec = read_json(planning_path(task_dir)) or {}
-    if rec.get("worktree") == wt and rec.get("indexed_head") == head and rec.get("cbm_project"):
-        return rec
-    t = time.monotonic()
-    project = cbm(st, "index_repository", {"repo_path": wt})["project"]
-    status = cbm(st, "index_status", {"project": project})
-    text = status if isinstance(status, str) else json.dumps(status)
-    root = next((line.split("root_path: ", 1)[1].strip().strip('",') for line in text.splitlines()
-                 if "root_path: " in line), None)
-    need(os.path.realpath(root or "") == os.path.realpath(wt),
-         f"index root {root!r} is not the planning worktree {wt}: refusing to let roles query it")
-    rec.update(worktree=wt, base=head, default_branch=params()["repo"]["default_branch"], cbm_cache_dir=cache_dir(st),
-               cbm_project=project, indexed_head=head, indexed_at=now(), index_secs=round(time.monotonic() - t, 1))
-    write_json(planning_path(task_dir), rec)
-    print(f"indexed {wt} at {head[:12]} as {project} in {rec['index_secs']}s")
-    return rec
-
-
-@contextlib.contextmanager
-def cbm_lock():
-    """One planning session (and index) at a time: each task has its own cache root, and one daemon per machine
-    serves only one root."""
-    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-    with open(LOCK, "w") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"waiting for {LOCK}: another planning session is running", flush=True)
-            fcntl.flock(fh, fcntl.LOCK_EX)
-        yield
+def plan_lock(task_dir, st):
+    return planning().lock(workspace(task_dir, st))
 
 
 def prepare(task_dir, st, tip=None):
-    wt, head = worktree(st, tip)
-    return index(task_dir, st, wt, head)
+    return planning().prepare(workspace(task_dir, st), tip)
+
+
+def launch(task_dir, st, rec, role, mode, **kw):
+    """Run one headless session of `role` in the planning worktree (call under plan_lock); return its result."""
+    return planning().launch(workspace(task_dir, st), rec, role, mode, **kw)
+
+
+def cbm_usage(worktree_path, session_id):
+    return sessions.cbm_usage(TRANSCRIPTS, worktree_path, session_id)
 
 
 # Inputs
@@ -268,38 +173,6 @@ def requirement_files(task_dir, st):
     return files
 
 
-def keep_answers(task_dir, role, src):
-    need(os.path.isfile(src), f"--answers {src}: no such file")
-    d = os.path.join(task_dir, "answers")
-    os.makedirs(d, exist_ok=True)
-    n = len(glob.glob(os.path.join(d, f"{role}-*.md"))) + 1
-    dest = os.path.join(d, f"{role}-{n}.md")
-    shutil.copy(src, dest)
-    return os.path.abspath(dest)
-
-
-def check_script(task_dir, name, commands):
-    """The one command a role runs to check its output: each gate in turn. Exit 1 when any fails; 3 when none fails
-    but one could not be computed in this session (no credentials or network here; the orchestrator runs it again)."""
-    d = os.path.join(task_dir, "briefs")
-    os.makedirs(d, exist_ok=True)
-    path = os.path.abspath(os.path.join(d, f"check-{name}.sh"))
-    lines = ["#!/bin/sh", "# Written by plan-run.py: the gates this role runs on its own output.", "rc=0", "unc=0",
-             "gate() {", '  "$@"; c=$?', '  if [ $c -eq 3 ]; then unc=1; echo "UNCOMPUTABLE $(basename "$1"): fix it if the '
-             'message names your output; otherwise the orchestrator reruns it"; elif [ $c -ne 0 ]; then rc=1; fi', "}"]
-    for cmd in commands:
-        lines.append(cmd if cmd.startswith("python3 ") else "gate " + cmd)
-    lines += ['[ $rc -ne 0 ] && exit 1', '[ $unc -ne 0 ] && exit 3', "exit 0"]
-    with open(path, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-    os.chmod(path, 0o755)
-    return path
-
-
-def gate_cmd(name, task_dir):
-    return f"{shlex.quote(os.path.join(GATES, name))} --task-dir {shlex.quote(os.path.abspath(task_dir))}"
-
-
 def plan_checks(task_dir, record):
     """Plan gates the planner can pass itself (critic-clear and record-immutable come after it). In stage plan
     it records the plan first; a re-plan is recorded by the orchestrator with plan-revised, after the critic."""
@@ -311,139 +184,13 @@ def plan_checks(task_dir, record):
     return cmds + [gate_cmd(g, task_dir) for g in ("validate-plan", "outline-length", "overlap-check")]
 
 
-# Permissions and the session
-
-def repo_denies(task_dir):
-    """Read denies for the live checkout, which is not what the roles plan against: every top-level entry but the one
-    holding the task dir (`<repo>/.closedloop-ai/delivery/<task>`), which they must read."""
-    repo = os.path.abspath(os.path.expanduser(params()["repo"]["root"]))
-    if not os.path.isdir(repo):
-        return []
-    real, task = os.path.realpath(repo), os.path.realpath(task_dir)
-    if not task.startswith(real + os.sep):
-        return [rule("Read", repo, tree=True)]
-    keep = os.path.relpath(task, real).split(os.sep)[0]
-    return [rule("Read", os.path.join(repo, e), tree=os.path.isdir(os.path.join(repo, e)))
-            for e in sorted(os.listdir(repo)) if e != keep]
-
-
-def permissions(task_dir, writes, check):
-    """(allowed, disallowed): read-only but for `writes` [(path, is_tree)], plus the role's check script."""
-    allow = list(ALLOW)
-    for path, tree in writes:
-        allow += [rule("Write", path, tree), rule("Edit", path, tree)]
-    if check:
-        allow.append(f"Bash({check})")
-    return allow, DENY + [rule("Read", os.path.join(task_dir, "runs"), tree=True)] + repo_denies(task_dir)
-
-
-# Roles whose rules rest on the index's traces (planning.md §2: trace_path for every caller), so a run that never
-# called it is invalid. The analyst checks the issue's claims, often literal line references a text search settles:
-# its run is valid when the index was there to use (ISS-1: two analyst runs had it and grepped instead).
-MUST_CALL_CBM = ("planner", "plan-critic")
-
-
-def cbm_usage(worktree_path, session_id):
-    """(codebase-memory-mcp calls, whether its tools were available) from a session's transcript, or (None, None)
-    when there is no transcript. Available: a request offered an mcp__cbm__ tool, or ToolSearch returned one."""
-    path = os.path.join(TRANSCRIPTS, re.sub(r"[^A-Za-z0-9]", "-", worktree_path), f"{session_id}.jsonl")
-    if not session_id or not os.path.exists(path):
-        return None, None
-    n, available = 0, False
-    with open(path) as fh:
-        for line in fh:
-            d = json.loads(line)
-            if d.get("type") == "api-request-shape":
-                tools = (d.get("shape") or {}).get("tools") or []
-                available = available or any(str(t.get("name", "")).startswith("mcp__cbm__") for t in tools)
-                continue
-            content = (d.get("message") or {}).get("content")
-            for b in content if isinstance(content, list) else []:
-                if d.get("type") == "assistant" and b.get("type") == "tool_use" and \
-                        b.get("name", "").startswith("mcp__cbm__"):
-                    n += 1
-                if b.get("type") == "tool_result" and isinstance(b.get("content"), list):
-                    available = available or any(r.get("type") == "tool_reference" and
-                                                 str(r.get("tool_name", "")).startswith("mcp__cbm__")
-                                                 for r in b["content"] if isinstance(r, dict))
-    return n, available or n > 0
-
-
-def runs_dir(task_dir):
-    d = os.path.join(task_dir, "runs")
-    os.makedirs(d, exist_ok=True)
-    return d
-
-
-def last_session(task_dir, role):
-    """The session id of the role's latest run that has one, or None."""
+def last_replan_of(task_dir):
+    """The merged unit the latest planner run re-planned for (a replan, or answers resuming one), else None."""
     for meta in sorted(glob.glob(os.path.join(runs_dir(task_dir), "*.meta.json")), reverse=True):
-        if (read_json(meta) or {}).get("role") != role:
-            continue
-        try:
-            with open(meta[:-len(".meta.json")] + ".json") as fh:
-                sid = json.load(fh).get("session_id")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if sid:
-            return sid
+        m = read_json(meta) or {}
+        if m.get("role") == "planner":
+            return m.get("merged_unit") if str(m.get("mode", "")).startswith("replan") else None
     return None
-
-
-def launch(task_dir, st, rec, role, mode, *, writes, check, model=None, brief=None, resume=None, rnd=None, meta=None):
-    """Run one headless session of `role` in the planning worktree (call under cbm_lock); return its result."""
-    p = params()
-    tier = model or ROLE_TIER[role]
-    runs = runs_dir(task_dir)
-    n = len(glob.glob(os.path.join(runs, "*.meta.json"))) + 1
-    stem = f"{n:03d}-{role}-{mode}" + (f"-r{rnd}" if rnd else "")
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
-    os.makedirs(MCP_DIR, exist_ok=True)
-    env.update(DELIVERY_MCP_SERVERS="cbm", DELIVERY_CBM_CACHE_DIR=cache_dir(st), MCP_TIMEOUT="180000",
-               DELIVERY_MCP_FILE=os.path.join(MCP_DIR, f"{task_key(st)}-plan.json"))
-    allow, deny = permissions(task_dir, writes, check)
-    cmd = [LAUNCHER, "-p", "--agent", f"delivery:{role}", "--model", p["models"][tier], "--output-format", "json",
-           "--permission-mode", "default", "--allowedTools", *allow, "--disallowedTools", *deny,
-           "--add-dir", os.path.abspath(task_dir), "--add-dir", REFERENCES, "--add-dir", SKELETONS]
-    if resume:
-        cmd += ["--resume", resume[0], "--", resume[1]]
-    else:
-        cmd += ["--", "Your task:\n" + json.dumps(brief, indent=2)]
-        write_json(os.path.join(runs, stem + ".brief.json"), brief)
-    write_json(os.path.join(runs, stem + ".meta.json"), dict(
-        {"role": role, "mode": mode, "tier": tier, "model": p["models"][tier], "round": rnd, "started_at": now(),
-         "base": rec["base"], "cbm_project": rec["cbm_project"], "resumed_session": resume[0] if resume else None},
-        **(meta or {})))
-    print(f"{role} {mode} ({tier}) in {rec['worktree']} at {rec['base'][:12]}", flush=True)
-    t0 = time.time()
-    try:
-        proc = subprocess.run(cmd, cwd=rec["worktree"], env=env, capture_output=True, text=True, timeout=ROLE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        sys.exit(f"{role}: killed after {ROLE_TIMEOUT // 60} minutes; rerun it")
-    with open(os.path.join(runs, stem + ".json"), "w") as fh:
-        fh.write(proc.stdout)
-    with open(os.path.join(runs, stem + ".err"), "w") as fh:
-        fh.write(proc.stderr)
-    try:
-        r = json.loads(proc.stdout)
-    except ValueError:
-        sys.exit(f"{role}: exit {proc.returncode}; see runs/{stem}.err")
-    calls, available = cbm_usage(rec["worktree"], r.get("session_id"))
-    print(f"{role}: turns={r.get('num_turns')} cost=${r.get('total_cost_usd') or 0:.2f} "
-          f"secs={int(time.time() - t0)} models={list((r.get('modelUsage') or {}).keys())} "
-          f"cbm_calls={'unknown' if calls is None else calls} result={str(r.get('result'))[:400]}")
-    if role in MUST_CALL_CBM:
-        need(calls != 0, f"{role}: INVALID: the session made no codebase-memory-mcp call, so its traces did not "
-                         f"come from the code index; see runs/{stem}.json and rerun")
-    else:
-        need(available is not False, f"{role}: INVALID: the code index's tools were never available to the session "
-                                     f"(they did not connect); see runs/{stem}.json and rerun")
-    return r
-
-
-def outputs(task_dir, *rels):
-    missing = [r for r in rels if not os.path.exists(os.path.join(task_dir, r))]
-    need(not missing, f"the session wrote no {', '.join(missing)}; see the run's record in runs/")
 
 
 # Subcommands
@@ -474,7 +221,13 @@ def cmd_requirements(a):
                                          f"{st['stage']}")
     need(st["source"], "state.json has no source slugs: nothing to review (transition.py init --source SLUG)")
     out = os.path.abspath(os.path.join(a.task_dir, "requirements"))
-    if a.answers:
+    critique = None
+    if a.critique:
+        need(os.path.exists(os.path.join(out, "readiness.json")), "--critique revises a finished output, and "
+             "requirements/readiness.json does not exist: run requirements first")
+        critique = critique_round_allowed(a.task_dir, a.extra_rounds or 0)
+        sources = snapshot(a.task_dir, st)
+    elif a.answers:
         need(os.path.exists(os.path.join(out, "readiness.json")),
              "--answers applies to a finished output, and requirements/readiness.json does not exist: run "
              "requirements first")
@@ -485,10 +238,11 @@ def cmd_requirements(a):
     architecture = approved_architecture(a.task_dir, st)
     os.makedirs(os.path.join(out, "issues"), exist_ok=True)
     check = check_script(a.task_dir, "requirements", [gate_cmd("spec-valid", a.task_dir)])
-    with cbm_lock():
+    with plan_lock(a.task_dir, st):
         rec = prepare(a.task_dir, st)
         brief = {"task_id": st["task_id"], "role": "requirements-analyst", "mode": "review",
-                 "focus": "answers" if a.answers else "all", "sources": sources, "repo_root": rec["worktree"],
+                 "focus": "critique" if critique else "answers" if a.answers else "all", "sources": sources,
+                 "repo_root": rec["worktree"],
                  "base_commit": rec["base"], "cbm_project": rec["cbm_project"],
                  "rules": os.path.join(REFERENCES, "requirements.md"),
                  "skeletons": {"issue": os.path.join(SKELETONS, "issue.md"),
@@ -496,9 +250,12 @@ def cmd_requirements(a):
                  "out_dir": out, "gates": [check]}
         if a.answers:
             brief["answers"] = answers
+        if critique:
+            brief["critique"] = critique
         if architecture:
             brief["architecture"] = architecture
-        launch(a.task_dir, st, rec, "requirements-analyst", "answers" if a.answers else "review", brief=brief,
+        launch(a.task_dir, st, rec, "requirements-analyst",
+               "critique" if critique else "answers" if a.answers else "review", brief=brief,
                check=check, model=a.model,
                writes=[(os.path.join(out, "issues"), True), (os.path.join(out, "readiness.json"), False)])
     outputs(a.task_dir, "requirements/readiness.json")
@@ -525,14 +282,14 @@ def planner_brief(task_dir, st, rec, mode, check, reqs):
             "skeletons": {k: os.path.join(SKELETONS, f) for k, f in
                           (("plan", "plan.md"), ("record", "record.md"), ("verdict", "verdict.json"))},
             "out_dir": os.path.abspath(task_dir),
-            "limits": {"unit_soft_lines": p["pr_soft_lines"], "unit_hard_lines": p["pr_hard_lines"],
+            "limits": {"unit_soft_lines": p["pr_target_lines"][1], "unit_hard_lines": p["pr_hard_lines"],
                        "outline_lines": p["outline_lines"]},
             "gates": [check]}
 
 
 def unfixed_findings(task_dir, plan):
     """The critic's blocking and should_fix findings on this exact plan text: no revise answered them, so a re-plan
-    must (ISS-14: one folded into a brief, not the plan, came back on the next critic round)."""
+    must (ISS-13: one folded into a brief, not the plan, came back on the next critic round)."""
     doc = read_json(os.path.join(task_dir, "critic", "findings.json"))
     if not doc or validate("findings", doc)[0] or doc["plan_sha256"] != sha256(plan):
         return []
@@ -545,29 +302,13 @@ def planner_writes(task_dir):
             (os.path.join(t, "verdict.json"), False)]
 
 
-def same_sha(x, y):
-    x, y = (x or "").lower(), (y or "").lower()
-    return min(len(x), len(y)) >= 7 and (x.startswith(y) or y.startswith(x))
-
-
-def rounds(d, kind):
-    """Every round of a unit's review.json or triage.json: the r<n> archives, then the current one."""
-    docs = [read_json(p) for p in sorted(glob.glob(os.path.join(d, f"{kind}-r*.json")))]
-    docs.append(read_json(os.path.join(d, f"{kind}.json")))
-    out = []
-    for doc in docs:
-        if doc and doc not in out:
-            out.append(doc)
-    return out
-
-
 def fixed_findings(task_dir, uid):
     """Review and PR findings that triage marked fix, over every round, each with what the finding said."""
     d = os.path.join(task_dir, "units", uid)
-    reviews = rounds(d, "review")
+    reviews = unit_records.distinct_rounds(d, "review")
     pr = {f["id"]: f for f in (read_json(os.path.join(d, "pr-threads.json")) or {}).get("findings") or []}
     out = []
-    for t in rounds(d, "triage"):
+    for t in unit_records.distinct_rounds(d, "triage"):
         review = next((r for r in reviews if same_sha(r.get("commit"), t.get("review_commit"))), None)
         found = {f["id"]: f for f in (review or {}).get("findings", [])}
         for item in t.get("items", []):
@@ -598,7 +339,7 @@ def merged_evidence(task_dir, st, uid):
         if w["unit"] == uid and w["path"] not in {x["path"] for x in widenings}:
             widenings.append({"path": w["path"], "reason": w["reason"]})
     d = os.path.join(task_dir, "units", uid)
-    triage_files = sorted(glob.glob(os.path.join(d, "triage-r*.json"))) + glob.glob(os.path.join(d, "triage.json"))
+    triage_files = unit_records.archives(d, "triage") + glob.glob(unit_records.current(d, "triage"))
     return {"merged_unit": {"id": uid, "title": u["title"], "merge_commit": u["merge_commit"], "base": u.get("base"),
                             "branch": u.get("branch"), "pr": u.get("pr"), "churn": u.get("churn")},
             "verdict": {"path": os.path.abspath(os.path.join(task_dir, rel)), "status": verdict["status"],
@@ -621,6 +362,22 @@ def keep_recorded_plan(task_dir, st, path):
     return version, arch
 
 
+def version_recorded_at(task_dir):
+    """Epoch seconds when the task's plan was last recorded or the task entered stage plan (state history), else 0."""
+    import calendar
+    st = state(task_dir)
+    # A refused advance or plan-revised is logged with `to` equal to `from`: it recorded nothing, so it starts no
+    # new budget.
+    at = [h.get("at") or "" for h in st.get("history") or [] if h.get("unit") is None
+          and str(h.get("to", "")).startswith("plan") and h.get("to") != h.get("from")]
+    if not at:
+        return 0
+    try:
+        return calendar.timegm(time.strptime(max(at)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return 0
+
+
 def critic_round(task_dir, plan, extra_rounds=0):
     """Archive critic/findings.json as findings.r<n>.json, with the plan it reviewed as plan.r<n>.md; return n.
     Findings already archived (a revise rerun) keep their round."""
@@ -633,24 +390,27 @@ def critic_round(task_dir, plan, extra_rounds=0):
     need(doc["plan_sha256"] == sha256(plan), "critic/findings.json reviewed a different plan text: run the critic on "
                                             "the current plan first")
     # Only a blocking finding is worth a planner and critic round (15-20 minutes): should_fix findings go to the
-    # implementer in the units' briefs (unit-run.py brief). ISS-3 revised twice for should_fix findings alone.
+    # implementer in the units' briefs (unit-run.py brief). ISS-8 revised twice for should_fix findings alone.
     need(any(f["grade"] == "blocking" for f in doc["findings"]),
          "nothing to revise: the critic's findings hold no blocking finding; its should_fix findings go to the "
          "units' briefs (unit-run.py brief), so the plan proceeds as it is")
-    n = len(glob.glob(os.path.join(d, "findings.r*.json")))
-    if n and read_json(os.path.join(d, f"findings.r{n}.json")) == doc:
-        return n
-    n += 1
-    # A plan still blocked after this many rounds is not converging, and another revise rarely makes it: ISS-2
+    kept = sessions.archived_round(d, doc)
+    if kept:
+        return kept
+    n = sessions.critic_rounds(d) + 1
+    # A plan still blocked after this many rounds is not converging, and another revise rarely makes it: ISS-6
     # took 10 rounds (~$65, 90 minutes), most of them on false claims each revision added. Escalate instead.
-    cap = params()["budgets"].get("critic_rounds", 3)
-    need(n <= cap + extra_rounds, f"the plan is still blocked after {n - 1} critic round(s) (budget {cap}): do not "
+    # The budget is per plan version: rounds archived since the plan (or its last re-plan) was last recorded. Counted
+    # across the task, one blocking finding on ISS-10's second re-plan spent it.
+    cap = sessions.critic_budget(params)
+    since = version_recorded_at(task_dir)
+    used = sum(1 for f in glob.glob(os.path.join(d, "findings.r*.json")) if os.path.getmtime(f) >= since) + 1
+    need(used <= cap + extra_rounds, f"the plan is still blocked after {used - 1} critic round(s) on this version "
+         f"(budget {cap}): do not "
          "revise again. Escalate in the digest (orchestrator.md, plan does not converge): what each round's blocking "
          "findings were about, and the choices: narrow or split the issue, send the open design to the architect, or "
          "grant more rounds (planner --mode revise --extra-rounds N, on the operator's word only)")
-    shutil.copy(path, os.path.join(d, f"findings.r{n}.json"))
-    shutil.copy(plan, os.path.join(d, f"plan.r{n}.md"))
-    return n
+    return sessions.keep_critic_round(d, n, plan, "plan")
 
 
 def cmd_planner(a):
@@ -677,9 +437,13 @@ def cmd_planner(a):
                        "plan (callers traced, 'as today' behaviour read in the code, never assumed). A new mechanism "
                        "or field defines its full shape in the unit that produces it, and every unit that reads it is "
                        "checked against that shape. Most blocking findings in long critic loops were about text the "
-                       "previous revision added unchecked (ISS-2: 10 rounds). "
+                       "previous revision added unchecked (ISS-6: 10 rounds). "
                        f"Run the gates again ({check}) and rewrite the verdict.")
-    elif a.answers and last_session(a.task_dir, "planner"):
+    elif a.answers and last_session(a.task_dir, "planner") and (a.mode != "replan" or
+                                                               last_replan_of(a.task_dir) == a.merged_unit):
+        # Answers to the questions the last session asked. A replan for a newly merged unit is a new session (with
+        # the answers in its brief): resuming U1's replan for U2 skipped the new tip, U2's evidence and the archive
+        # of the recorded plan (ISS-10).
         answers = keep_answers(a.task_dir, "planner", a.answers)
         resume = (last_session(a.task_dir, "planner"),
                   f"The human answered your questions in {answers}. Treat the answers as requirements, finish the "
@@ -690,7 +454,7 @@ def cmd_planner(a):
         planned = [u["id"] for u in st["units"] if u["status"] == "planned"]
         need(planned, "no unit is at planned: nothing to re-plan")
         extra = merged_evidence(a.task_dir, st, a.merged_unit)
-        tip = origin_tip()
+        tip = planning().origin_tip()
         merge = extra["merged_unit"]["merge_commit"]
         repo = os.path.expanduser(params()["repo"]["root"])
         anc = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", merge, tip], capture_output=True)
@@ -703,11 +467,12 @@ def cmd_planner(a):
                      units=[{"id": u["id"], "title": u["title"], "status": u["status"], "depends_on": u["depends_on"]}
                             for u in st["units"]])
     reqs = None if resume else requirement_files(a.task_dir, st)
-    with cbm_lock():
+    with plan_lock(a.task_dir, st):
         rec = prepare(a.task_dir, st, tip)
         if resume:
             launch(a.task_dir, st, rec, "planner", a.mode if a.mode == "revise" else f"{a.mode}-answers",
-                   writes=writes, check=check, model=a.model, resume=resume, rnd=rnd)
+                   writes=writes, check=check, model=a.model, resume=resume, rnd=rnd,
+                   meta={"merged_unit": a.merged_unit} if a.merged_unit else None)
         else:
             brief = dict(planner_brief(a.task_dir, st, rec, a.mode, check, reqs), **extra)
             if a.answers:
@@ -730,7 +495,7 @@ def cmd_critic(a):
     os.makedirs(os.path.join(a.task_dir, "critic"), exist_ok=True)
     out = os.path.abspath(os.path.join(a.task_dir, "critic", "findings.json"))
     reqs = requirement_files(a.task_dir, st)
-    with cbm_lock():
+    with plan_lock(a.task_dir, st):
         rec = prepare(a.task_dir, st)
         brief = {"task_id": st["task_id"], "role": "plan-critic", "plan": plan,
                  "records": os.path.join(os.path.dirname(plan), "records"),
@@ -753,34 +518,140 @@ def cmd_critic(a):
          "critic/findings.json carries a plan_sha256 that is not plan.md's: critic-clear will refuse it; rerun the critic")
 
 
+def critique_applies(st):
+    """True for a PRD set (a PRD among the sources) and for a task on a params requirements_critique track."""
+    cfg = params().get("requirements_critique") or {}
+    return any(str(s).upper().startswith("PRD-") for s in st.get("source") or []) or \
+        st.get("track") in (cfg.get("tracks") or [])
+
+
+def critic_dir(task_dir):
+    d = os.path.join(task_dir, "requirements", "critic")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def critique_rounds(task_dir):
+    """The compare rounds the critic has finished: the archived ones plus the current findings.json."""
+    d = os.path.join(task_dir, "requirements", "critic")
+    return len(glob.glob(os.path.join(d, "findings.r*.json"))) + int(os.path.exists(os.path.join(d, "findings.json")))
+
+
+def critique_round_allowed(task_dir, extra_rounds):
+    """The findings file the analyst answers; refuses with nothing blocking, or past the round budget."""
+    path = os.path.abspath(os.path.join(task_dir, "requirements", "critic", "findings.json"))
+    doc = read_json(path)
+    need(doc is not None, "no requirements/critic/findings.json: run req-critic --phase compare first")
+    open_ = [f for f in doc.get("findings") or [] if f.get("grade") in ("blocking", "should_fix")]
+    need(open_, "the critic's findings have nothing blocking or should_fix to answer")
+    budget_ = params()["budgets"].get("critic_rounds", 3) + extra_rounds
+    blocked = any(f.get("grade") == "blocking" for f in open_)
+    need(not blocked or critique_rounds(task_dir) < budget_,
+         f"{critique_rounds(task_dir)} critic rounds and still blocked (budgets.critic_rounds {budget_}): put it to "
+         "the operator in the digest as one question, with what each round's blocking findings were about, and the "
+         "choices: narrow or split the work, the operator settles the open point, or more rounds (--extra-rounds N)")
+    return path
+
+
+def source_shas(task_dir):
+    doc = read_json(os.path.join(task_dir, "requirements", "sources.json")) or {"sources": []}
+    return [{k: s[k] for k in ("slug", "version", "file", "sha256")} for s in doc["sources"]]
+
+
+def cmd_req_critic(a):
+    st = state(a.task_dir)
+    need(critique_applies(st), f"task {st['task_id']} is on track {st['track']} and names no PRD: no requirements "
+                               "critique (params requirements_critique.tracks)")
+    want = "close" if a.phase == "reconcile" else "requirements"
+    need(st["stage"] == want, f"req-critic --phase {a.phase} runs in stage {want}; task {st['task_id']} is in stage "
+                              f"{st['stage']}")
+    req = os.path.abspath(os.path.join(a.task_dir, "requirements"))
+    d = os.path.abspath(critic_dir(a.task_dir))
+    expected, findings = os.path.join(d, "expected.json"), os.path.join(d, "findings.json")
+    readiness, issues = os.path.join(req, "readiness.json"), os.path.join(req, "issues")
+    cfg = params().get("requirements_critique") or {}
+    common = {"task_id": st["task_id"], "role": "requirements-critic", "phase": a.phase,
+              "rules": os.path.join(REFERENCES, "requirements-critique.md"),
+              "escalation": os.path.join(REFERENCES, "escalation.md"),
+              "production_profile": cfg.get("production_profile"), "expected_file": expected}
+    if a.phase == "derive":
+        sources = source_shas(a.task_dir)
+        need(sources, "requirements/sources.json has no sources: run requirements first (it fetches them)")
+        with plan_lock(a.task_dir, st):
+            rec = prepare(a.task_dir, st)
+            brief = dict(common, sources=sources, repo_root=rec["worktree"], base_commit=rec["base"],
+                         cbm_project=rec["cbm_project"],
+                         skeletons={"expected": os.path.join(SKELETONS, "req-expected.json")})
+            blind = [rule("Read", issues, tree=True), rule("Read", readiness)]
+            r = launch(a.task_dir, st, rec, "requirements-critic", "derive", writes=[(expected, False)], check=None,
+                       model=a.model, brief=brief, deny=blind)
+        seen = sessions.touched(TRANSCRIPTS, rec["worktree"], r.get("session_id"),
+                                [readiness, issues + os.sep, "readiness.json"])
+        if seen:
+            if os.path.exists(expected):
+                os.rename(expected, expected + ".invalid")
+            sys.exit(f"requirements-critic derive: INVALID: the blind phase touched the analyst's output ({', '.join(seen)}); "
+                     "its expected.json was set aside as expected.json.invalid; rerun the phase")
+        outputs(a.task_dir, "requirements/critic/expected.json")
+        return
+    if a.phase == "compare":
+        need(os.path.exists(expected), "no requirements/critic/expected.json: run req-critic --phase derive first")
+        need(os.path.exists(readiness), "no requirements/readiness.json: the analyst has not run")
+        prior = None
+        if os.path.exists(findings):
+            n = len(glob.glob(os.path.join(d, "findings.r*.json"))) + 1
+            os.rename(findings, os.path.join(d, f"findings.r{n}.json"))
+            reviewed = os.path.join(d, "reviewed-readiness.json")
+            if os.path.exists(reviewed):
+                os.rename(reviewed, os.path.join(d, f"readiness.r{n}.json"))
+            prior = {"round": n, "findings": os.path.join(d, f"findings.r{n}.json"),
+                     "readiness": os.path.join(d, f"readiness.r{n}.json")}
+        with plan_lock(a.task_dir, st):
+            rec = prepare(a.task_dir, st)
+            brief = dict(common, readiness=readiness, issues_dir=issues, findings_file=findings,
+                         skeletons={"findings": os.path.join(SKELETONS, "req-findings.json")})
+            if prior:
+                brief["previous_round"] = prior
+            sid = last_session(a.task_dir, "requirements-critic")
+            prompt = "Phase compare. Your task:\n" + json.dumps(brief, indent=2)
+            launch(a.task_dir, st, rec, "requirements-critic", "compare", writes=[(findings, False)], check=None,
+                   model=a.model, brief=brief, resume=(sid, prompt) if sid else None,
+                   rnd=(prior or {}).get("round", 0) + 1)
+        outputs(a.task_dir, "requirements/critic/findings.json")
+        shutil.copy(readiness, os.path.join(d, "reviewed-readiness.json"))
+        need((read_json(findings) or {}).get("readiness_sha256") == sha256(readiness),
+             "requirements/critic/findings.json carries a readiness_sha256 that is not readiness.json's: the gate "
+             "will refuse it; rerun the compare")
+        return
+    need(os.path.exists(expected), "no requirements/critic/expected.json: this task had no requirements critique")
+    out = os.path.join(d, "reconcile.json")
+    with plan_lock(a.task_dir, st):
+        rec = prepare(a.task_dir, st)
+        brief = dict(common, findings_file=findings, units=os.path.abspath(os.path.join(a.task_dir, "units")),
+                     reconcile_file=out, repo_root=rec["worktree"], cbm_project=rec["cbm_project"],
+                     skeletons={"reconcile": os.path.join(SKELETONS, "req-reconcile.json")})
+        launch(a.task_dir, st, rec, "requirements-critic", "reconcile", writes=[(out, False)], check=None,
+               model=a.model, brief=brief)
+    outputs(a.task_dir, "requirements/critic/reconcile.json")
+
+
 def cmd_teardown(a):
     st = state(a.task_dir)
     need(st["stage"] in ("close", "closed") or st["status"] == "abandoned",
          f"task {st['task_id']} is in stage {st['stage']}: the planning worktree stays until close (re-plans use it)")
-    rec = read_json(planning_path(a.task_dir)) or {}
-    wt = os.path.join(WORKTREES, f"{task_key(st)}-plan")
-    if os.path.isdir(wt):
-        sh("git", "-C", os.path.expanduser(params()["repo"]["root"]), "worktree", "remove", "--force", wt)
-        print(f"removed {wt}")
-    if rec.get("cbm_project"):
-        cbm(st, "delete_project", {"project": rec["cbm_project"]})
-        print(f"removed the planning index {rec['cbm_project']} from {cache_dir(st)}")
-    mcp = os.path.join(MCP_DIR, f"{task_key(st)}-plan.json")
-    if os.path.exists(mcp):
-        os.remove(mcp)
-    if rec:
-        rec["torn_down_at"] = now()
-        write_json(planning_path(a.task_dir), rec)
+    planning().teardown(workspace(a.task_dir, st), "removed the planning index {project} from {cache}")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("requirements", "planner", "critic", "teardown"))
+    ap.add_argument("cmd", choices=("requirements", "planner", "critic", "req-critic", "teardown"))
+    ap.add_argument("--phase", choices=("derive", "compare", "reconcile"), help="req-critic only")
+    ap.add_argument("--critique", action="store_true", help="requirements: the analyst answers the critic's findings")
     ap.add_argument("--task-dir", required=True)
     ap.add_argument("--mode", choices=("plan", "revise", "replan"), help="planner only; default plan")
     ap.add_argument("--answers", help="requirements, planner plan|replan: a file of the operator's answers")
-    ap.add_argument("--extra-rounds", type=int, help="planner revise: critic rounds past the budget, granted by the "
-                                                     "operator")
+    ap.add_argument("--extra-rounds", type=int, help="planner revise, requirements --critique: critic rounds past the "
+                                                     "budget, granted by the operator")
     ap.add_argument("--merged-unit", help="planner --mode replan: the unit that merged")
     ap.add_argument("--model", choices=("haiku", "sonnet", "opus", "fable"))
     a = ap.parse_args(argv)
@@ -791,9 +662,13 @@ def main(argv=None):
         ap.error("--merged-unit goes with planner --mode replan")
     if a.answers and not (a.cmd == "requirements" or (a.cmd == "planner" and a.mode != "revise")):
         ap.error("--answers goes with requirements, or planner --mode plan|replan")
+    if (a.cmd == "req-critic") != bool(a.phase):
+        ap.error("--phase goes with req-critic, and req-critic needs it")
+    if a.critique and (a.cmd != "requirements" or a.answers):
+        ap.error("--critique goes with requirements, without --answers")
     if a.model and a.cmd == "teardown":
         ap.error("--model does not apply to teardown")
-    {"requirements": cmd_requirements, "planner": cmd_planner, "critic": cmd_critic,
+    {"requirements": cmd_requirements, "planner": cmd_planner, "critic": cmd_critic, "req-critic": cmd_req_critic,
      "teardown": cmd_teardown}[a.cmd](a)
 
 

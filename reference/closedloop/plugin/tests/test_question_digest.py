@@ -22,7 +22,7 @@ GATE = {"result": "uncomputable", "commit": None, "at": "2026-12-10T00:00:00Z", 
 
 RECORD = """# ADR: Seed owners at session push
 
-**Status:** {status} | **Relates to:** ISS-21 | **Supersedes:** none
+**Status:** {status} | **Relates to:** ISS-1 | **Supersedes:** none
 
 ## Decision
 
@@ -55,7 +55,7 @@ U2 changes.
 
 
 def question(qid, **over):
-    q = {"id": qid, "issue": "ISS-21", "trigger": "requirement_gap", "text": "Which toast shows on a refused link?",
+    q = {"id": qid, "issue": "ISS-1", "trigger": "requirement_gap", "text": "Which toast shows on a refused link?",
          "why": "Users see a generic error today.", "options": ["Per-case copy — four strings to approve",
                                                                 "Generic toast — none"],
          "recommendation": "Per-case copy", "default": "Generic toast", "blocks": [], "answer": None}
@@ -194,7 +194,7 @@ class Digest(unittest.TestCase):
         self.assertEqual(self.run_d("w2")[0], 10)
 
     def test_a_digest_asks_only_about_the_tasks_it_names_and_not_about_merged_units(self):
-        # PRD-3's first session was asked to sample ISS-1's declines on two merged units.
+        # PRD-2's first session was asked to sample ISS-5's declines on two merged units.
         other = os.path.join(self.root, "T2")
         with redirect_stdout(io.StringIO()):
             transition.main(["init", other, "--task-id", "T2", "--track", "change", "--repo-root", self.tmp.name])
@@ -222,7 +222,7 @@ class Digest(unittest.TestCase):
         return code, buf.getvalue().strip()
 
     def test_a_unit_stage_question_goes_through_the_inbox(self):
-        # ISS-14 U2: how to pass a gate main had broken was asked in chat, outside any digest.
+        # ISS-13 U2: how to pass a gate main had broken was asked in chat, outside any digest.
         self.edit_state(lambda st: st.update(stage="units"))
         ask = ["add", "--subject", "U1:gate:quality:main-red", "--question", "How should U1 pass a test main broke?",
                "--fact", "The test also fails on main.", "--recommend", "Teach the gate", "--default", "U1 waits"]
@@ -287,7 +287,7 @@ class Digest(unittest.TestCase):
     def test_unit_at_its_rework_limit_must_be_escalated(self):
         def at_limit(st):
             st["stage"] = "units"
-            st["units"][0].update(status="triage", rework_rounds=transition.REWORK_LIMIT)
+            st["units"][0].update(status="triage", rework_rounds=transition.rework_limit(st, "U1"))
         self.edit_state(at_limit)
         self.put("units/U1/review.json", {
             "task_id": "T1", "unit_id": "U1", "round": 3, "commit": "a" * 40, "base": "c" * 40, "patch_id": "p",

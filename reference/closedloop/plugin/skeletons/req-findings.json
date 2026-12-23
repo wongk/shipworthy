@@ -1,0 +1,12 @@
+{
+  "task_id": "<task id>",
+  "readiness_sha256": "<shasum -a 256 of requirements/readiness.json as you read it>",
+  "summary": "<three sentences at most>",
+  "trace": [
+    {"requirement": "R-1", "issues": ["<ISS-n or NEW-n>"], "criteria": ["<KEY AC-n>"]},
+    {"requirement": "R-2", "issues": [], "criteria": [], "out_of_scope": "<why no issue carries it; the operator sees this on the scope screen>"}
+  ],
+  "findings": [
+    {"id": "F-1", "grade": "<blocking|should_fix|note>", "kind": "<missing_scenario|missing_requirement|contradiction|untestable|unmapped|scope|other>", "dimension": "<a scenario dimension, or coverage|consistency>", "requirement": "<R-n or null>", "scenario": "<S-n or null>", "issue": "<ISS-n, NEW-n, or set>", "text": "<what is missing or wrong, and what the analyst must add>", "evidence": ["<source section, issue Req n or AC-n, path or symbol>"]}
+  ]
+}

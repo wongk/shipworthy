@@ -3,6 +3,7 @@ test file's own location. Run: python3 -m unittest tests.test_related_tests"""
 import importlib.machinery
 import importlib.util
 import os
+import subprocess
 import tempfile
 import unittest
 
@@ -85,6 +86,34 @@ class RuntimeRootGuards(unittest.TestCase):
         src = 'import { readdirSync } from "node:fs";\nreaddirSync("apps/api/app/agent-sessions");\n'
         unit = self.select({"tools/guard.test.ts": src})
         self.assertEqual(unit, {"tools/guard.test.ts": "scans apps/api/app/agent-sessions"})
+
+
+class ChangedFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+        self.addCleanup(os.chdir, cwd)
+
+    def git(self, *argv):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_a_rename_changes_both_its_old_and_new_path(self):
+        # A test still importing the old path is the one the rename breaks.
+        self.git("init", "-q")
+        os.makedirs("src")
+        with open("src/a.ts", "w") as fh:
+            fh.write("export const a = 1;\nexport const b = 2;\nexport const c = 3;\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("mv", "src/a.ts", "src/b.ts")
+        self.git("commit", "-q", "-m", "rename")
+        changed, _ = rt.changed_files(base, False)
+        self.assertEqual(changed, ["src/a.ts", "src/b.ts"])
 
 
 if __name__ == "__main__":

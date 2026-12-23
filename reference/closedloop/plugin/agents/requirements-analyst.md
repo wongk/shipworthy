@@ -32,6 +32,12 @@ Your task message is a brief (JSON) naming:
     the depth rules §5 asks, then do the set checks. Prefix ids with each issue's number (`Q-1234-1`).
   - `answers`: `out_dir` holds a finished output and `answers` the human's answers. Apply them (below) and
     change nothing else.
+  - `critique`: `out_dir` holds a finished output and `critique` the requirements critic's findings on it
+    (`references/requirements-critique.md`). Answer every `blocking` and `should_fix` finding in the issue text
+    and `readiness.json`: add the criterion, requirement or scenario it names, settled as rules §3 says (a fill,
+    an assumption, or, only where §3 calls for one, a question). Where the critic is wrong, leave the text and
+    say why in a gap with `dimension` `consistency` that cites the finding id. Change nothing the findings do
+    not touch.
 - `architecture` (a PRD whose architecture the human approved): the approved architecture and its evidence.
   Split the work along it (rules §2a).
 - `out_dir`: where you write. Nothing outside it.

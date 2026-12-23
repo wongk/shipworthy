@@ -3,11 +3,17 @@
 
 Passes when `gh pr view <pr> --json state,mergeCommit,headRefOid` reports MERGED; the merge commit
 (and the unit's `merge_commit`, when set) is reachable from origin/<repo.default_branch> after a
-fetch; and the merged change's patch id equals the unit's `reviewed_patch`. A squash merge (one
-parent) is identified by `git show <merge_commit> | git patch-id --stable`, a merge commit (two
-parents) by `git diff <merge_commit>^1 <merge_commit> | git patch-id --stable`. On a mismatch the
-gate prints each file whose diff differs between the reviewed commit (review.json `base...commit`)
-and the merge.
+fetch; and what merged is what was reviewed. The merged change is `git diff <merge_commit>^1 <merge_commit>`
+(a squash or a merge commit alike). The unit's `reviewed_patch` is a verbatim patch hash (`sha256:`,
+scripts/patches.py): the merged diff's verbatim hash equals it, or, when main moved under the merge queue and
+shifted the context, the merged diff makes exactly the reviewed edit (the same files, the same added and removed
+lines byte for byte, whitespace included; only context and positions differ), which the gate reports. A legacy
+`reviewed_patch` (a patch id, from a review written before Revision 5.1) is compared only with a patch id:
+`git show <merge_commit> | git patch-id --stable` for a squash, the two-parent diff for a merge commit. On a
+mismatch it still passes when the merge is the reviewed edit less lines main had already made (another PR landed
+the same edit first: every merged change line was reviewed, and each reviewed line the merge lacks is already
+in place on the merge commit's first parent); otherwise it prints each file whose diff differs between the
+reviewed commit (review.json `base...commit`) and the merge.
 
 The gh binary is $DELIVERY_GH, default `gh`. Git runs in the unit worktree, or the task's repo_root
 when the worktree is gone.
@@ -20,6 +26,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
+from support import same_sha  # noqa: E402
+import patches  # noqa: E402
 
 GH = os.environ.get("DELIVERY_GH", "gh")
 GH_TIMEOUT = 120
@@ -35,21 +43,9 @@ def unit_of(st, uid):
     raise c.Uncomputable(f"no unit {uid!r} in state.json")
 
 
-def git(repo, *argv, stdin=None, check=True):
-    p = subprocess.run(["git", "-C", repo, *argv], capture_output=True, input=stdin)
-    if check and p.returncode != 0:
-        raise c.Uncomputable(f"git {' '.join(argv)}: {p.stderr.decode(errors='replace').strip()[:300]}")
-    return p
-
-
 def patch_id(repo, diff):
-    out = git(repo, "patch-id", "--stable", stdin=diff).stdout.decode().split()
+    out = c.run_git(repo, "patch-id", "--stable", stdin=diff, text=False).stdout.decode().split()
     return out[0] if out else ""
-
-
-def same_sha(a, b):
-    a, b = (a or "").lower(), (b or "").lower()
-    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
 
 
 def per_file(diff):
@@ -73,7 +69,7 @@ def differing_files(repo, task_dir, uid, merged_diff):
         return ["cannot list the differing files: no review.json to name the reviewed commit"]
     with open(path) as fh:
         review = json.load(fh)
-    p = git(repo, "diff", *DIFF_FLAGS, f"{review['base']}...{review['commit']}", check=False)
+    p = c.run_git(repo, "diff", *DIFF_FLAGS, f"{review['base']}...{review['commit']}", ok=None, text=False)
     if p.returncode != 0:
         return [f"cannot list the differing files: {p.stderr.decode(errors='replace').strip()[:200]}"]
     reviewed, merged = per_file(p.stdout), per_file(merged_diff)
@@ -86,6 +82,68 @@ def differing_files(repo, task_dir, uid, merged_diff):
         elif reviewed[f] != merged[f]:
             out.append(f"  {f}: merged diff differs from the reviewed diff")
     return out or ["  no per-file difference found; the patch ids still differ"]
+
+
+def reviewed_verbatim(repo, task_dir, uid, reviewed):
+    """The reviewed patch's verbatim diff (review.json `base...commit`), or None when it is not the one hashed."""
+    try:
+        with open(os.path.join(task_dir, "units", uid, "review.json")) as fh:
+            review = json.load(fh)
+        diff = patches.verbatim(repo, f"{review['base']}...{review['commit']}")
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return None
+    return diff if patches.hash_bytes(diff) == reviewed else None
+
+
+def file_lines(repo, rev, path):
+    p = c.run_git(repo, "show", f"{rev}:{path}", ok=None, text=False)
+    return p.stdout.decode("utf-8", "replace").split("\n") if p.returncode == 0 else []
+
+
+def landed_first(repo, task_dir, uid, mc, merged_diff):
+    """A note when the merge makes the reviewed edit less only edits main already made (ISS-10 U2: #11
+    landed one of the unit's import changes first, so the squash lacked that line); None otherwise.
+
+    The merged change lines must be a subset of the reviewed ones (nothing merged that was not reviewed), and each
+    reviewed line the merge lacks must already be in place on the merge commit's first parent: an added line
+    present there, a removed line gone from there."""
+    from collections import Counter
+    try:
+        with open(os.path.join(task_dir, "units", uid, "review.json")) as fh:
+            review = json.load(fh)
+        reviewed_diff = patches.verbatim(repo, f"{review['base']}...{review['commit']}")
+        base = c.run_git(repo, "merge-base", review["base"], review["commit"], text=False).stdout.decode().strip()
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return None
+    before, now = patches.change_lines(reviewed_diff), patches.change_lines(merged_diff)
+    if set(now) - set(before):
+        return None
+    landed = []
+    for f, lines in before.items():
+        extra = Counter(now.get(f, [])) - Counter(lines)
+        missing = Counter(lines) - Counter(now.get(f, []))
+        if extra:
+            return None
+        if not missing:
+            continue
+        if any(not line.startswith(("+", "-")) for line in missing):
+            return None
+        parent = Counter(file_lines(repo, f"{mc}^1", f))
+        was = Counter(file_lines(repo, base, f))
+        squash = len(c.run_git(repo, "rev-list", "--parents", "-n", "1", mc, text=False).stdout.decode().split()) == 2
+        net = Counter()
+        for line, n in missing.items():
+            net[line[1:]] += n if line.startswith("+") else -n
+        for text, n in net.items():
+            # n > 0: main added these lines; n < 0: main removed them; 0: a line the edit moved, which main moved too
+            # (the merged tree is the PR's, so the line sits where the PR put it).
+            if (n > 0 and parent[text] < was[text] + n) or (n < 0 and parent[text] > was[text] + n) or \
+                    (n == 0 and not squash):  # a merge commit's resolution may have dropped the move
+                return None
+        landed.append(f"{f} ({sum(missing.values())} line(s))")
+    if not landed:
+        return None
+    return "main already made part of the reviewed edit before it merged: " + ", ".join(landed)
 
 
 def main():
@@ -115,27 +173,59 @@ def main():
     if unit.get("merge_commit") and not same_sha(unit["merge_commit"], mc):
         problems.append(f"state.json merge_commit {unit['merge_commit'][:12]} is not the PR's merge commit {mc[:12]}")
 
-    git(repo, "fetch", "-q", "origin", branch)
-    if git(repo, "cat-file", "-e", f"{mc}^{{commit}}", check=False).returncode != 0:
+    c.run_git(repo, "fetch", "-q", "origin", branch)
+    if c.run_git(repo, "cat-file", "-e", f"{mc}^{{commit}}", ok=None, text=False).returncode != 0:
         problems.append(f"merge commit {mc[:12]} is not in the repository after fetching origin/{branch}")
         c.finish(problems, "")
-    anc = git(repo, "merge-base", "--is-ancestor", mc, f"origin/{branch}", check=False).returncode
+    anc = c.run_git(repo, "merge-base", "--is-ancestor", mc, f"origin/{branch}", ok=None, text=False).returncode
     if anc == 1:
         problems.append(f"merge commit {mc[:12]} is not on origin/{branch}")
     elif anc != 0:
         raise c.Uncomputable(f"git merge-base --is-ancestor {mc[:12]} origin/{branch} exited {anc}")
 
-    parents = git(repo, "rev-list", "--parents", "-n", "1", mc).stdout.decode().split()[1:]
-    if len(parents) == 1:
-        merged_pid = patch_id(repo, git(repo, "show", *DIFF_FLAGS, mc).stdout)
-    elif len(parents) == 2:
-        merged_pid = patch_id(repo, git(repo, "diff", *DIFF_FLAGS, f"{mc}^1", mc).stdout)
-    else:
+    parents = c.run_git(repo, "rev-list", "--parents", "-n", "1", mc, text=False).stdout.decode().split()[1:]
+    if len(parents) not in (1, 2):
         raise c.Uncomputable(f"merge commit {mc[:12]} has {len(parents)} parents")
+    if patches.is_hash(reviewed):
+        merged = c.run_git(repo, *patches.VERBATIM, f"{mc}^1", mc, text=False).stdout
+        if patches.hash_bytes(merged) == reviewed:
+            c.finish(problems, f"PR {pr} merged as {mc[:12]} on origin/{branch}; its patch is the reviewed one, "
+                               "byte for byte")
+        reviewed_diff = reviewed_verbatim(repo, a.task_dir, a.unit, reviewed)
+        if reviewed_diff is not None and patches.change_lines(reviewed_diff) == patches.change_lines(merged):
+            c.finish(problems, f"PR {pr} merged as {mc[:12]} on origin/{branch}; it makes the reviewed edit line for "
+                               "line (main moved under the merge: only context and positions differ)")
+        landed = landed_first(repo, a.task_dir, a.unit, mc, merged)
+        if landed:
+            c.finish(problems, f"PR {pr} merged as {mc[:12]} on origin/{branch}; it makes the reviewed edit, less "
+                               f"what was already on main: {landed}")
+        problems.append(f"merged patch is not the reviewed patch {reviewed[7:19]} (PR head "
+                        f"{str(view.get('headRefOid'))[:12]})")
+        if reviewed_diff is None:
+            problems.extend(differing_files(repo, a.task_dir, a.unit, merged))
+        else:  # verbatim, as the hash is: a whitespace-only difference is named too
+            before, now = patches.change_lines(reviewed_diff), patches.change_lines(merged)
+            for f in sorted(set(before) | set(now)):
+                if f not in now:
+                    problems.append(f"  {f}: reviewed, not merged")
+                elif f not in before:
+                    problems.append(f"  {f}: merged, never reviewed")
+                elif before[f] != now[f]:
+                    problems.append(f"  {f}: merged diff differs from the reviewed diff")
+        c.finish(problems, "")
+    if len(parents) == 1:
+        merged_pid = patch_id(repo, c.run_git(repo, "show", *DIFF_FLAGS, mc, text=False).stdout)
+    else:
+        merged_pid = patch_id(repo, c.run_git(repo, "diff", *DIFF_FLAGS, f"{mc}^1", mc, text=False).stdout)
     if merged_pid != reviewed:
+        verbatim = c.run_git(repo, *patches.VERBATIM, f"{mc}^1", mc, text=False).stdout
+        landed = landed_first(repo, a.task_dir, a.unit, mc, verbatim)
+        if landed:
+            c.finish(problems, f"PR {pr} merged as {mc[:12]} on origin/{branch}; it makes the reviewed edit, less "
+                               f"what was already on main: {landed}")
         problems.append(f"merged patch {merged_pid[:12] or '(empty)'} is not the reviewed patch {reviewed[:12]}"
                         f" (PR head {str(view.get('headRefOid'))[:12]})")
-        merged_diff = git(repo, "diff", *DIFF_FLAGS, f"{mc}^1", mc).stdout
+        merged_diff = c.run_git(repo, "diff", *DIFF_FLAGS, f"{mc}^1", mc, text=False).stdout
         problems.extend(differing_files(repo, a.task_dir, a.unit, merged_diff))
     c.finish(problems, f"PR {pr} merged as {mc[:12]} on origin/{branch}; patch {reviewed[:12]} is the reviewed one")
 

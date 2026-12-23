@@ -4,7 +4,7 @@
 The session's tasks are the ones it owns (running.py owned_tasks: it launched a role or moved state on them, and no
 other session has since). If one of their jobs (scripts/jobs.py) is running or ended unreported, and no
 `jobs.py await` covering that task is running, the turn may not end: the reason says what to run. Finished work
-sat unnoticed for up to an hour when a session ended its turn with no live wait (ISS-1, ISS-3).
+sat unnoticed for up to an hour when a session ended its turn with no live wait (ISS-5, ISS-8).
 
 Never blocks a role session (DELIVERY_ROLE), a second time in a row (stop_hook_active), or on its own error.
 """

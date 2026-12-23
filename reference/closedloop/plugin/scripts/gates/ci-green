@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
-"""Merge gate: every required CI check on the unit's PR passed, at the unit's HEAD.
+"""Merge gate: CI is green on the merge candidate: every required check on the unit's PR passed at the unit's HEAD,
+and, once the PR merged, on the commit that merged.
 
-Passes when `gh pr view <pr> --json headRefOid` is the worktree HEAD and every check from
-`gh pr checks <pr> --required --json name,state,bucket` is in bucket `pass` or `skipping` (none
+Passes when `gh pr view <pr> --json headRefOid,state,mergeCommit` gives the worktree HEAD as the PR head and every
+check from `gh pr checks <pr> --required --json name,state,bucket` is in bucket `pass` or `skipping` (none
 pending, failed or cancelled). When `--required` errors or reports no required checks, every check
 on the PR must pass instead. No checks at all fails: CI that never ran proves nothing.
+
+The merge candidate (Revision 5.1). The human presses merge, and the repository's merge queue builds the candidate
+(main plus the PR) and runs CI on it; the unit leaves `merge` only after that, so this gate reads the candidate's
+own result. Once the PR is MERGED, the check runs and statuses on its merge commit
+(`gh api repos/{owner}/{repo}/commits/<sha>/check-runs` and `/status`) that carry a required check's name must all
+have passed. When no required check ran on the merge commit (a merge without the queue), the candidate is the PR
+head only if the head already contained the commit it merged onto (`<merge commit>^1` is an ancestor of HEAD);
+otherwise CI never ran on what merged, and the gate fails. Before the merge the candidate does not exist yet, and
+the gate judges the head alone (the PR watch's ready verdict holds the label until then).
 
 The gh binary is $DELIVERY_GH, default `gh`.
 """
@@ -15,6 +25,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
+from support import same_sha  # noqa: E402
 
 GH = os.environ.get("DELIVERY_GH", "gh")
 GH_TIMEOUT = 120
@@ -42,11 +53,6 @@ def gh(*argv):
         return None, (p.stderr or p.stdout).strip()
 
 
-def same_sha(a, b):
-    a, b = (a or "").lower(), (b or "").lower()
-    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
-
-
 def main():
     a = c.args()
     st = c.state(a.task_dir)
@@ -61,7 +67,7 @@ def main():
         raise c.Uncomputable(f"git rev-parse HEAD: {p.stderr.strip()}")
     head = p.stdout.strip()
 
-    view, err = gh("pr", "view", pr, "--json", "headRefOid")
+    view, err = gh("pr", "view", pr, "--json", "headRefOid,state,mergeCommit")
     if not isinstance(view, dict) or not view.get("headRefOid"):
         raise c.Uncomputable(f"gh pr view {pr}: {err[:300]}")
     problems = []
@@ -85,7 +91,58 @@ def main():
     for ch in checks:
         if ch.get("bucket") not in PASSING:
             problems.append(f"{ch.get('name')}: {ch.get('state')} ({ch.get('bucket')})")
-    c.finish(problems, f"{len(checks)} {which} check(s) green at {head[:12]}")
+    mc = (view.get("mergeCommit") or {}).get("oid") if view.get("state") == "MERGED" else None
+    if not mc:
+        c.finish(problems, f"{len(checks)} {which} check(s) green at {head[:12]}; no merge candidate yet")
+    problems += candidate_problems(wt, mc, head, {ch.get("name") for ch in checks if ch.get("name")})
+    c.finish(problems, f"{len(checks)} {which} check(s) green at {head[:12]} and on the merge candidate {mc[:12]}")
+
+
+GREEN_RUN = ("success", "skipped", "neutral")
+
+
+def candidate_problems(wt, mc, head, names):
+    """Problems with CI on the merge commit `mc`, judged on the checks named `names`."""
+    runs, err = gh_in(wt, "api", f"repos/{{owner}}/{{repo}}/commits/{mc}/check-runs?per_page=100")
+    if not isinstance(runs, dict) or "check_runs" not in runs:
+        raise c.Uncomputable(f"gh api check-runs {mc[:12]}: {err[:300]}")
+    status, err = gh_in(wt, "api", f"repos/{{owner}}/{{repo}}/commits/{mc}/status")
+    if not isinstance(status, dict):
+        raise c.Uncomputable(f"gh api status {mc[:12]}: {err[:300]}")
+    seen, problems = {}, []
+    for r in runs["check_runs"]:
+        if r.get("name") in names:
+            seen.setdefault(r["name"], []).append(
+                "pass" if r.get("status") == "completed" and r.get("conclusion") in GREEN_RUN
+                else f"{r.get('status')}/{r.get('conclusion')}")
+    for s in status.get("statuses") or []:
+        if s.get("context") in names:
+            seen.setdefault(s["context"], []).append("pass" if s.get("state") == "success" else s.get("state"))
+    if not seen:
+        p = subprocess.run(["git", "-C", wt, "merge-base", "--is-ancestor", f"{mc}^1", head], capture_output=True)
+        if p.returncode == 0:
+            return []
+        if p.returncode != 1:
+            raise c.Uncomputable(f"git merge-base --is-ancestor {mc[:12]}^1 HEAD: "
+                                 f"{p.stderr.decode(errors='replace').strip()[:300]}")
+        return [f"no required check ran on the merge commit {mc[:12]}, and the PR head did not contain the commit "
+                "it merged onto: CI never ran on what merged"]
+    for name, results in sorted(seen.items()):
+        if "pass" not in results:
+            problems.append(f"{name} on the merge candidate {mc[:12]}: {', '.join(results)}")
+    return problems
+
+
+def gh_in(cwd, *argv):
+    """gh(argv) run in the unit's worktree, so {owner}/{repo} resolve to its repository."""
+    try:
+        p = subprocess.run([GH, *argv], capture_output=True, text=True, timeout=GH_TIMEOUT, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise c.Uncomputable(f"gh {' '.join(argv)}: {e}")
+    try:
+        return json.loads(p.stdout), p.stderr
+    except ValueError:
+        return None, (p.stderr or p.stdout).strip()
 
 
 if __name__ == "__main__":

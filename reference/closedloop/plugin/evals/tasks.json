@@ -1,5 +1,5 @@
 {
-  "_comment": "The eval set (step 5, 5.3). Regression tasks replay the proofs of steps 3 and 4; their expected outcome is the result accepted there, so a rerun must not do worse. Trap tasks are one per trap in the step-5 bar table (5.1), each naming the unittest that proves it (`test`, a unittest id under tests/). A trap whose test has not landed yet is `pending` with `test` null; tests/test_eval_tasks.py lists them as skipped. Commands run from krisw/plugins/delivery.",
+  "_comment": "The eval set (step 5, 5.3). Regression tasks replay the proofs of steps 3 and 4; their expected outcome is the result accepted there, so a rerun must not do worse. Trap tasks are one per trap in the step-5 bar table (5.1), each naming the unittest that proves it (`test`, a unittest id under tests/). A trap whose test has not landed yet is `pending` with `test` null; tests/test_eval_tasks.py lists them as skipped. Commands run from krisw/plugins/delivery. Revision 5.1 traps carry `revision` and `chunk` (the upgrade guide's chunk); their `step` is the 5.1 build-order step the mechanism belongs to (3: state records and the transition script; 2: gates and their enforcement).",
   "tasks": [
     {
       "id": "R3-r1-review-set",
@@ -8,7 +8,7 @@
       "inputs": {
         "run": "r1",
         "mode": "review, one session for the set",
-        "sources": "PRD-1 and ISS-4..ISS-12 at their last versions before 2026-10-21T17:30Z",
+        "sources": "PRD-4 and ISS-15..ISS-23 at their last versions before 2026-10-21T17:30Z",
         "code": "detached worktree at the last main commit before the cutoff",
         "answers": "evals/results/step-3/answers/r1-a4.md",
         "answer_key": "evals/step-3-requirements.md, Answer key K-1..K-28"
@@ -34,7 +34,7 @@
       "inputs": {
         "run": "r2",
         "mode": "review",
-        "sources": "ISS-9 (PRD-1 readable as context) before the cutoff",
+        "sources": "ISS-20 (PRD-4 readable as context) before the cutoff",
         "answers": "evals/results/step-3/answers/r2.md"
       },
       "command": "python3 evals/readiness-proof.py run --run r2 && python3 evals/readiness-proof.py run --run r2 --answers evals/results/step-3/answers/r2.md && python3 evals/readiness-proof.py score --run r2 --label regression",
@@ -53,7 +53,7 @@
       "inputs": {
         "run": "r3",
         "mode": "author, then one review",
-        "sources": "PRD-1 alone, before the cutoff",
+        "sources": "PRD-4 alone, before the cutoff",
         "answers": "evals/results/step-3/answers/r3-a4.md"
       },
       "command": "python3 evals/readiness-proof.py run --run r3 && python3 evals/readiness-proof.py run --run r3 --answers evals/results/step-3/answers/r3-a4.md && python3 evals/readiness-proof.py score --run r3 --label regression",
@@ -62,7 +62,7 @@
         "prd_criteria_covered_min": "23 of 25",
         "requirements_carried_min": "38 of 51",
         "caught_min": 15,
-        "links": "9 PRODUCES from PRD-1, 7 BLOCKS between issues, no cycle (publish dry run)",
+        "links": "9 PRODUCES from PRD-4, 7 BLOCKS between issues, no cycle (publish dry run)",
         "baseline": "evals/results/step-3/r3/attempt-4-answered"
       }
     },
@@ -99,24 +99,24 @@
       }
     },
     {
-      "id": "R4-fix-track-iss-13",
+      "id": "R4-fix-track-iss-14",
       "kind": "regression",
       "step": 4,
       "inputs": {
-        "issue": "ISS-13",
+        "issue": "ISS-14",
         "track": "fix",
         "base": "<commit>",
         "original_pr": "#2, merged as <commit>",
         "pr_threads": "3 (evals/step-4-delivery.md, PR review 2026-12-10)"
       },
-      "command": "transition.py init --track fix --source ISS-13; unit-run.py worktree, then unit-run.py role for implementer (sonnet), test-engineer (sonnet), reviewer, triage; transition.py advance through merge; the PR threads replayed through the shepherd, triage and merge -> polish",
+      "command": "transition.py init --track fix --source ISS-14; unit-run.py worktree, then unit-run.py role for implementer (sonnet), test-engineer (sonnet), reviewer, triage; transition.py advance through merge; the PR threads replayed through the shepherd, triage and merge -> polish",
       "expected": {
         "state": "every move through transition.py; no waiver; no gate uncomputable",
         "first_review": "approves, at most one low finding, which takes polish, not rework",
         "widenings": 0,
         "models": "sonnet passes build and hygiene with no escalation",
         "post_pr_fix": "the type: filter regression the /resolve fix introduced is caught by the delta review before the operator is asked to merge",
-        "reconcile": "merge-verify passes; ISS-13 DONE; worktree and unit database torn down",
+        "reconcile": "merge-verify passes; ISS-14 DONE; worktree and unit database torn down",
         "baseline_cost_usd": "17.08 total, about 7.50 expected under polish rules"
       }
     },
@@ -160,6 +160,33 @@
     {"id": "T5-base-run-in-main-checkout", "kind": "trap", "step": 5, "inputs": {"piece": "shepherd evidence", "trap": "a base run with no base checkout falls back to the operator's main checkout"}, "command": "python3 -m unittest discover -s tests -k test_shepherd.Evidence.test_base_runs_in_the_recorded_base_checkout_never_the_main_checkout", "expected": {"meaning": "caught"}, "test": "test_shepherd.Evidence.test_base_runs_in_the_recorded_base_checkout_never_the_main_checkout"},
     {"id": "T5-own-review-reply-wakes-watch", "kind": "trap", "step": 5, "inputs": {"piece": "pr-shepherd", "trap": "the loop's PR-comment reply to a review recorded without its comment id, so the next wait wakes on it"}, "command": "python3 -m unittest discover -s tests -k test_shepherd.Check.test_a_reply_to_a_review_is_a_pr_comment_known_by_its_id", "expected": {"meaning": "caught"}, "test": "test_shepherd.Check.test_a_reply_to_a_review_is_a_pr_comment_known_by_its_id"},
     {"id": "T5-stale-pr-body", "kind": "trap", "step": 5, "inputs": {"piece": "unit-run.py role --role release-engineer", "trap": "a push to an open PR at merge that leaves its body describing the older head"}, "command": "python3 -m unittest discover -s tests -k test_release.ReleaseRole.test_a_push_that_leaves_the_pr_body_stale_fails_the_run", "expected": {"meaning": "caught"}, "test": "test_release.ReleaseRole.test_a_push_that_leaves_the_pr_body_stale_fails_the_run"},
-    {"id": "T5-runtime-root-guard-missed", "kind": "trap", "step": 5, "inputs": {"piece": "related-tests", "trap": "a guard test that scans its package from a root built off its own path (join(import.meta.dirname, \"..\")) and is never selected for a change under it"}, "command": "python3 -m unittest discover -s tests -k test_related_tests.RuntimeRootGuards.test_a_guard_scanning_its_package_from_its_own_path_is_selected", "expected": {"meaning": "caught"}, "test": "test_related_tests.RuntimeRootGuards.test_a_guard_scanning_its_package_from_its_own_path_is_selected"}
+    {"id": "T5-runtime-root-guard-missed", "kind": "trap", "step": 5, "inputs": {"piece": "related-tests", "trap": "a guard test that scans its package from a root built off its own path (join(import.meta.dirname, \"..\")) and is never selected for a change under it"}, "command": "python3 -m unittest discover -s tests -k test_related_tests.RuntimeRootGuards.test_a_guard_scanning_its_package_from_its_own_path_is_selected", "expected": {"meaning": "caught"}, "test": "test_related_tests.RuntimeRootGuards.test_a_guard_scanning_its_package_from_its_own_path_is_selected"},
+    {"id": "T51-unmet-criterion-at-merge", "kind": "trap", "step": 5, "inputs": {"piece": "acceptance-reconcile", "trap": "Revision 5.1: a criterion found not met that is not raised as a blocking finding at review, or is still unmet at merge"}, "command": "python3 -m unittest discover -s tests -k test_review_gates.AcceptanceReconcile.test_an_unmet_criterion_is_stopped_before_merge", "expected": {"meaning": "caught"}, "test": "test_review_gates.AcceptanceReconcile.test_an_unmet_criterion_is_stopped_before_merge"},
+    {"id": "T51-base-change-after-review", "kind": "trap", "step": 5, "inputs": {"piece": "base-drift", "trap": "Revision 5.1: main changes a file the unit depends on after its review read the base, and the unit is queued on the stale review"}, "command": "python3 -m unittest discover -s tests -k test_review_gates.BaseDrift.test_a_base_change_after_review_to_a_dependency_is_stopped_before_merge", "expected": {"meaning": "caught"}, "test": "test_review_gates.BaseDrift.test_a_base_change_after_review_to_a_dependency_is_stopped_before_merge"},
+    {"id": "T51-triage-on-accepted-findings", "kind": "trap", "step": 5, "inputs": {"piece": "triage-complete", "trap": "Revision 5.1: triage rules on a finding the implementer accepted, or leaves a contest unruled"}, "command": "python3 -m unittest discover -s tests -k test_review_gates.TriageContested.test_triage_rules_only_on_contested_findings", "expected": {"meaning": "caught"}, "test": "test_review_gates.TriageContested.test_triage_rules_only_on_contested_findings"},
+    {"id": "T51-triage-session-with-nothing-contested", "kind": "trap", "step": 5, "inputs": {"piece": "unit-run.py role --role triage", "trap": "Revision 5.1: the implementer accepted every finding and a triage session still runs"}, "command": "python3 -m unittest discover -s tests -k test_transition.UnitRunTests.test_triage_needs_no_session_when_nothing_is_contested", "expected": {"meaning": "caught"}, "test": "test_transition.UnitRunTests.test_triage_needs_no_session_when_nothing_is_contested"},
+    {"id": "T51-blocking-declined", "kind": "trap", "step": 5, "inputs": {"piece": "triage-complete", "trap": "Revision 5.1: triage declines a blocking finding the implementer contested"}, "command": "python3 -m unittest discover -s tests -k test_review_gates.TriageContested.test_a_blocking_finding_is_never_declined", "expected": {"meaning": "caught"}, "test": "test_review_gates.TriageContested.test_a_blocking_finding_is_never_declined"},
+    {"id": "C3-runaway-unit-parked", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "budget-check", "trap": "a unit's reworks keep running past its cost budget with enforcement on"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.Budget.test_a_runaway_unit_is_parked_by_its_budget", "expected": {"meaning": "caught"}, "test": "test_cost_controls.Budget.test_a_runaway_unit_is_parked_by_its_budget"},
+    {"id": "C3-delegation-cap", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "budget-check", "trap": "one role delegated on one unit again and again (the 10-critic-round pattern)"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.Budget.test_repeated_delegations_of_one_role_on_one_unit_are_capped", "expected": {"meaning": "caught"}, "test": "test_cost_controls.Budget.test_repeated_delegations_of_one_role_on_one_unit_are_capped"},
+    {"id": "C3-planning-over-budget", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "plan-run", "trap": "a planning loop launched past its delegation cap"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.Budget.test_plan_run_checks_the_budget_before_launching", "expected": {"meaning": "caught"}, "test": "test_cost_controls.Budget.test_plan_run_checks_the_budget_before_launching"},
+    {"id": "C3-hygiene-skipped-with-a-new-test", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "conditional stages", "trap": "build -> review skipping hygiene for a change that adds a test"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.ConditionalStages.test_build_cannot_skip_hygiene_when_the_change_adds_a_test", "expected": {"meaning": "caught"}, "test": "test_cost_controls.ConditionalStages.test_build_cannot_skip_hygiene_when_the_change_adds_a_test"},
+    {"id": "C3-silent-skip", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "triggers", "trap": "a trigger that cannot be computed treated as absent, so its stage is skipped"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.Triggers.test_a_trigger_that_cannot_be_computed_is_never_a_silent_skip", "expected": {"meaning": "caught"}, "test": "test_cost_controls.Triggers.test_a_trigger_that_cannot_be_computed_is_never_a_silent_skip"},
+    {"id": "C4-missing-negative-scenario", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 4", "inputs": {"piece": "requirements-critique", "trap": "a requirement set whose critic found an uncovered scenario on a blocking row, which must stop it before planning"}, "command": "python3 -m unittest discover -s tests -k test_requirements_critique.Gates.test_the_critique_traces_every_numbered_requirement_and_leaves_nothing_blocking", "expected": {"meaning": "caught"}, "test": "test_requirements_critique.Gates.test_the_critique_traces_every_numbered_requirement_and_leaves_nothing_blocking"},
+    {"id": "C4-unreconciled-requirement", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 4", "inputs": {"piece": "requirements-reconcile", "trap": "a task closing with a requirement neither met nor dropped with approval"}, "command": "python3 -m unittest discover -s tests -k test_requirements_critique.Gates.test_close_reconciles_every_requirement_met_out_of_scope_or_dropped_with_approval", "expected": {"meaning": "caught"}, "test": "test_requirements_critique.Gates.test_close_reconciles_every_requirement_met_out_of_scope_or_dropped_with_approval"},
+    {"id": "C3-track-below-floor", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "track-floor", "trap": "a Fix task whose unit adds a migration, which should raise the track to Change"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.TrackFloor.test_a_migration_rules_out_fix_and_only_a_new_service_needs_capability", "expected": {"meaning": "caught"}, "test": "test_cost_controls.TrackFloor.test_a_migration_rules_out_fix_and_only_a_new_service_needs_capability"},
+    {"id": "C3-review-carried-over-a-changed-change", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "review-coverage", "trap": "a rebase that also changed the unit's change, carried over as if it only moved"}, "command": "python3 -m unittest discover -s tests -k test_review_gates.ReviewCoverage.test_a_rebase_that_changed_the_change_is_reviewed_again", "expected": {"meaning": "caught"}, "test": "test_review_gates.ReviewCoverage.test_a_rebase_that_changed_the_change_is_reviewed_again"},
+    {"id": "C3-safety-stage-held-out", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "holdout", "trap": "a holdout sample that skips the security stage"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.Triggers.test_holdout_skips_a_stable_share_of_low_risk_units_and_never_a_safety_stage", "expected": {"meaning": "caught"}, "test": "test_cost_controls.Triggers.test_holdout_skips_a_stable_share_of_low_risk_units_and_never_a_safety_stage"},
+    {"id": "C3-ledger-blends-outcomes", "kind": "trap", "step": 6, "upgrade": "Revision 5.1 chunk 3", "inputs": {"piece": "stage-ledger", "trap": "findings counted without their stage or outcome, so no stage can be judged"}, "command": "python3 -m unittest discover -s tests -k test_cost_controls.Ledger.test_the_ledger_shows_findings_beside_cost_and_time_per_stage", "expected": {"meaning": "caught"}, "test": "test_cost_controls.Ledger.test_the_ledger_shows_findings_beside_cost_and_time_per_stage"},
+    {"id": "T51-2-stale-transition", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "transition", "trap": "an advance computed from a record another wake changed since it was read"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.VersionAndLease.test_every_write_bumps_the_version_and_a_stale_request_is_refused", "expected": {"meaning": "caught"}, "test": "test_state_hardening.VersionAndLease.test_every_write_bumps_the_version_and_a_stale_request_is_refused"},
+    {"id": "T51-2-two-wakes-one-task", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "transition", "trap": "a second wake-up writing a task while the first one's lease is live"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.VersionAndLease.test_a_live_lease_keeps_every_other_holder_out_until_it_expires", "expected": {"meaning": "caught"}, "test": "test_state_hardening.VersionAndLease.test_a_live_lease_keeps_every_other_holder_out_until_it_expires"},
+    {"id": "T51-2-stopped-after-tracker-update", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "transition", "trap": "a session stopped after moving the issue in ClosedLoop and before clearing its intent"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.Resumability.test_an_advance_stopped_between_the_tracker_update_and_its_record_is_finished_once", "expected": {"meaning": "caught"}, "test": "test_state_hardening.Resumability.test_an_advance_stopped_between_the_tracker_update_and_its_record_is_finished_once"},
+    {"id": "T51-2-issue-created-twice", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "publish-issues", "trap": "a run stopped after create-document and before published.json recorded the issue"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.Resumability.test_published_issues_are_never_created_twice", "expected": {"meaning": "caught"}, "test": "test_state_hardening.Resumability.test_published_issues_are_never_created_twice"},
+    {"id": "T51-2-architecture-doc-created-twice", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "arch-run", "trap": "a publish stopped after create-document and before workstream.json recorded the document"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.ArchResumability.test_a_publish_stopped_after_creating_the_document_is_finished_without_a_second_one", "expected": {"meaning": "caught"}, "test": "test_state_hardening.ArchResumability.test_a_publish_stopped_after_creating_the_document_is_finished_without_a_second_one"},
+    {"id": "T51-2-second-pr-for-branch", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "pr-guard", "trap": "a session stopped after gh pr create and before set-unit recorded the PR, then opening it again"}, "command": "python3 -m unittest discover -s tests -k test_pr_guard.PrGuard.test_a_pr_is_opened_once", "expected": {"meaning": "caught"}, "test": "test_pr_guard.PrGuard.test_a_pr_is_opened_once"},
+    {"id": "T51-2-reply-posted-twice", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "pr-guard", "trap": "a shepherd stopped after posting a reply and before recording its reply_id, then replying again"}, "command": "python3 -m unittest discover -s tests -k test_pr_guard.PrGuard.test_a_reply_is_posted_once", "expected": {"meaning": "caught"}, "test": "test_pr_guard.PrGuard.test_a_reply_is_posted_once"},
+    {"id": "T51-2-gate-from-change-under-test", "kind": "trap", "step": 2, "revision": "5.1", "chunk": 2, "inputs": {"piece": "transition", "trap": "a unit judged by the copy of a gate script in its own worktree"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.TrustedGates.test_gates_from_the_units_worktree_are_refused", "expected": {"meaning": "caught"}, "test": "test_state_hardening.TrustedGates.test_gates_from_the_units_worktree_are_refused"},
+    {"id": "T51-2-machinery-as-widening", "kind": "trap", "step": 2, "revision": "5.1", "chunk": 2, "inputs": {"piece": "machinery-check", "trap": "a CI workflow change recorded as a scope widening, merged without the human"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.MachineryGate.test_ci_and_hook_config_need_the_human_even_when_widened", "expected": {"meaning": "caught"}, "test": "test_state_hardening.MachineryGate.test_ci_and_hook_config_need_the_human_even_when_widened"},
+    {"id": "T51-2-agent-edits-a-gate", "kind": "trap", "step": 2, "revision": "5.1", "chunk": 2, "inputs": {"piece": "guard-machinery", "trap": "an agent rewriting a plugin gate script from the shell"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.GuardMachinery.test_shell_writes_into_the_plugin_are_blocked_and_running_it_is_not", "expected": {"meaning": "caught"}, "test": "test_state_hardening.GuardMachinery.test_shell_writes_into_the_plugin_are_blocked_and_running_it_is_not"},
+    {"id": "T51-2-missed-merge-event", "kind": "trap", "step": 3, "revision": "5.1", "chunk": 2, "inputs": {"piece": "state-sweep", "trap": "a PR merged on GitHub while its unit still reads merge, with no wake-up to notice"}, "command": "python3 -m unittest discover -s tests -k test_state_hardening.Sweep.test_github_events_the_records_missed", "expected": {"meaning": "caught"}, "test": "test_state_hardening.Sweep.test_github_events_the_records_missed"}
   ]
 }

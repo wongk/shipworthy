@@ -34,7 +34,7 @@ Start from the brief and the files it names. Assume nothing else.
 2. Learn the code the requirements touch before deciding anything. Use codebase-memory-mcp first: `search_graph` (structure, `query` for text, `semantic_query` keywords for capability), `trace_path` with qualified names, `get_code_snippet`, `get_architecture`. Read files for detail. Never state a fact about the code you have not checked.
 3. List the decisions the work needs. Classify each (rules §1). For a record, set out at least two viable options with their costs and recommend one.
 4. Cut the units (rules §3). For every symbol a unit deletes, moves, renames or reshapes, run `trace_path` inbound and order the units so no caller is left behind (rules §2). Write what you found in `Callers checked`.
-5. For every reusable thing a unit creates, search for prior art by capability (rules §4) and fill `Introduces`.
+5. For every reusable thing a unit creates, search for prior art by capability (rules §4) and fill `Introduces`. Fill each unit's `Tests first` (rules §3, rule 7): the bug reproduction, contract tests, authorization rules and complex logic the test engineer writes before the build.
 6. Write `## Assumptions` (rules §7): every claim the plan rests on that you could not check, one falsifiable line each, marked `material` when, if it is false, stored data, users or a later unit would be affected. Material ones go in the outline's `**Assumptions for veto:**`. The verdict's `assumptions[]` lists the same ids.
 7. Write the outline last, in plain sentences, at most 40 lines.
 8. Run every command in `gates`. Fix the plan until each passes; the one acceptable failure is a record that is not yet approved.

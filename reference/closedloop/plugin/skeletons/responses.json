@@ -1,0 +1,7 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "round": 1,
+  "review_commit": "<review.json commit>",
+  "items": [{"finding": "F-1", "response": "<accept|contest>", "reason": "<contest: why the finding is wrong, already handled, or not worth its cost; accept: may be empty>", "evidence": "<contest: path:line, test or output that shows it>"}]
+}

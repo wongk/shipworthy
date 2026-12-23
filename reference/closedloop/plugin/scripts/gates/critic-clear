@@ -4,7 +4,7 @@
 Each `- **A-n** (material|low)` line of the plan's ## Assumptions needs exactly one ruling in findings.json's
 `assumptions`, with evidence that is not empty or a bare path: `holds`; `false`, with a blocking finding that names
 its id; or `unproven`, which for a material assumption also needs a finding that names it or evidence naming the
-task that proves it (T-n.n). ISS-15's plan recorded three material assumptions and nothing read them.
+task that proves it (T-n.n). ISS-12's plan recorded three material assumptions and nothing read them.
 """
 import hashlib
 import json

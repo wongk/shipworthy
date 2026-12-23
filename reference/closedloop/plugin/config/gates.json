@@ -8,14 +8,16 @@
     ],
     "requirements": [
       "spec-valid",
-      "questions-clear"
+      "questions-clear",
+      "requirements-critique"
     ],
     "plan": [
       "validate-plan",
       "outline-length",
       "record-immutable",
       "critic-clear",
-      "overlap-check"
+      "overlap-check",
+      "track-floor"
     ],
     "investigate": [
       "investigation-cited"
@@ -24,6 +26,7 @@
       "units-done"
     ],
     "close": [
+      "requirements-reconcile",
       "index-regen"
     ]
   },
@@ -32,17 +35,21 @@
       "bootstrap-assert",
       "quality",
       "scope-check",
+      "machinery-check",
       "tamper-check",
-      "size-budget"
+      "size-budget",
+      "track-floor"
     ],
     "hygiene": [
       "fail-proof",
-      "tamper-check"
+      "tamper-check",
+      "removal-scope"
     ],
     "review": [
       "review-coverage",
       "acceptance-reconcile",
-      "security-scan"
+      "security-scan",
+      "blocking-resolved"
     ],
     "triage": [
       "triage-complete"
@@ -51,30 +58,50 @@
       "bootstrap-assert",
       "quality",
       "scope-check",
+      "machinery-check",
       "tamper-check",
       "size-budget",
-      "fail-proof"
+      "fail-proof",
+      "removal-scope"
     ],
     "polish": [
       "bootstrap-assert",
       "quality",
       "scope-check",
+      "machinery-check",
       "tamper-check",
       "size-budget",
       "fail-proof",
       "review-coverage",
       "acceptance-reconcile",
-      "security-scan"
+      "security-scan",
+      "removal-scope",
+      "blocking-resolved"
     ],
     "merge": [
       "git-flow",
       "ci-green",
       "review-coverage",
-      "size-budget"
+      "size-budget",
+      "acceptance-reconcile",
+      "base-drift",
+      "blocking-resolved"
     ],
     "merged": [
       "merge-verify"
     ]
+  },
+  "_ready": "Gates the PR watch (watch.py) runs before it reports a PR ready to queue and labels it, each only when enabled: the human is never told to queue a unit whose review is stale or that has a blocking finding open.",
+  "ready": [
+    "base-drift",
+    "blocking-resolved",
+    "removed-callers"
+  ],
+  "conditional": {
+    "_comment": "Revision 5.1 conditional stages: a gate listed here runs only when its trigger fires (scripts/triggers.py), and records `skipped` with the reason when it is absent; a trigger that cannot be computed is uncomputable, never a skip. Hygiene as a whole is skipped by build -> review only while the hygiene trigger is absent (transition.py). Off until `on` is true: while off every gate runs as before and build -> review is refused.",
+    "on": false,
+    "fail-proof": "hygiene",
+    "security-scan": "security"
   },
   "enabled": {
     "record-valid": 1,
@@ -98,16 +125,26 @@
     "merge-verify": 4,
     "git-flow": 5,
     "overlap-check": 5,
-    "issues-published": 5
+    "issues-published": 5, "blocking-resolved": "5.1-1", "removal-scope": "5.1-1", "machinery-check": "5.1-2",
+    "requirements-critique": "5.1-4", "requirements-reconcile": "5.1-4",
+    "removed-callers": "ISS-10 U3"
   },
+  "_contestable": "Judgment gates a role may contest with evidence (units/<U>/gate-contests.json): triage rules (unit-run.py role --role triage --mode contest), and a grant is a waiver bound to that commit (transition.py grant-contest), listed in the digest and the PR body. Gates that guard an irreversible action, the human's decisions, independence or evidence are not listed.",
+  "contestable": ["fail-proof", "tamper-check", "scope-check"],
+  "_shadow": "Gates that run at their steps and log their result to <task>/shadow-gates.jsonl without blocking or being recorded on the unit: a planned gate on trial, or an enforced one on trial for retirement (a gate listed here is not enforced even when enabled). scripts/gate-stats.py reports each gate's fails across tasks, enforced and shadow.",
+  "shadow": ["track-floor", "base-drift"],
+  "_enabled_at": "When a gate was enabled after units were under way. A unit that passed its steps at its current HEAD before then (any step gate recorded there earlier) need not have this gate's result until HEAD moves; any later commit runs it.",
+  "enabled_at": {"blocking-resolved": "2026-12-19T16:04:41Z", "removal-scope": "2026-12-19T16:04:41Z", "machinery-check": "2026-12-19T16:04:41Z"},
   "timeouts": {
     "quality": 2400,
     "fail-proof": 1800
   },
+  "_planned": "Gates built but not yet enabled: a build step number, or 5.1-<chunk> for the Revision 5.1 upgrade.",
   "planned": {
     "track-floor": 6,
     "security-scan": 6,
     "investigation-cited": 7,
-    "index-regen": 7
+    "index-regen": 7,
+    "base-drift": "5.1-1"
   }
 }

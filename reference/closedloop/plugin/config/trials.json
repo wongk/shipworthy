@@ -1,0 +1,83 @@
+{
+  "_comment": "Changes to this plugin whose effect is still to be judged. scripts/measure.py reads this: it counts each trial's sample from the recorded units and says when there is enough to compare. A trial is judged once its sample is full, never early; then set status to `judged` with the outcome in `result`. since is when the change went live (UTC). sample.kind: merged_units (by=built|reviewed: which first run must fall after since; build_model: a prefix the unit's first build must have run on), shadow (a gate's logged checks; track: only tasks of that track; per: task|unit), tasks (closed tasks started after since with at least min_units merged units; tracks: only those tracks), manual (nothing countable: `when` says what must happen first).",
+  "trials": [
+    {
+      "id": "implementer-opus-high",
+      "status": "running",
+      "question": "Does an implementer on opus high that reviews its own diff write better first passes than sonnet medium?",
+      "since": "2026-12-22T16:52:16Z",
+      "commit": "965f008c",
+      "sample": {"kind": "merged_units", "by": "built", "build_model": "claude-opus", "need": 10},
+      "metrics": ["fleet_findings_per_kloc", "pr_threads_per_kloc", "build_to_pr_hours", "implementer_cost", "unit_cost"],
+      "decide": "Keep it if findings and PR threads per 1,000 lines fall and the saved review and rework cover the extra build cost. Campaign's opus and fable builds: 2.3 findings and 0.95 threads per 1,000 lines, 1.7h to the PR."
+    },
+    {
+      "id": "review-rules",
+      "status": "running",
+      "question": "Do fewer repeat full reviews (one, at 10 or more fixes over 200 lines; none for a rebase) cost less without letting more defects reach the PR?",
+      "since": "2026-12-22T22:34:48Z",
+      "commit": "ea135b9d, e1c95ace",
+      "sample": {"kind": "merged_units", "by": "reviewed", "need": 10},
+      "metrics": ["repeat_full_runs", "repeat_full_cost", "repeat_full_acted", "repeat_delta_cost", "pr_fixes", "pr_fixes_per_kloc", "pr_to_merge_hours"],
+      "decide": "Keep it if repeat cost falls and PR fixes do not rise. If they rise, try min_fixes 6. The implementer changed the same day, so its effect is mixed in: read fixes per 1,000 lines beside first-review findings."
+    },
+    {
+      "id": "implementer-opus-medium",
+      "status": "proposed",
+      "question": "Is opus medium as good as opus high for the implementer, for less?",
+      "sample": {"kind": "manual", "when": "implementer-opus-high is judged and the operator approves the switch"},
+      "decide": "Keep medium if findings per 1,000 lines and hours to the PR hold over 10 units."
+    },
+    {
+      "id": "track-floor",
+      "status": "running",
+      "question": "Does the track floor refuse only tasks that need the heavier track?",
+      "since": "2026-12-21T17:02:00Z",
+      "commit": "218a1aa0",
+      "sample": {"kind": "shadow", "gate": "track-floor", "track": "fix", "per": "task", "need": 5},
+      "decide": "Enforce it if every refusal was fair. Replayed on 24 past units: 1 refusal, fair."
+    },
+    {
+      "id": "base-drift",
+      "status": "running",
+      "question": "Does base-drift catch a real problem the merge queue would not?",
+      "since": "2026-12-21T17:07:00Z",
+      "commit": "e89c61e2",
+      "sample": {"kind": "shadow", "gate": "base-drift", "per": "unit", "need": 20},
+      "decide": "Retire it if no refusal was useful. Replayed on 23 past units: 7 refusals, 6 harmless, 1 a real risk with no breakage found."
+    },
+    {
+      "id": "requirements-critic",
+      "status": "running",
+      "question": "Does the requirements critic find missing requirements worth its cost?",
+      "since": "2026-12-21T17:56:00Z",
+      "commit": "32eb0de0",
+      "sample": {"kind": "tasks", "min_units": 1, "tracks": ["change", "capability"], "need": 5},
+      "decide": "Compare what it blocked or added with what the PRs and the operator changed later. Read each task's requirements critique records."
+    },
+    {
+      "id": "revision-5.1",
+      "status": "running",
+      "question": "Does Revision 5.1 beat the Revision 4 baseline on a multi-unit task?",
+      "since": "2026-12-19T16:05:00Z",
+      "commit": "060d1376",
+      "sample": {"kind": "tasks", "min_units": 3, "need": 1},
+      "metrics": ["pr_fixes", "first_pass_merged", "rework_rounds", "reviewer_share", "unit_cost"],
+      "decide": "Against evals/baseline-r4.json: 11.2 accepted fixes per PR (bar 3.7), 0 of 5 units merged without rework, the reviewer 69% of unit cost."
+    },
+    {
+      "id": "architect-rerun",
+      "status": "proposed",
+      "question": "Does the architect name the mechanisms that already exist?",
+      "sample": {"kind": "manual", "when": "its instructions are fixed; then rerun step 5b (evals/step-5b-architect.md, bars 2 to 6 missed)"},
+      "decide": "The step 5b bars."
+    },
+    {
+      "id": "analyst-depth",
+      "status": "proposed",
+      "question": "One analyst session or one per issue, and does deeper code tracing pay for itself?",
+      "sample": {"kind": "manual", "when": "five PRDs whose campaigns logged rulings are available (evals/step-3-requirements.md, Open)"},
+      "decide": "Late-gap visibility and vetoes per dollar."
+    }
+  ]
+}

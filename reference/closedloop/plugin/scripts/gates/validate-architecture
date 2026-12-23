@@ -21,7 +21,7 @@ SECTIONS = {
 EVIDENCE_SECTIONS = ("Triggers checked", "Capabilities", "Mechanisms", "Integration with the platform",
                      "Constraints on planning", "Requirements coverage", "Assumptions")
 LIMITS = {"fit": 80, "investigation": 150}
-# The approver reads the investigation in one sitting (operator, PRD-3: "I do not want to read a 10+ page
+# The approver reads the investigation in one sitting (operator, PRD-2: "I do not want to read a 10+ page
 # architecture document"). About three pages; each question fits on a screen.
 WORDS = 1800
 QUESTION_WORDS = 170

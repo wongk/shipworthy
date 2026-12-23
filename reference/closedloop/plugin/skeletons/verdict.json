@@ -9,13 +9,15 @@
     "highlights": [
       ""
     ],
-    "review_focus": []
+    "review_focus": [],
+    "breaking_changes": "<this unit's own API, data or contract changes others depend on, from its diff; None. when there are none>"
   },
   "criteria": [
     {
       "id": "AC-1",
       "claim": "<met|not_met|not_applicable>",
-      "evidence": "<named check or test>"
+      "evidence": "<named check or test>",
+      "reason": "<not_applicable only: why the criterion does not apply to this unit>"
     }
   ],
   "deviations": [
@@ -29,14 +31,16 @@
   "scope_widenings": [
     {
       "path": "<repo-relative path>",
-      "reason": "<why>"
+      "reason": "<why>",
+      "source": "<the finding id or operator-ruling subject that asked for it; omit when it is your own call>"
     }
   ],
   "test_edits": [
     {
       "file": "<pre-existing test, snapshot or fixture changed>",
       "reason": "<why the old expectation was wrong>",
-      "criterion": "<AC id that requires it>"
+      "criterion": "<AC id that requires it>",
+      "retire": false
     }
   ],
   "assumptions": [
@@ -49,7 +53,7 @@
   "questions": [
     {
       "id": "Q-1",
-      "trigger": "<escalation trigger>",
+      "trigger": "<escalation policy row: harm|money|business_semantics|contract (references/escalation.md)>",
       "text": "<question>",
       "options": [
         "<option>"

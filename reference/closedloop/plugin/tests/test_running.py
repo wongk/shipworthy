@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import running  # noqa: E402
 
-TASK = "/repo/.closedloop-ai/delivery/iss-21"
+TASK = "/repo/.closedloop-ai/delivery/iss-1"
 # ps prints a multi-line argument on one line, as `ps -ww` does on macOS
 BRIEF = json.dumps({"task_dir": TASK, "unit": "U2", "mode": "full", "round": 2}, indent=2).replace("\n", " ")
 PS = "\n".join([
@@ -34,7 +34,7 @@ class Parse(unittest.TestCase):
     def test_a_role_session_is_read_from_its_brief(self):
         r = self.rows[101]
         self.assertEqual((r["task"], r["unit"], r["what"], r["mode"], r["round"], r["secs"]),
-                         ("iss-21", "U2", "reviewer", "full", "2", 721))
+                         ("iss-1", "U2", "reviewer", "full", "2", 721))
         self.assertEqual(running.label(r), "reviewer full r2")
 
     def test_the_script_a_role_runs_under_is_not_listed_twice(self):
@@ -55,8 +55,22 @@ class Parse(unittest.TestCase):
         self.assertNotIn(600, self.rows)
 
     def test_a_planning_role_has_no_unit(self):
-        self.assertEqual((self.rows[500]["task"], self.rows[500]["unit"]), ("iss-21", "plan"))
+        self.assertEqual((self.rows[500]["task"], self.rows[500]["unit"]), ("iss-1", "plan"))
 
+
+    def test_pr_watches_and_e2e_runs_are_listed_once(self):
+        # ISS-6: a session watching two PRs, with no role running, showed no delivery line at all.
+        ps = "\n".join([
+            f"  700     1  1:13:24 bash -c ( /p/delivery/scripts/watch-loop.sh {TASK} U6 ) echo JOB-END",
+            f"  701   700  1:13:24 /bin/bash /p/delivery/scripts/watch-loop.sh {TASK} U6",
+            f"  702   701     6:28 /opt/homebrew/Python.app/Contents/MacOS/Python scripts/watch.py wait --task-dir {TASK}",
+            f"  800     1    20:00 python3 /p/delivery/scripts/e2e-proof.py --task-dir {TASK} --unit U1 --record-run "
+            "e2e/a.spec.ts -- pnpm e2e:host -- e2e/a.spec.ts"])
+        rows = {r["pid"]: r for r in running.parse(ps)}
+        self.assertEqual(sorted(rows), [701, 800])
+        self.assertEqual((rows[701]["task"], rows[701]["unit"], rows[701]["what"]), ("iss-1", "U6", "watch PR"))
+        self.assertEqual((rows[800]["unit"], rows[800]["what"]), ("U1", "e2e run"))
+        self.assertEqual(running.acted_on(f"bash scripts/watch-loop.sh {TASK} U6".encode()), {"iss-1"})
 
 class Owned(unittest.TestCase):
     """A session sees the work of tasks its own tool calls launched or moved, until another session acts on them.
@@ -82,7 +96,7 @@ class Owned(unittest.TestCase):
                                                            "--unit U2 --role reviewer"))
             with open(other, "w") as fh:
                 fh.write(self.call("2026-01-01T11:00:00Z", f"ls {TASK}/units; python3 scripts/transition.py --help",
-                                   result=f"iss-21 U2 reviewer {TASK}"))
+                                   result=f"iss-1 U2 reviewer {TASK}"))
             self.assertEqual(len(running.owned(rows, mine)), len(rows))
             self.assertEqual(running.owned(rows, other), [])
             with open(other, "a") as fh:
@@ -91,10 +105,25 @@ class Owned(unittest.TestCase):
             self.assertEqual(running.owned(rows, mine), [])  # handed over: the later session owns it
             self.assertEqual(running.owned(rows, os.path.join(d, "none.jsonl")), [])
 
+    def test_an_idle_transcript_keeps_its_offset(self):
+        # The status line refreshes between tool calls: a pass with no new whole line rescans nothing.
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.jsonl")
+            with open(path, "w") as fh:
+                fh.write(self.call("2026-01-01T10:00:00Z", f"python3 scripts/transition.py advance {TASK} --unit U1"))
+            claim = running.acted(path, {"offset": 0, "tasks": {}})
+            end = os.path.getsize(path)
+            self.assertEqual(claim["offset"], end)
+            self.assertEqual(running.acted(path, claim)["offset"], end)
+            with open(path, "a") as fh:
+                fh.write('{"type": "assistant", "partial')
+            self.assertEqual(running.acted(path, claim)["offset"], end)
+
     def test_a_role_session_carries_its_worktree(self):
-        brief = json.dumps({"task_dir": TASK, "unit": "U3", "worktree": "/wt/iss-21-u3"})
+        brief = json.dumps({"task_dir": TASK, "unit": "U3", "worktree": "/wt/iss-1-u3"})
         rows = running.parse(f"  7  1  0:05 claude -p --agent delivery:implementer -- Your task: {brief}")
-        self.assertEqual(rows[0]["cwd"], "/wt/iss-21-u3")
+        self.assertEqual(rows[0]["cwd"], "/wt/iss-1-u3")
 
 
 class Line(unittest.TestCase):

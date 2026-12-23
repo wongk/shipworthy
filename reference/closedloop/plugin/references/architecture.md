@@ -15,7 +15,7 @@ to related records (children, links, memberships) when something moves or is del
 write, ordering and precedence rules, retry limits, permission rules for an action, defaults, UI. Those
 belong to the analyst, and to the planner if the analyst misses them. Never ask them as questions or count
 them toward a trigger; when one constrains how the work must be split, one line in `## Constraints on
-planning` is enough. (PRD-2, operator 2026-12-16: two code paths that move children, and which project
+planning` is enough. (PRD-3, operator 2026-12-16: two code paths that move children, and which project
 memberships a sync may change, are functional details.) The PRD and its decision
 documents are fixed inputs. When one of them cannot be built as written, or leaves a choice open that changes
 the architecture, that goes to the human as a question; it is never settled silently.
@@ -83,7 +83,7 @@ and the planners read both.
 
 Architecture is the level of the document: subsystems, their boundaries and how data moves between them.
 Tables, columns, state values, function names, retry counts and per-field rules are implementation; they go in
-`evidence.md` when they back a claim, and otherwise to the planners. (PRD-3, operator 2026-12-16: a 10-page
+`evidence.md` when they back a claim, and otherwise to the planners. (PRD-2, operator 2026-12-16: a 10-page
 document "somewhere between an architecture and an implementation plan".)
 
 `architecture.md` has five sections:
@@ -97,7 +97,8 @@ document "somewhere between an architecture and an implementation plan".)
   flows between them and the outside systems, assuming every recommendation is approved.
 - `## Questions`: at most 8.
 - `## Risks and spikes`: the risks that could change the architecture, and each spike: the question it settles,
-  what to measure, a timebox.
+  what to measure, a timebox (the time an agent needs to run it, and separately any wait on people, data or a
+  rollout).
 
 ## 5. Questions and options
 

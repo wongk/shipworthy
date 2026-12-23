@@ -1,4 +1,4 @@
-"""scripts/jobs.py and the Stop hook: detached work cannot end unnoticed (ISS-1, ISS-3: waiters ran out or
+"""scripts/jobs.py and the Stop hook: detached work cannot end unnoticed (ISS-5, ISS-8: waiters ran out or
 were never attached, and finished work sat for up to an hour)."""
 import json
 import os
@@ -14,7 +14,7 @@ SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 class Jobs(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.task = os.path.join(self.tmp.name, "repo", ".closedloop-ai", "delivery", "iss-21")
+        self.task = os.path.join(self.tmp.name, "repo", ".closedloop-ai", "delivery", "iss-1")
         os.makedirs(self.task)
         self.env = dict(os.environ, DELIVERY_JOBS_DIR=os.path.join(self.tmp.name, "jobs"),
                         HOME=self.tmp.name)
@@ -61,6 +61,14 @@ class Jobs(unittest.TestCase):
         self.assertIn("Await again now", out.stdout)
         self.assertLess(time.time() - t, 30)
 
+    def test_a_job_whose_last_output_has_no_newline_ends_done(self):
+        # cr-41347: the end marker landed mid-line after `printf x` and the job read as DIED.
+        self.jobs("launch", "--task-dir", self.task, "--label", "partial", "--", "printf 'no newline'")
+        out = self.jobs("await", "--task-dir", self.task, "--ceiling", "30")
+        self.assertIn("DONE", out.stdout)
+        self.assertIn("(exit 0)", out.stdout)
+        self.assertIn("| no newline", out.stdout)
+
     def test_a_job_that_died_without_its_end_line_is_reported(self):
         self.jobs("launch", "--task-dir", self.task, "--label", "killed", "--", "sleep 60")
         job = json.load(open([os.path.join(self.env["DELIVERY_JOBS_DIR"], f) for f in
@@ -77,7 +85,7 @@ class Jobs(unittest.TestCase):
         block = self.hook(transcript)
         self.assertEqual(block["decision"], "block")
         self.assertIn("jobs.py await", block["reason"])
-        self.assertIn("iss-21", block["reason"])
+        self.assertIn("iss-1", block["reason"])
         self.assertIsNone(self.hook(transcript, active=True))  # never twice in a row
         waiter = subprocess.Popen([sys.executable, os.path.join(SCRIPTS, "jobs.py"), "await", "--task-dir", self.task,
                                    "--ceiling", "20"], env=self.env, stdout=subprocess.DEVNULL)

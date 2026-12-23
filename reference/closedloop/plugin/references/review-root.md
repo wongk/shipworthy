@@ -1,4 +1,4 @@
-# Proving which tree the review read (ISS-17)
+# Proving which tree the review read (ISS-25)
 
 A chunk's review runs in the chunk's worktree, but the reviewer and verifier fleet are spawned
 Tasks, and a Task's working directory is the **session's** — the main checkout. A fleet that

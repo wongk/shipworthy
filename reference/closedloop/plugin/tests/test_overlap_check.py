@@ -52,7 +52,7 @@ def plan(u1_scope, u2_scope, u2_deps="none", u2_callers="nothing deleted, moved 
 
 | ID | Criterion | Source |
 |----|-----------|--------|
-| AC-001 | x | ISS-21 |
+| AC-001 | x | ISS-1 |
 
 ## Tasks
 
@@ -97,7 +97,7 @@ class OverlapCheck(unittest.TestCase):
         self.root = os.path.join(t, "delivery")
         self.task = os.path.join(self.root, "T1")
         self.t("init", self.task, "--task-id", "T1", "--track", "change", "--repo-root", self.repo,
-               "--source", "ISS-21")
+               "--source", "ISS-1")
         gh = os.path.join(t, "gh")
         with open(gh, "w") as fh:
             fh.write(FAKE_GH)
@@ -146,7 +146,7 @@ class OverlapCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         return out
 
-    def other_task(self, scope, status="build", source="ISS-22"):
+    def other_task(self, scope, status="build", source="ISS-2"):
         other = os.path.join(self.root, "T2")
         self.t("init", other, "--task-id", "T2", "--track", "fix", "--repo-root", self.repo, "--source", source)
         self.t("add-unit", other, "--id", "U1", "--title", "theirs")
@@ -266,8 +266,8 @@ class OverlapCheck(unittest.TestCase):
         self.passes()
 
     def test_duplicate_source_fails_at_intake(self):
-        self.other_task(["lib/**"], source="ISS-21")
-        self.fails("task T2 also delivers ISS-21: duplicate work")
+        self.other_task(["lib/**"], source="ISS-1")
+        self.fails("task T2 also delivers ISS-1: duplicate work")
 
     # uncomputable
 

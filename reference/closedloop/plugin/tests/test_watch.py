@@ -133,7 +133,12 @@ class Watch(unittest.TestCase):
         self.answer(7, pull(**kw))
 
     def run_watch(self, *argv, env=None):
-        full = dict(GIT_ENV, DELIVERY_GH=self.gh, FAKE_GH_DIR=self.gh_dir)
+        # The live config's ready gates would run on this fixture's records: none is enabled here unless a test says.
+        gates = os.path.join(self.tmp.name, "gates.json")
+        if not os.path.exists(gates):
+            with open(gates, "w") as fh:
+                json.dump({"ready": ["base-drift", "blocking-resolved"], "enabled": {}}, fh)
+        full = dict(GIT_ENV, DELIVERY_GH=self.gh, FAKE_GH_DIR=self.gh_dir, DELIVERY_GATES_CONFIG=gates)
         full.pop("DELIVERY_ROLE", None)
         full.update(env or {})
         return subprocess.run([sys.executable, WATCH, *argv], capture_output=True, text=True, env=full, timeout=120)
@@ -231,12 +236,17 @@ class Watch(unittest.TestCase):
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
         self.pr(created=stamp)
         out = self.cmd("start")
-        self.assertTrue(1150 <= out["first_look_in_s"] <= 1200, out)
+        self.assertTrue(670 <= out["first_look_in_s"] <= 720, out)
         out = self.cmd("wait", "--ceiling", "1")
         self.assertEqual(out["verdict"], "waiting")
         self.assertEqual(self.graphql_calls(), 1, "only start read the PR: the first look is not due")
         self.pr(created=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)))
         self.assertEqual(self.cmd("start")["first_look_in_s"], 0)
+
+    def test_the_first_look_of_a_new_pr_falls_inside_the_first_wait(self):
+        # At 1800 s the first wait (at most 1500 s) always slept out and returned waiting, and a second did the look.
+        self.pr(created=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        self.assertLessEqual(self.cmd("start")["first_look_in_s"], 1500 - 120, "the wait ceiling, less time for the look")
 
     # ---- ready ---------------------------------------------------------------------------------------------------
 
@@ -356,7 +366,7 @@ class Watch(unittest.TestCase):
         return rev, comment(71, "In reply to review 61: settled in thread 11.", who="wongk")
 
     def test_the_loops_own_reply_to_a_review_does_not_wake_the_watch(self):
-        # ISS-15 attempt 3 PR #6: the PR comment answering a review woke the next wait as if a human wrote it.
+        # ISS-12 attempt 3 PR #4: the PR comment answering a review woke the next wait as if a human wrote it.
         rev, reply = self.answer_review()
         self.pr(reviews=[rev], comments=[reply])
         self.assertEqual(self.wait()["verdict"], "ready")
@@ -371,7 +381,7 @@ class Watch(unittest.TestCase):
         self.assertEqual([e["id"] for e in self.lines(out["events_file"])], ["72"])
 
     def test_noise_is_logged_and_does_not_act(self):
-        # ISS-19: the poll loop stopped on every vercel and codex comment.
+        # ISS-11: the poll loop stopped on every vercel and codex comment.
         self.pr(comments=[comment(31, "[vc]: deploy preview", who="vercel"),
                           comment(32, "Codex usage limits have been reached", who="chatgpt-codex-connector[bot]"),
                           comment(33, "Queued to merge. Estimated time: 4m", who="github-actions")],
@@ -513,7 +523,7 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.cmd("label")["verdict"], "labeled")
 
     def test_an_ejection_after_the_label_acts_and_takes_the_label_off(self):
-        # ISS-14 U2: the watch ended at the label; the queue ejected the PR and the operator had to say so.
+        # ISS-13 U2: the watch ended at the label; the queue ejected the PR and the operator had to say so.
         self.labeled()
         out = self.wait("3")
         self.assertEqual((out["verdict"], out["labeled"], out["in_queue"]), ("waiting", True, False), "not ready twice")

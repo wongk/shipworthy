@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Ready gate: nothing the target branch gained since the unit's base still uses what the unit removes.
+
+ISS-10 U3 (#12) was ejected from the merge queue twice for typecheck: it deletes the gitHubIssueMirror model,
+and each time another task merged a test using it after U3's base (the second 55 seconds before the merge group
+ran). base-drift reads the files the unit depends on, not new files that depend on what it removes; the quality
+gate and PR CI typecheck against the unit's base.
+
+What the unit removes, from its diff (base...HEAD): exported TypeScript declarations (const, let, var, function,
+class, interface, type, enum), less any name the diff declares again (a move); Prisma models and enums the client
+no longer generates, deleted or given @@ignore as U3 did (a model also by its accessor, lowerCamelCase), and
+relation fields newly marked @ignore; and every deleted code file, by the module specifier that imports
+it. The gate fetches the branch the pull request merges into (origin/<repo.default_branch>, or a stacked parent's
+branch) and, in each code file that changed there since the unit's base, counts each name as a whole word at the
+branch tip and at the unit's base. A file that uses a name more often than it did at the base is a new caller: it
+fails, naming the file and the name; rebase the unit onto the branch and fix the caller (implementer rebase mode).
+
+Runs at the watch's `ready` (config/gates.json), so on every look before the PR is labeled ready to queue; a
+merged unit passes. A fetch that fails, or a missing worktree or base, is uncomputable. This is the cheap first
+version; typechecking HEAD merged onto the branch tip would also catch a changed signature.
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import stacking  # noqa: E402
+
+CODE = re.compile(r"\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|prisma)$")
+TS_DECL = re.compile(r"^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+                     r"(?:const|let|var|function\*?|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)")
+PRISMA_DECL = re.compile(r"^\s*(model|enum)\s+([A-Za-z_]\w*)\s*\{")
+
+
+def declared(path, lines):
+    """Names a set of diff lines declares: exported TS names, Prisma models (also by accessor) and enums."""
+    out = set()
+    for text in lines:
+        if path.endswith(".prisma"):
+            m = PRISMA_DECL.match(text)
+            if m:
+                out.add(m.group(2))
+                if m.group(1) == "model":
+                    out.add(m.group(2)[0].lower() + m.group(2)[1:])
+        else:
+            m = TS_DECL.match(text)
+            if m:
+                out.add(m.group(1))
+    return out
+
+
+def prisma_live(text):
+    """{name: kind} of the Prisma models and enums the client generates (a block without @@ignore), and the
+    relation fields marked @ignore, as {model.field: field}."""
+    live, ignored_fields, block, name, kind = {}, {}, [], None, None
+    for line in text.splitlines():
+        m = PRISMA_DECL.match(line)
+        if m:
+            kind, name, block = m.group(1), m.group(2), []
+            continue
+        if name and line.strip() == "}":
+            if not any(b.strip().startswith("@@ignore") for b in block):
+                live[name] = kind
+            name = None
+            continue
+        if name:
+            block.append(line)
+            f = re.match(r"^\s*([A-Za-z_]\w*)\s+\S+.*\s@ignore\b", line)
+            if f:
+                ignored_fields[f"{name}.{f.group(1)}"] = f.group(1)
+    return live, ignored_fields
+
+
+def prisma_removed(wt, base, path):
+    """Names a schema change takes out of the Prisma client: a model or enum deleted or given @@ignore (a model
+    also by its accessor, lowerCamelCase), and a relation field newly marked @ignore."""
+    then_live, then_fields = prisma_live(c.git(wt, "show", f"{base}:{path}", ok=(0, 128)))
+    now_live, now_fields = prisma_live(c.git(wt, "show", f"HEAD:{path}", ok=(0, 128)))
+    out = set()
+    for n, kind in then_live.items():
+        if n not in now_live:
+            out.add(n)
+            if kind == "model":
+                out.add(n[0].lower() + n[1:])
+    out |= {f for k, f in now_fields.items() if k not in then_fields}
+    return out
+
+
+def removed(wt, base):
+    """({name}, {module specifier stem: deleted path}) the unit removes."""
+    gone, added, deleted = set(), set(), {}
+    for line in c.git(wt, "diff", "--name-status", "--no-renames", f"{base}...HEAD").splitlines():
+        status, path = line.split("\t", 1)
+        if status == "D" and CODE.search(path) and not path.endswith(".prisma"):
+            deleted[re.sub(r"(/index)?\.[^./]+$", "", path)] = path  # the import's stem: dir for an index file
+    path = None
+    minus, plus = {}, {}
+    for line in c.git(wt, "diff", "--unified=0", "--no-renames", f"{base}...HEAD").splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else path
+        elif line.startswith("--- "):
+            path = line[6:] if line.startswith("--- a/") else path
+        elif path and CODE.search(path) and line[:1] in "+-" and not line.startswith(("+++", "---")):
+            (plus if line[0] == "+" else minus).setdefault(path, []).append(line[1:])
+    for p, lines in minus.items():
+        if not p.endswith(".prisma"):
+            gone |= declared(p, lines)
+    for p, lines in plus.items():
+        if not p.endswith(".prisma"):
+            added |= declared(p, lines)
+    for p in set(minus) | set(plus):
+        if p.endswith(".prisma"):
+            gone |= prisma_removed(wt, base, p)
+    return gone - added, deleted
+
+
+def show(wt, rev, path):
+    return c.git(wt, "show", f"{rev}:{path}", ok=(0, 128))
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    unit = c.unit_of(st, a.unit)
+    if unit.get("status") in ("merged", "reconciled") or unit.get("merge_commit"):
+        c.finish([], "removed-callers ok: the unit has merged")
+    wt, base = unit.get("worktree"), unit.get("base")
+    if not wt or not os.path.isdir(wt) or not base:
+        raise c.Uncomputable(f"unit {a.unit} has no worktree on disk or no base")
+    names, deleted = removed(wt, base)
+    if not names and not deleted:
+        c.finish([], "removed-callers ok: the unit removes no exported name, model or module")
+    branch = stacking.stacked_target(st, unit, c.params()["repo"]["default_branch"])
+    c.git(wt, "fetch", "-q", "origin", branch)
+    tip = c.git(wt, "rev-parse", f"origin/{branch}").strip()
+    changed = [p for p in c.git(wt, "diff", "--name-only", "--no-renames", "--diff-filter=AM", base, tip).splitlines()
+               if CODE.search(p)]
+    word = {n: re.compile(r"(?<![\w$])" + re.escape(n) + r"(?![\w$])") for n in names}
+    # The stem's last segment as a whole path segment ('./button', '@/ui/button/index.js'), not './icon-button'.
+    spec = {s: re.compile(r"""['"](?:[^'"]*/)?""" + re.escape(s.rsplit("/", 1)[-1])
+                          + r"""(?:/index)?(?:\.[cm]?[jt]sx?)?['"]""") for s in deleted}
+    problems = []
+    for path in changed:
+        now, then = show(wt, tip, path), show(wt, base, path)
+        hits = [n for n, rx in word.items() if len(rx.findall(now)) > len(rx.findall(then))]
+        hits += [f"module {deleted[s]}" for s, rx in spec.items()
+                 if len(rx.findall(now)) > len(rx.findall(then)) and s.rsplit("/", 1)[-1] in now]
+        if hits:
+            problems.append(f"{path} on origin/{branch} gained uses of {', '.join(sorted(hits))}, which the unit removes")
+    if problems:
+        problems.append(f"rebase the unit onto origin/{branch} ({tip[:12]}) and fix those callers (implementer rebase "
+                        "mode); the merge queue would fail it")
+    c.finish(problems, f"removed-callers ok: none of {len(names)} removed name(s) and {len(deleted)} deleted "
+                       f"module(s) gained a caller in the {len(changed)} code file(s) origin/{branch} changed since "
+                       f"the unit's base")
+
+
+if __name__ == "__main__":
+    c.run(main)

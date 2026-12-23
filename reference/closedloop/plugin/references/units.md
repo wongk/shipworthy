@@ -3,6 +3,10 @@
 A unit is one pull request. It moves `planned → build → hygiene → review → triage → (rework → review |
 polish) → merge → merged → reconciled`, only through `scripts/transition.py`, which runs the exit gates of the
 step it leaves (`config/gates.json` `steps`). Every role writes only its own file below; gates read them.
+With conditional stages on (`gates.json conditional.on`), a unit whose change adds or alters no test and no
+comment goes `build → review` without hygiene, and a gate whose trigger is absent records `skipped` with the
+reason; a skipped gate counts as passed at that commit wherever a gate must have passed (see
+`references/orchestrator.md`, Cost controls).
 
 Where a unit goes from `triage` is decided by `review.json` and `triage.json`, and enforced:
 
@@ -16,23 +20,25 @@ Where a unit goes from `triage` is decided by `review.json` and `triage.json`, a
 
 **Polish.** The implementer (`mode: polish`) applies only the low fixes, in one commit. Leaving `polish`
 runs the `build` and `hygiene` gates and the `review` gates over a **delta review** of that commit
-(`steps.polish`): the reviewer (`mode: delta`, sonnet) reads only the interdiff from the full review's
+(`steps.polish`): the reviewer (`mode: delta`, sonnet unless the interdiff is large) reads only the interdiff from the full review's
 commit to HEAD, checks each fix landed and the interdiff added no defect, and rechecks the criteria; it
 does not run `/code-review:deep`. `polish → merge` needs the delta review to approve with no findings;
 otherwise `polish → triage`, and low or medium fixes triaged from an approving delta review take one more polish. After
 `POLISH_LIMIT` (2) polishes in one review cycle (since the unit last entered `review`, or `polish` from
 `merge`), low fixes go to `rework`. A polish does not count against the rework limit.
 
-**Re-review after rework.** A rework round that changed at most 200 lines since the full review it answers
-gets a **delta** review of that interdiff (`unit-run.py` picks it; `--mode full` forces a full one), as a polish
-does: the reviewer checks each fix triage marked landed and the interdiff added no defect. A larger rework
-gets a full re-review. When it changed only
+**Re-review after rework.** A rework gets a **delta** review of its interdiff over the full review it answers
+(`unit-run.py` picks it; `--mode full` forces a full one), as a polish does: the reviewer checks each fix triage
+marked landed and the interdiff added no defect. An interdiff of more than 200 lines is read on opus. The full
+review is repeated only past `params.json` `unit_loop.full_rereview`: 10 or more findings accepted or ruled fix, over
+200 changed lines, at most once per unit. The run's record keeps the decision (`rereview`), and
+`config/trials.json` (`review-rules`) says how it is judged. When a rework changed only
 evidence (`verdict.json` cites a new run; no commit), HEAD is still the commit of the review it returns from,
 and there is nothing new for `/code-review:deep` to read: `unit-run.py role --role reviewer` then defaults to
 **acceptance** mode (sonnet). It archives that review and its triage as round n, and the reviewer writes round
 n+1 from the brief, `verdict.json`, the prior review and the evidence files the verdict cites: it re-judges the
 acceptance criteria and the findings that named them, carries every other finding forward, and keeps `commit`
-= `prior_commit` = HEAD and the prior `patch_id` and `cr_dir`. `review-coverage` accepts the round only as resting
+= `prior_commit` = HEAD and the prior `patch_hash` and `cr_dir`. `review-coverage` accepts the round only as resting
 on an archived full review of that same commit and patch. `--mode full` still forces a full review; `--mode
 acceptance` is refused once HEAD has moved.
 
@@ -66,16 +72,20 @@ writes `units/<unit>/rebase.json`. A clean rebase is recorded at once; a conflic
 session ends. Recording is `transition.py rebased`: it reads the new base from git, refuses an unfinished rebase,
 a dirty tree or a merge commit, sets `base` and `head`, and moves `merge → polish`. Before it, `unit-run.py`
 refuses a rebase that lost one of the unit's commits, reruns the repo bootstrap when packages or the schema
-changed, migrates the unit database and re-indexes; if one of those fails, the next `rebase` resumes there. The reviewed commit is no longer on the branch. When the
-rebase left the change identical (`scripts/patches.py`: the branch's added and removed lines, ignoring context and
-line numbers), `unit-run.py role --role reviewer` carries the review over (`carried_from`, `carried_base`) and runs
-no reviewer; `review-coverage` re-checks the identity, and `polish → merge` follows. Otherwise the reviewer
-defaults to `full`, as the next round. Nobody edits `base`, the round or the widenings by hand.
+changed, migrates the unit database and re-indexes; if one of those fails, the next `rebase` resumes there. The reviewed commit is no longer on the
+branch, but a rebase alone never gets a full review: what a new base breaks is for the build gates (rerun at HEAD), CI
+and the merge queue to find. When the rebase only moved the change (`scripts/patches.py` `only_rebased`: the same added
+and removed lines, or exactly git's own merge of the reviewed change into the new base), `unit-run.py role --role
+reviewer` carries the review over (`carried_from`, `carried_base`, a recomputed `patch_hash`) and runs no reviewer;
+`review-coverage` re-checks it, and `polish → merge` follows. When it took more (a conflict resolved, a repair), the
+reviewer runs a **delta** review of only that: `git diff <interdiff_from> HEAD`, from git's own merge, over the full
+review of `prior_commit` on `prior_base`. Nobody edits `base`, the round or the widenings by hand.
 
 **A review that requests changes at merge.** `merge → merged` is refused while `review.json` (the review of
 HEAD) has verdict `changes_requested`. If the PR has already merged, add a follow-up unit
 (`transition.py add-unit`) for its findings; then the operator may waive the `review-verdict` check
-(`transition.py waive --gate review-verdict --unit <unit>`, human only), and the unit leaves `merge` with
+(asked in the digest; the orchestrator records their yes as `transition.py waive --gate review-verdict --unit
+<unit> --by <who> --reason R`), and the unit leaves `merge` with
 `gates.review-verdict` recorded `waived`.
 
 **The unit database follows the branch.** Before starting any role session, `unit-run.py role` runs
@@ -100,7 +110,7 @@ The release engineer (`agents/release-engineer.md`, haiku) opens a unit's PR at 
 approves the merge step, and does nothing else:
 
 1. `scripts/release.py preflight` refuses unless the unit is at `merge` with a clean tree, every enabled
-   `build`, `hygiene` and `review` gate passed (or was waived) at HEAD, `related-tests.py check` says
+   `build`, `hygiene` and `review` gate passed (or was waived or skipped) at HEAD, `related-tests.py check` says
    VERIFIED, the branch has commits over `base`, and churn (as **Shared rules for gates** counts it) is within
    `budgets.pr_hard_lines`; it records the churn (`transition.py set-unit --field churn`).
 2. `git push -u origin <branch>`, through the pre-push guard.
@@ -110,9 +120,10 @@ approves the merge step, and does nothing else:
    duplicate, and the implementer's push-backs from `verdict.json` `disputes`); every gate result; what later
    units (those that depend on this one) and the verdict's follow-ups still owe. A stacked unit's first line
    is `Stacked on <parent PR> (<parent branch>, ...)`, so a reviewer reads the right diff.
-4. `gh pr create --base <base> --head <branch> --body-file <pr-body.md>`: the base is the default branch, or
-   the parent's branch for a unit **stacked** on an unmerged `depends_on` unit, which is then registered with
-   `gh stack link <parent PR> <PR>`.
+4. `gh pr create --base <base> --head <branch> --title "<title>" --body-file <pr-body.md>`: the title is what
+   `scripts/release.py title` prints (`<task> <unit>: ` and the unit's title, within `repo.pr.title_max`); the
+   base is the default branch, or the parent's branch for a unit **stacked** on an unmerged `depends_on` unit,
+   which is then registered with `gh stack link <parent PR> <PR>`.
 5. `transition.py set-unit --field pr` records the URL. Its exit gates are `size-budget` and `git-flow`.
 
 **The metadata path.** A failed PR metadata check (a check named in params `repo.pr.metadata_checks`, which
@@ -129,8 +140,9 @@ It never arms auto-merge, requests reviewers, merges or enqueues, or touches Clo
 orchestrator moves issues to IN_REVIEW). The **PR guard** (`scripts/hooks/pr-guard.py`, a `PreToolUse` hook
 on the same shell tools as the pre-push guard) enforces the PR side of this: it refuses `gh pr create` for a
 unit unless the unit is at `merge`, its `build`/`hygiene`/`review` gates passed at HEAD, HEAD is what
-`origin/<branch>` holds, the body comes from `--body-file` with every section `release.py body` writes (and,
-stacked, the first line naming the base), and no reviewer is requested. It checks `gh pr edit` on a unit's PR
+`origin/<branch>` holds, the `--title` has the `<task> <unit>: ` prefix and fits `repo.pr.title_max`, the body
+comes from `--body-file` with every section `release.py body` writes (and, stacked, the first line naming the
+base), and no reviewer is requested. It checks `gh pr edit` on a unit's PR
 (named by number, URL or branch, or run from its worktree) the same way: only `--title` and `--body-file`, both
 given, the title's prefix and length, every body section, the unit at `merge` with its gates passed at a pushed
 HEAD. It refuses arming auto-merge (`gh pr merge --auto`, `enablePullRequestAutoMerge`) or requesting reviews
@@ -247,6 +259,24 @@ for a delta or acceptance review, `unit-run.py` archives the review it rests on 
 reviewer starts, and the new review runs as round n+1. `units/<unit>/runs/<role>[-<mode>]-r<n>-<ts>.meta.json` records each role
 run's role, mode, model and round.
 
+**The accept/contest contract (Revision 5.1).** With `config/params.json` `unit_loop.accept_contest` on, a review
+is answered before triage: `unit-run.py role --role implementer --mode respond` writes `units/<U>/responses.json`,
+accepting or contesting each finding with a reason and evidence. `unit-run.py role --role triage` then names only
+the contested findings, and runs no session when nothing is contested (it writes an empty `triage.json`). Triage
+rules `fix`, `push_back`, `decline` or `duplicate`, never declining a `blocking` finding. A push-back on a
+`blocking` finding goes back to the reviewer once (`--role reviewer --mode rebuttal`, `units/<U>/rebuttals.json`):
+`withdrawn` settles it; `upheld` makes it the human's question, and their siding with the push-back is the waiver
+`rebuttal:<finding>`. Every accepted finding and every `fix` is fixed in the rework; the next review confirms each
+`blocking` one resolved (`resolutions`). Without `responses.json`, triage disposes of every finding as before.
+
+**Before the human is told to queue.** The PR watch reports a unit ready, and labels its PR, only after the gates
+in `config/gates.json` `ready` pass (each when enabled): `base-drift` (no file the unit depends on changed on its
+base since the review read it) and `blocking-resolved` (no blocking finding open). A `base-drift` failure means a
+rebase (`unit-run.py rebase`), whose build gates then run on the new base, and the reviewer, which carries the review
+over or reads only what the rebase changed. The human presses merge; the merge exit then confirms CI on the merge commit (`ci-green`), the
+dependencies against the base the PR merged onto (`base-drift`), every criterion met (`acceptance-reconcile`) and
+nothing blocking open (`blocking-resolved`).
+
 ## Shared rules for gates
 
 - Invoked as `<gate> --task-dir DIR --unit U`; read `state.json` and the unit's files; never write.
@@ -254,11 +284,12 @@ run's role, mode, model and round.
   crash, timeout, a tool that cannot answer). Use `scripts/gates/_common.py` (`run`, `finish`,
   `Uncomputable`). Never exit 0 when a check could not be made.
 - The diff is `git -C <worktree> diff <base>...HEAD`; churn is insertions + deletions of
-  `git diff --shortstat --diff-filter=d <base>...HEAD`. An uncommitted change in the worktree fails
+  `git diff --numstat --diff-filter=d <base>...HEAD`, not counting `generated_paths` (`scripts/patches.py` `churn`). An uncommitted change in the worktree fails
   every build-side gate: evidence binds to commits.
 - Paths and globs are repo-relative; globs use `fnmatch` with `**` crossing directories.
 - Repository parameters come from `config/params.json`: `protected_paths`, `generated_paths`,
-  `budgets.pr_hard_lines`, `repo.bootstrap`, `repo.root` (the main checkout).
+  `budgets.pr_target_lines`, `budgets.pr_hard_lines`, `budgets.widening_limit`, `components`, `repo.bootstrap`,
+  `repo.root` (the main checkout).
 
 ## Gates
 
@@ -266,16 +297,19 @@ run's role, mode, model and round.
 |---|---|
 | `bootstrap-assert` | the worktree's `node_modules/.pnpm` holds at least 90% of the main checkout's entries; `apps/app/.env.local` and `packages/database/.env` exist; `packages/database/generated` exists |
 | `quality` | `git diff --check` is clean; Biome passes on every changed code file; `pnpm typecheck:affected` passes; every command `scripts/related-tests.py select --base <base> --json` prints passes, and `unplaced` is empty or each is run with its lane's command. A failure the base shares is reported as pre-existing, and one that passes on a rerun as flaky (never for a test file the unit changed); neither fails the gate. When `params.json` has `repo.unit_database` and there are related test commands, `pnpm exec prisma migrate status` in its `prisma_dir` must report the schema up to date first: pending migrations, or a status it cannot read, is uncomputable (exit 3) naming `unit-run.py database`, so integration tests never run against a stale schema |
-| `scope-check` | every changed file matches a `files_in_scope` glob, a `generated_paths` glob, or a `verdict.json` `scope_widenings` path with a reason; no changed file matches `protected_paths` unless it is a recorded widening |
-| `tamper-check` | in files that existed at `base`: no removed line holds an assertion (`expect(`, `assert`, `.toBe`, `.toEqual`, `.toMatch`, `.toThrow`, `.toHaveBeenCalled`, `should`) unless the file is in `verdict.json` `test_edits` with a criterion **and** the file's assertions do not decrease; no added `.skip(`, `.only(`, `it.todo(`, `xit(`, `xdescribe(`; no snapshot (`__snapshots__/`, `.snap`), fixture or golden file changed unless listed in `test_edits`; no lint, type or test config changed (`biome.json*`, `tsconfig*.json`, `vitest.config.*`, `playwright.config.*`) unless a recorded widening. Lines this change added and later removed never count |
-| `size-budget` | churn ≤ `budgets.pr_hard_lines` |
-| `fail-proof` | the tree is clean; `proofs.json` matches its schema with no undeclared key (a proof carrying the retired `mutation.line` must be re-proved); every required test has a proof in `proofs.json`: of the test declarations (`it(`/`test(` names) the diff adds, those `verdict.json`'s criteria evidence names (at most 5) and a stable one-in-four sample of the rest (by a hash of file and name; at most 8 in all, at least 1; `fail-proof --list` prints them); a proof that passed is not re-run while the proof, its test file and its mutated file are unchanged (`units/<U>/proof-cache.json`); each proof's `mutation.original` (one or more whole lines, `\n`-joined, matched exactly but for a trailing CR) occurs exactly once in `mutation.file` at HEAD (0 occurrences: the guarded code is gone, re-prove; more than 1: ambiguous, widen `original` to a unique span; there is no line-number tiebreak); for each proof, run from the worktree: the command reports exactly one test passed, then with that span replaced by `replacement` it reports that test failed, then the file is restored byte for byte and the tree is clean again. A run that reports zero tests is a failure, not a pass. The command must be a `pnpm`/`npx` vitest invocation naming the test file. A Playwright proof (its command names `playwright` or an `e2e:` script; prefer `pnpm e2e:host`, `config/params.json` `commands.e2e_host`) is not re-run: it needs a record from `scripts/e2e-proof.py` (unmutated 1 passed, 0 failed; mutated at least one failure) whose spec and mutated-file blobs are still HEAD's, or, when the local lane cannot run it, `covered_by` a vitest proof with the identical mutation plus `not_run_because` (reported as never run here) |
-| `acceptance-reconcile` | `verdict.json` has exactly one row per `brief.json` criterion and none extra; every row is `met` or `not_applicable` with evidence that names a test, a `file:line`, or an observed output, never a bare file path; `review.json` agrees (`criteria` claims match, or the review lists a finding against the row). Every `verdict.json` assumption has one ruling in `review.json`: `holds` with evidence, `false` with a finding of medium or higher that names it, or `unproven` with a finding that names it (a delta or acceptance review may carry it with evidence alone) |
-| `review-coverage` | `review.json` exists and is valid; its `commit` is the unit's HEAD; its `patch_id` equals `git diff <base>...HEAD \| git patch-id --stable`. A `full` review: its `cr_dir` exists and `references/validate-phase.py coverage <cr_dir>` reports no uncovered partition; `cr_dir/scope.json` `review_root` is the unit worktree and `review_root_sha` is HEAD. A `delta` review: `prior_commit` is an ancestor of HEAD, and an archived `review-r<n>.json` is a `full` review of exactly `prior_commit` that passes every full-review check at `prior_commit` (patch id of `<base>...<prior_commit>`, coverage, scope), with the same `cr_dir` as the delta. A delta never rests on another delta. An `acceptance` review: `prior_commit` equals its `commit` (HEAD), and an archived full review of exactly that commit passes every full-review check, with the same `cr_dir` |
-| `triage-complete` | `triage.json` covers every finding in `review.json` by id, `review_commit` equals `review.json` `commit`; every `decline` and `duplicate` has a reason and evidence; a `blocking` or `high` finding is never declined without evidence naming a path or test |
+| `scope-check` | every changed file matches a `files_in_scope` glob, a `generated_paths` glob, or a `verdict.json` `scope_widenings` path with a reason; no changed file matches `protected_paths` unless it is a recorded widening. The widenings the diff uses are at most `budgets.widening_limit`, and none is in a component (`components`: `apps/*`, `packages/*`, ...) the brief's scope does not reach; either failure starts "return to the planner": the orchestrator re-plans the unit |
+| `tamper-check` | in files that existed at `base`: no removed line holds an assertion (`expect(`, `assert`, `.toBe`, `.toEqual`, `.toMatch`, `.toThrow`, `.toHaveBeenCalled`, `should`) unless the file is in `verdict.json` `test_edits` with a criterion **and** the file's assertions do not decrease (a row with `retire: true` may drop them, the file included, for tests of behavior the change removes: the pass lists each, and the reviewer confirms it); no added `.skip(`, `.only(`, `it.todo(`, `xit(`, `xdescribe(`; no snapshot (`__snapshots__/`, `.snap`), fixture or golden file changed unless listed in `test_edits`; no lint, type or test config changed (`biome.json*`, `tsconfig*.json`, `vitest.config.*`, `playwright.config.*`) unless a recorded widening. Lines this change added and later removed never count |
+| `size-budget` | churn ≤ `budgets.pr_hard_lines` (the hard cap, 4,000); churn is reported against `budgets.pr_target_lines` (1,000 to 2,000), and generated lines are reported, not counted. Runs at build and again at merge |
+| `removal-scope` | (the commit-level backstop of the `test-scope.py` hook, which refuses the same edits in a test-engineer session before they happen) for each test-engineer session (`units/<U>/test-engineer-runs.json`, written by `unit-run.py`): it changed only test files, removing from any other file only comment lines; every line it removed is one this change added (not in the file at `base`); tests it wrote in mode `first` keep their assertions at HEAD unless `verdict.json` `test_edits` lists the file |
+| `fail-proof` | the tree is clean; `proofs.json` matches its schema with no undeclared key (a proof carrying the retired `mutation.line` must be re-proved); every required test has a proof in `proofs.json`: of the test declarations (`it(`/`test(` names) the diff adds, every one `verdict.json`'s criteria evidence names and every test of critical behaviour (the test file, or a changed file beside it, matches `security_sensitive_paths`), plus a stable risk-based one-in-four sample of the rest (by a hash of file and name; at most 8 sampled, at least 1 test in all; `fail-proof --list` prints them); a proof that passed is not re-run while the proof, its test file and its mutated file are unchanged (`units/<U>/proof-cache.json`); each proof's `mutation.original` (one or more whole lines, `\n`-joined, matched exactly but for a trailing CR) occurs exactly once in `mutation.file` at HEAD (0 occurrences: the guarded code is gone, re-prove; more than 1: ambiguous, widen `original` to a unique span; there is no line-number tiebreak); for each proof, run from the worktree: the command reports exactly one test passed, then with that span replaced by `replacement` it reports that test failed, on an assertion (its output shows an assertion failure, not only a crash), then the file is restored byte for byte and the tree is clean again. A run that reports zero tests is a failure, not a pass. The command must be a `pnpm`/`npx` vitest invocation naming the test file. A Playwright proof (its command names `playwright` or an `e2e:` script; prefer `pnpm e2e:host`, `config/params.json` `commands.e2e_host`) is not re-run: it needs a record from `scripts/e2e-proof.py` (unmutated 1 passed, 0 failed; mutated at least one failure) whose spec and mutated-file blobs are still HEAD's, or, when the local lane cannot run it, `covered_by` a vitest proof with the identical mutation plus `not_run_because` (reported as never run here) |
+| `acceptance-reconcile` | `verdict.json` has exactly one row per `brief.json` criterion and none extra; a `met` row's evidence names a test, a `file:line`, or an observed output, never a bare file path, and was produced at HEAD (`verdict.json` `commit` is HEAD, or the review of HEAD makes the same claim); a `not_applicable` row has a reason and the reviewer's ruling, and one the reviewer marks `drops_requirement` needs the waiver `drop-requirement:<AC-n>`. A criterion either side finds not met, or a `not_applicable` the reviewer rejects, is unmet: leaving `review` it needs a `blocking` finding that names it; anywhere else (polish, merge) it fails. `review.json` agrees otherwise (`criteria` claims match, or the review lists a finding against the row). Every `verdict.json` assumption has one ruling in `review.json`: `holds` with evidence, `false` with a finding of medium or higher that names it, or `unproven` with a finding that names it (a delta or acceptance review may carry it with evidence alone) |
+| `review-coverage` | `review.json` exists and is valid; its `commit` is the unit's HEAD; its `patch_hash` equals the sha256 of the verbatim diff `<base>...HEAD` (`scripts/patches.py hash`: full index, binary, no renames, whitespace kept). A review written before Revision 5.1 carries a `patch_id`, never compared with a hash: it passes while its `base` is the unit's and its `commit` HEAD, and the next review records a hash. A carried review's change must be the reviewed one, only moved to the new base. A `full` review: its `cr_dir` exists and `scripts/validate-phase.py coverage <cr_dir>` reports no uncovered partition; `cr_dir/scope.json` `review_root` is the unit worktree and `review_root_sha` is HEAD. A `delta` review: `prior_commit` is an ancestor of HEAD (or, after a rebase, was reviewed on the recorded `prior_base`, which is not the unit's base), and an archived `review-r<n>.json` is a `full` review of exactly `prior_commit` that passes every full-review check at `prior_commit` (patch hash of `<base>...<prior_commit>`, coverage, scope), with the same `cr_dir` as the delta. A delta never rests on another delta. An `acceptance` review: `prior_commit` equals its `commit` (HEAD), and an archived full review of exactly that commit passes every full-review check, with the same `cr_dir` |
+| `triage-complete` | `triage.json` `review_commit` equals `review.json` `commit`. With `responses.json` (the accept/contest contract): every finding has one response, a contest has a reason and evidence, and triage rules on exactly the contested findings; a `blocking` finding is never declined, and a `blocking` push-back has the reviewer's ruling in `rebuttals.json`: `withdrawn`, or `upheld` with the human's waiver `rebuttal:<finding>` bound to that review. Without it: `triage.json` covers every finding by id and `push_back` is not used. Either way every `push_back`, `decline` and `duplicate` has a reason and evidence; a `blocking` or `high` finding is never declined without evidence naming a path or test |
+| `blocking-resolved` | in round n > 1, each `blocking` finding of the previous round sent to fix (triage `fix`, or the implementer's `accept`) has one `review.json` `resolutions` row `r<k>:<id>`: resolved with evidence, or not resolved with a `blocking` finding of this review naming it. At `merge`, every `blocking` finding of the review of HEAD was pushed back and withdrawn, or upheld and settled by the waiver `rebuttal:<id>` |
+| `base-drift` | after a fetch, no file the unit depends on (it touches, imports by a relative path, the brief's `read_first`, the review's `depends_on`) changed between the base the review read and the branch the PR merges into, or, once merged, the commit it merged onto (the merge commit's first parent) |
 | `git-flow` | after a fetch, the branch contains current `origin/<default>`, or, stacked on an unmerged `depends_on` unit, `origin/<parent branch>` (more than one unmerged dependency fails); a stacked PR is in a gh-stack stack (GraphQL `PullRequest.stack`) directly above the parent's PR; no merge commit between that base and HEAD; no other live unit shares the branch or the PR; the PR's head is the unit's branch and its base is the parent's branch while the dependency is unmerged, the default branch otherwise. A GitHub read that fails, the stack field included, is uncomputable |
-| `ci-green` | `gh pr checks <pr>` shows every required check passed (none pending, failed or cancelled) at the unit's HEAD |
-| `merge-verify` | the unit's PR is merged; `merge_commit` is on the default branch; the merged change's patch id equals `reviewed_patch`, or the difference is only commits a recorded review covered |
+| `ci-green` | `gh pr checks <pr>` shows every required check passed (none pending, failed or cancelled) at the unit's HEAD; once the PR merged, the same checks passed on the merge commit (with a merge queue, the merge group commit it tested), or none ran there and the PR head already contained the commit it merged onto |
+| `merge-verify` | the unit's PR is merged; `merge_commit` is on the default branch; the merged change's verbatim hash equals `reviewed_patch`, or, when main moved under the merge, the merged diff makes exactly the reviewed edit (the same added and removed lines, byte for byte). A legacy `reviewed_patch` (a patch id) is compared only with the merged change's patch id |
 
 Transition records `reviewed_patch` from `review.json` when a unit leaves `review`, `polish` or `merge` with its
 gates passing.

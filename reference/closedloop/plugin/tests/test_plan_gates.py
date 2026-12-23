@@ -41,8 +41,8 @@ Demo.
 
 | ID | Criterion | Source |
 |----|-----------|--------|
-| AC-001 | server returns x | ISS-21 |
-| AC-002 | client shows x | ISS-21 |
+| AC-001 | server returns x | ISS-1 |
+| AC-002 | client shows x | ISS-1 |
 
 ## Architecture Fit
 
@@ -120,7 +120,7 @@ class PlanGates(unittest.TestCase):
             "criterion AC-009 is not in the table": PLAN.replace("- **Criteria:** AC-002", "- **Criteria:** AC-002, AC-009"),
             "D-1 is not in the outline's veto list": PLAN.replace("- D-1 — reuse the existing client.", "- none"),
             "src/server.ts does not exist": PLAN.replace("`src/server.ts`, `src/client", "`src/gone/server.ts`, `src/client").replace("src/gone", "src").replace("`src/server.ts`, `src/client/new.ts` (new)", "`src/missing.ts`, `src/client/new.ts` (new)"),
-            "exceeds the 5000-line hard limit": PLAN.replace("~300 lines", "~6,000 lines"),
+            "exceeds the 4000-line hard limit": PLAN.replace("~300 lines", "~6,000 lines"),
             "depends on U2, which is ordered after it": PLAN.replace("- **Depends on:** none", "- **Depends on:** U2"),
             "record ADR-1 is a local draft, not APPROVED": PLAN.replace("**Records relied on:** none", "**Records relied on:** ADR-1"),
             "U2: missing **Callers checked:**": PLAN.replace("- **Callers checked:** nothing deleted, moved or reshaped\n\n- [ ] **T-2.1**", "\n- [ ] **T-2.1**"),
@@ -132,6 +132,20 @@ class PlanGates(unittest.TestCase):
             code, out = self.gate("validate-plan")
             self.assertEqual(code, 1, f"{expect}: {out}")
             self.assertIn(expect, out)
+
+    def test_a_role_session_without_the_closedloop_key_leaves_records_to_the_orchestrator(self):
+        # ISS-10: the planner ran this gate in its session, which never holds the key, and it failed on it.
+        self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** DOC-2"))
+        env = {k: v for k, v in os.environ.items() if k != "CLOSEDLOOP_API_KEY"}
+        p = subprocess.run([os.path.join(GATES, "validate-plan"), "--task-dir", self.task], capture_output=True,
+                           text=True, env=env)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn("DOC-2: no ClosedLoop key here", p.stdout + p.stderr)
+        self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** DOC-2")
+                 .replace("- **Criteria:** AC-002", "- **Criteria:** AC-001"))
+        p = subprocess.run([os.path.join(GATES, "validate-plan"), "--task-dir", self.task], capture_output=True,
+                           text=True, env=env)
+        self.assertEqual(p.returncode, 1, "a real problem still fails")
 
     def test_a_rejected_record_named_after_none_is_not_relied_on(self):
         self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** none. ADR-1 was rejected by the operator."))
@@ -169,7 +183,7 @@ class PlanGates(unittest.TestCase):
         self.assertEqual(self.gate("critic-clear")[0], 3)
 
     def test_a_bookkeeping_edit_keeps_the_critics_review(self):
-        """ADR-n -> DOC-n and its status note are bookkeeping: ISS-3 paid a critic round for one."""
+        """ADR-n -> DOC-n and its status note are bookkeeping: ISS-8 paid a critic round for one."""
         draft = PLAN.replace("**Records relied on:** none", "**Records relied on:** ADR-1 (draft: ledger)") + \
             "\nPer ADR-1 (draft), rows are kept.\n"
         sha = self.use(draft)
@@ -178,8 +192,8 @@ class PlanGates(unittest.TestCase):
             fh.write(draft)
         json.dump({"task_id": "T", "plan": "plan.md", "plan_sha256": sha, "summary": "s", "findings": []},
                   open(os.path.join(self.task, "critic", "findings.json"), "w"))
-        self.use(draft.replace("ADR-1 (draft: ledger)", "DOC-1 (ADR-1, approved: ledger)")
-                 .replace("Per ADR-1 (draft)", "Per DOC-1 (approved)"))
+        self.use(draft.replace("ADR-1 (draft: ledger)", "DOC-2 (ADR-1, approved: ledger)")
+                 .replace("Per ADR-1 (draft)", "Per DOC-2 (approved)"))
         code, out = self.gate("critic-clear")
         self.assertEqual(code, 0, out)
         self.assertIn("only in record bookkeeping", out)
@@ -187,6 +201,15 @@ class PlanGates(unittest.TestCase):
         code, out = self.gate("critic-clear")
         self.assertEqual(code, 1)
         self.assertIn("different plan text", out)
+        # Citing another record, or editing a parenthetical that is not a record's status note, is not bookkeeping.
+        for edited in (draft.replace("ADR-1", "ADR-2"),
+                       draft.replace("ADR-1 (draft: ledger)", "DOC-40 (ADR-2, approved: ledger)")
+                       .replace("Per ADR-1 (draft)", "Per DOC-40 (approved)"),
+                       draft.replace("rows are kept.", "rows are kept (draft rows only).")):
+            self.use(edited)
+            code, out = self.gate("critic-clear")
+            self.assertEqual(code, 1, edited)
+            self.assertIn("different plan text", out)
 
     ASSUMED = PLAN.replace("## Rollback", "## Assumptions\n\n"
                            "- **A-1** (material): no other writer touches x during the backfill — T-1.1 proves it\n"

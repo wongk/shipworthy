@@ -2,29 +2,44 @@
 """Review gate: the review covers the unit's current commit, all of it, read from the unit worktree.
 
 A `full` review (`mode: full`) passes when units/<unit>/review.json exists and is valid; its `commit` is
-the worktree HEAD; its `patch_id` equals `git diff <base>...HEAD | git patch-id --stable`; its `cr_dir`
+the worktree HEAD; its `patch_hash` is the verbatim hash of `git diff <base>...HEAD` (scripts/patches.py: sha256 of
+every byte of the diff, with full blob ids, so a change in whitespace, context or position is a new patch); its `cr_dir`
 (relative paths resolve against the worktree) exists, holds the code-review findings output
 (`review_result.json`, or a fallback `findings_verified.json`, `findings_validated.json`, `hygiene.json`),
 and `validate-phase.py coverage <cr_dir>` reports no uncovered partition; and `cr_dir/scope.json`
 `review_root` resolves to the worktree and `review_root_sha` is HEAD.
 
 A `delta` review (`mode: delta`, the review of a polish commit) runs no code-review fleet of its own. It
-passes when its `commit` is HEAD and its `patch_id` is the diff's, as above; its `prior_commit` is an
+passes when its `commit` is HEAD and its `patch_hash` is the diff's, as above; its `prior_commit` is an
 ancestor of HEAD; and an archived review of the unit (`review-r<n>.json`) is a `full` review of exactly
 `prior_commit` that passes every full-review check at `prior_commit`, whose `cr_dir` the delta names as its
-own. A delta never chains to another delta: the interdiff it read sits on a fully reviewed commit.
+own. A delta never chains to another delta: the interdiff it read sits on a fully reviewed commit. The one
+exception is a review carried over a rebase: a delta whose `prior_commit` is the commit a review was carried to
+(an archive with `carried_from`) passes when that carry still holds (patches.only_rebased, from
+`carried_base...carried_from` to `prior_commit`) and the delta names the carried review's `cr_dir`.
 
-A review **carried over a rebase** (`carried_from`, `carried_base`: unit-run.py writes it when a rebase left the
-change identical) passes when its `commit` is HEAD and its `patch_id` the diff's, `carried_from` is a commit, and
-the change `carried_base...carried_from` equals `base...HEAD` line for line (patches.change_id: no context, no
-line numbers). The review it carries passed this gate at `carried_from` before the rebase.
+After a rebase that needed more than git (a conflict resolved, a repair), the delta names the base its
+`prior_commit` was reviewed on, `prior_base`. `prior_commit` is then no ancestor of HEAD; the archived review is
+checked against `prior_base`, which must differ from the unit's base, and the interdiff is from git's own merge of the
+reviewed change into the new base (patches.automatic_merge).
+
+A review **carried over a rebase** (`carried_from`, `carried_base`: unit-run.py writes it when the branch holds the
+reviewed change moved to the new base and nothing else) passes when its `commit` is HEAD and its `patch_hash` the
+diff's, `carried_from` is a commit, and patches.only_rebased holds: `carried_base...carried_from` equals `base...HEAD`
+line for line, or HEAD is exactly git's own merge of it into `base`. The review it carries passed this gate at
+`carried_from` before the rebase. What the new base breaks is for the checks to find, not a review: the build gates
+run again at HEAD before the unit merges, then CI, then the merge queue.
 
 An `acceptance` re-check (`mode: acceptance`, a unit back from rework whose HEAD is still the reviewed commit:
 only evidence changed) re-judges the criteria and runs no code-review fleet. It passes when its `commit` is HEAD
-and its `patch_id` the diff's; its `prior_commit` is that same commit; and an archived `full` review of exactly
+and its `patch_hash` the diff's; its `prior_commit` is that same commit; and an archived `full` review of exactly
 that commit (so of the same patch) passes every full-review check, with the same `cr_dir`.
+
+A **legacy** review (written before Revision 5.1: a `patch_id`, no `patch_hash`) is never compared with a hash. It
+binds by identity alone: its `commit` and `base` are the commits the diff is computed from, so it passes the
+patch check only while they are still HEAD (or the prior commit) and the unit's base. The next review records a
+`patch_hash`.
 """
-import glob
 import json
 import os
 import subprocess
@@ -33,6 +48,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import _common as c  # noqa: E402
+from support import same_sha  # noqa: E402
+import patches  # noqa: E402
+import unit_records  # noqa: E402
 from schemas import validate  # noqa: E402
 
 VALIDATE_PHASE = os.path.join(os.path.dirname(HERE), "validate-phase.py")
@@ -48,26 +66,31 @@ def unit_of(st, uid):
     raise c.Uncomputable(f"no unit {uid!r} in state.json")
 
 
-def git(wt, *argv, stdin=None):
-    p = subprocess.run(["git", "-C", wt, *argv], capture_output=True, input=stdin)
-    if p.returncode != 0:
-        raise c.Uncomputable(f"git {' '.join(argv)}: {p.stderr.decode(errors='replace').strip()[:300]}")
-    return p.stdout
+def patch_hash(wt, base, commit):
+    try:
+        return patches.patch_hash(wt, base, commit)
+    except RuntimeError as e:
+        raise c.Uncomputable(str(e))
 
 
-def patch_id(wt, base, commit):
-    diff = git(wt, "diff", "--no-color", "--no-ext-diff", f"{base}...{commit}")
-    if not diff.strip():
-        raise c.Uncomputable(f"empty diff {base[:12]}...{commit[:12]}: nothing to review")
-    out = git(wt, "patch-id", "--stable", stdin=diff).decode().split()
-    if not out:
-        raise c.Uncomputable("git patch-id produced no id")
-    return out[0]
-
-
-def same_sha(a, b):
-    a, b = (a or "").lower(), (b or "").lower()
-    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+def patch_problems(wt, base, review, commit, label):
+    """Problems with the review's patch binding at `commit`: its verbatim hash, or a legacy review's identity."""
+    if review.get("patch_hash") is not None:
+        if not patches.is_hash(review["patch_hash"]):
+            return [f"{label} patch_hash {str(review['patch_hash'])[:20]!r} is not a sha256: patch hash"]
+        got = patch_hash(wt, base, commit)
+        if review["patch_hash"] != got:
+            return [f"{label} patch_hash {review['patch_hash'][7:19]} is not the diff's {got[7:19]}: "
+                    "the patch changed since review"]
+        return []
+    if not review.get("patch_id"):
+        return [f"{label} records no patch_hash: the review must record what it read"]
+    # Legacy: a patch id is never compared with a hash. Commit and base fix the diff; nothing else is needed.
+    if not same_sha(review.get("base"), base):
+        return [f"{label} is a legacy review (patch_id) of base {str(review.get('base'))[:12]}, not the unit's "
+                f"base {base[:12]}: re-review to record a patch_hash"]
+    patch_hash(wt, base, commit)  # an empty diff is still nothing to review
+    return []
 
 
 def is_ancestor(wt, a, b):
@@ -102,9 +125,7 @@ def full_problems(wt, base, review, commit, label):
     problems = []
     if not same_sha(review["commit"], commit):
         problems.append(f"{label} reviewed {review['commit'][:12]}, not {commit[:12]}: review the current commit")
-    pid = patch_id(wt, base, commit)
-    if review["patch_id"] != pid:
-        problems.append(f"{label} patch_id {review['patch_id'][:12]} is not the diff's {pid[:12]}")
+    problems += patch_problems(wt, base, review, commit, label)
 
     cr = cr_dir_of(wt, review)
     if not os.path.isdir(cr):
@@ -149,25 +170,44 @@ def delta_problems(wt, base, units_dir, review, head):
     problems = []
     if not same_sha(review["commit"], head):
         problems.append(f"review.json reviewed {review['commit'][:12]}, HEAD is {head[:12]}: review the current commit")
-    pid = patch_id(wt, base, head)
-    if review["patch_id"] != pid:
-        problems.append(f"review.json patch_id {review['patch_id'][:12]} is not the diff's {pid[:12]}")
+    problems += patch_problems(wt, base, review, head, "review.json")
     prior = review["prior_commit"]
     if not prior:
         return problems + ["delta review.json has no prior_commit: a delta reviews the interdiff from a full review"]
     if not is_commit(wt, prior):
         return problems + [f"{kind} prior_commit {prior[:12]} is not a commit in the worktree"]
+    at = base  # the base prior_commit was reviewed on
     if not is_ancestor(wt, prior, head):
-        return problems + [f"{kind} prior_commit {prior[:12]} is not an ancestor of HEAD {head[:12]}: "
-                           "the interdiff it reviewed is not what HEAD adds"]
+        at = review.get("prior_base")
+        if kind == "delta" and at and same_sha(at, base):
+            return problems + [f"delta prior_base {at[:12]} is the unit's base: no rebase explains why prior_commit "
+                               f"{prior[:12]} is not an ancestor of HEAD"]
+        if kind != "delta" or not at or not is_commit(wt, at):
+            return problems + [f"{kind} prior_commit {prior[:12]} is not an ancestor of HEAD {head[:12]}: "
+                               "the interdiff it reviewed is not what HEAD adds"]
     archived, unreadable = [], []
-    for path in sorted(glob.glob(os.path.join(units_dir, "review-r*.json"))):
+    for path in unit_records.archives(units_dir, "review"):
         doc, why = read_review(path)
         if why:
             unreadable.append(why)
         elif same_sha(doc["commit"], prior):
             archived.append((os.path.basename(path), doc))
-    fulls = [(n, d) for n, d in archived if d["mode"] == "full"]
+    carried = [(n, d) for n, d in archived if d.get("carried_from")]
+    fulls = [(n, d) for n, d in archived if d["mode"] == "full" and not d.get("carried_from")]
+    if not fulls and carried:
+        # A polish after a clean rebase rests on the review carried to the rebased commit (ISS-6 U1): it holds
+        # when the carry still does, the change at prior_commit being the reviewed one line for line.
+        why = []
+        for name, doc in carried:
+            if not is_commit(wt, doc["carried_from"]) or not doc.get("carried_base"):
+                why = [f"{name}'s carried review commit {doc['carried_from'][:12]} is not in the repository"]
+            elif not patches.only_rebased(wt, doc["carried_base"], doc["carried_from"], at, prior):
+                why = [f"{name} carries a review to {prior[:12]}, but the change there is not the one reviewed"]
+            elif os.path.realpath(cr_dir_of(wt, doc)) != os.path.realpath(cr_dir_of(wt, review)):
+                why = [f"{kind} review.json cr_dir {review['cr_dir']!r} is not {name}'s {doc['cr_dir']!r}"]
+            else:
+                return problems
+        return problems + why
     if not fulls:
         if archived:
             return problems + [f"{archived[0][0]} reviews prior_commit {prior[:12]} as {an(archived[0][1]['mode'])}: "
@@ -176,7 +216,7 @@ def delta_problems(wt, base, units_dir, review, head):
                            + (f" ({unreadable[0]})" if unreadable else "")]
     why = []
     for name, doc in fulls:
-        why = full_problems(wt, base, doc, prior, name)
+        why = full_problems(wt, at, doc, prior, name)
         if not why and os.path.realpath(cr_dir_of(wt, doc)) != os.path.realpath(cr_dir_of(wt, review)):
             why = [f"{kind} review.json cr_dir {review['cr_dir']!r} is not {name}'s {doc['cr_dir']!r}"]
         if not why:
@@ -202,7 +242,7 @@ def main():
         raise c.Uncomputable(f"unit {a.unit} has no worktree on disk ({wt})")
     if not base:
         raise c.Uncomputable(f"unit {a.unit} has no base commit")
-    head = git(wt, "rev-parse", "HEAD").decode().strip()
+    head = c.git(wt, "rev-parse", "HEAD").strip()
 
     units_dir = os.path.join(a.task_dir, "units", a.unit)
     path = os.path.join(units_dir, "review.json")
@@ -213,18 +253,16 @@ def main():
         c.finish(why.split("; "), "")
 
     if review.get("carried_from"):
-        import patches
         problems = []
         if not same_sha(review["commit"], head):
             problems.append(f"review.json reviewed {review['commit'][:12]}, HEAD is {head[:12]}: review the current commit")
-        if review["patch_id"] != patch_id(wt, base, head):
-            problems.append("review.json patch_id is not the diff's")
+        problems += patch_problems(wt, base, review, head, "review.json")
         if not is_commit(wt, review["carried_from"]) or not review.get("carried_base"):
             problems.append(f"the carried review's commit {review['carried_from'][:12]} is not in the repository")
-        elif not patches.same_change(wt, review["carried_base"], review["carried_from"], base, head):
-            problems.append("the rebase changed the change: it is not the one reviewed; review it")
+        elif not patches.only_rebased(wt, review["carried_base"], review["carried_from"], base, head):
+            problems.append("the rebase changed the change: it is not the one reviewed; review what it changed")
         c.finish(problems, f"review of {review['carried_from'][:12]} carries over the rebase to {head[:12]}: "
-                           "the same change, line for line")
+                           "the same change on a new base")
     if review["mode"] == "acceptance":
         problems = acceptance_problems(wt, base, units_dir, review, head)
         c.finish(problems, f"acceptance re-check covers {head[:12]}, unchanged since its full review")
@@ -232,7 +270,8 @@ def main():
         problems = delta_problems(wt, base, units_dir, review, head)
         c.finish(problems, f"delta review covers {head[:12]} over full review of {(review['prior_commit'] or '')[:12]}")
     problems = full_problems(wt, base, review, head, "review.json")
-    c.finish(problems, f"review covers {head[:12]}, patch {patch_id(wt, base, head)[:12]}")
+    c.finish(problems, f"review covers {head[:12]}, patch {patch_hash(wt, base, head)[7:19]}"
+                       + ("" if review.get("patch_hash") else " (legacy review: bound by commit and base)"))
 
 
 if __name__ == "__main__":

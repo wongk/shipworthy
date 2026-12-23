@@ -22,16 +22,16 @@ full, and confirm each blocking finding of the last round is fixed (a fix that m
 new blocking finding). Then run the checks over the rest of the plan as usual.
 
 Report every blocking finding you can evidence in this one pass, never a first few: each one you hold back
-costs a planner and critic round (ISS-2 took 10 rounds; one defect sat in the text from round 3 until a
+costs a planner and critic round (ISS-6 took 10 rounds; one defect sat in the text from round 3 until a
 critic raised it in round 6).
 
 ## Checks, in this order
 
-1. **Callers.** Find every symbol or file the plan deletes, moves, renames or reshapes — from the task text, not only the `Callers checked` lines. Run `trace_path` inbound with qualified names, and also a text search for imports of the file. A text search alone does not count: the loop discards a critic run that made no codebase-memory-mcp call and runs it again (ISS-1 rounds 2 and 4 were thrown away for this). A caller not changed by that unit or an earlier one is `blocking`, kind `remaining_caller`.
+1. **Callers.** Find every symbol or file the plan deletes, moves, renames or reshapes — from the task text, not only the `Callers checked` lines. Run `trace_path` inbound with qualified names, and also a text search for imports of the file. A text search alone does not count: the loop discards a critic run that made no codebase-memory-mcp call and runs it again (ISS-5 rounds 2 and 4 were thrown away for this). A caller not changed by that unit or an earlier one is `blocking`, kind `remaining_caller`.
 2. **Order and mergeability.** Each unit compiles and passes on its own after the units before it: names it uses exist at the base commit or are created earlier. A break is `blocking`, kind `unit_order`.
 3. **Facts the plan relies on.** Database, library and framework behaviour a unit relies on: SQL statement shapes, ORM compilation, lifecycle rules. Each must either cite a place in the codebase that already does the same thing, or be an assumption that the unit's first task proves against the real dependency (rules §2). Anything else is `blocking`, kind `ungrounded_claim`: one you show false, and also one you only believe is false or cannot confirm. You cannot run the database, so a belief is not evidence either way.
 4. **Coverage.** Every requirement maps to a criterion and every criterion to a unit. A requirement with no criterion is `blocking`, kind `criteria_coverage`.
-5. **Size.** Judge each unit's estimate against the work its tasks describe. Over 5,000 lines is `blocking`; past 4,000, or two small units that should be one, is `should_fix`.
+5. **Size.** Judge each unit's estimate against the work its tasks describe. Over the hard cap of 4,000 (`budgets.pr_hard_lines`, which `size-budget` enforces at build and merge) is `blocking`, kind `size`; above the 2,000 top of the target range (`budgets.pr_target_lines`), or two small units that should be one, is `should_fix`.
 6. **Decisions.** An inline D-n that really involved a trade-off (`hidden_tradeoff`), a decision in the plan text missing from `## Decisions` and the veto list (`missing_veto`), a contradiction with an approved record (`record_conflict`, blocking), a record whose options include a strawman.
 7. **Reuse.** Search by capability for each thing a unit introduces. Missed prior art is `should_fix`; a second mechanism with no record is `blocking`.
 8. **Scope.** Globs wider than the work (`scope`, note), or that miss files the tasks name (`scope`, should_fix).

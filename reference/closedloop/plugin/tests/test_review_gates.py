@@ -31,6 +31,10 @@ if a[:2] == ["pr", "checks"]:
         sys.exit(1)
     print(os.environ.get("FAKE_GH_CHECKS", ""))
     sys.exit(int(os.environ.get("FAKE_GH_CHECKS_EXIT", "0")))
+if a[:1] == ["api"]:
+    kind = "RUNS" if "/check-runs" in a[1] else "STATUS"
+    print(os.environ.get(f"FAKE_GH_API_{kind}", '{"check_runs": []}' if kind == "RUNS" else '{"statuses": []}'))
+    sys.exit(0)
 sys.exit(4)
 """
 
@@ -45,6 +49,13 @@ def sh_patch_id(cwd, diff_cmd):
     out = subprocess.run(f"{diff_cmd} | git patch-id --stable", shell=True, cwd=cwd, capture_output=True,
                          text=True, env=GIT_ENV, check=True).stdout.split()
     return out[0]
+
+
+def sh_patch_hash(cwd, a, b):
+    """The verbatim patch hash the way a human would compute it: sha256 of the full-index binary diff."""
+    out = subprocess.run(f"git diff --no-color --no-ext-diff --no-renames --full-index --binary {a}...{b} | shasum -a 256",
+                         shell=True, cwd=cwd, capture_output=True, text=True, env=GIT_ENV, check=True).stdout.split()
+    return "sha256:" + out[0]
 
 
 def write(path, doc):
@@ -81,6 +92,7 @@ class Fixture(unittest.TestCase):
         cls.head = commit_file(wt, "b.txt", "new\n", "add b")
         git(wt, "push", "-q", "origin", "feature")
         cls.patch = sh_patch_id(wt, f"git diff {cls.base}...HEAD")
+        cls.hash = sh_patch_hash(wt, cls.base, cls.head)
         subprocess.run(["git", "clone", "-q", origin, merger], check=True, env=GIT_ENV, capture_output=True)
         git(merger, "checkout", "-q", "main")
         commit_file(merger, "c.txt", "unrelated\n", "someone else's change on main")
@@ -122,6 +134,18 @@ class Fixture(unittest.TestCase):
     def unit_file(self, name, doc):
         write(os.path.join(self.units, name), doc)
 
+    def waive(self, gate, review_commit=None):
+        """Record the human's waiver `gate` for U1, as transition.py waive does (a rebuttal waiver is bound to the
+        review of HEAD unless review_commit names another)."""
+        path = os.path.join(self.task, "state.json")
+        with open(path) as fh:
+            st = json.load(fh)
+        w = {"gate": gate, "unit": "U1", "by": "human", "reason": "r", "at": "2026-12-18T00:00:00Z"}
+        if gate.startswith("rebuttal:"):
+            w["review_commit"] = review_commit or self.head
+        st["waivers"].append(w)
+        write(path, st)
+
     def drop(self, name):
         os.remove(os.path.join(self.units, name))
 
@@ -139,7 +163,7 @@ class Fixture(unittest.TestCase):
 
     def review_doc(self, **over):
         doc = {"task_id": "T1", "unit_id": "U1", "round": 1, "commit": self.head, "base": self.base,
-               "patch_id": self.patch, "cr_dir": os.path.join(self.tmp.name, "cr-00001"), "verdict": "approve",
+               "patch_hash": self.hash, "cr_dir": os.path.join(self.tmp.name, "cr-00001"), "verdict": "approve",
                "mode": "full", "prior_commit": None,
                "criteria": [{"id": "AC-1", "claim": "met", "evidence": "ran the test"},
                             {"id": "AC-2", "claim": "not_applicable", "evidence": "no UI in this unit"}],
@@ -199,15 +223,18 @@ class AcceptanceReconcile(Fixture):
         self.assertGate("acceptance-reconcile", 1, "AC-1: claimed not_met")
 
     def test_not_met_leaves_review_only_when_a_blocking_finding_names_it(self):
-        # ISS-19 U1: the review flagged an unmet criterion, and the gate kept the unit from the rework
-        # that would meet it. Leaving review, a medium+ finding naming the row routes it; toward merge, no.
+        # ISS-11 U1: the review flagged an unmet criterion, and the gate kept the unit from the rework
+        # that would meet it. Leaving review, a blocking finding naming the row routes it (Revision 5.1: an unmet
+        # criterion is a blocking finding, which triage cannot decline); toward merge, no.
         self.set_rows([("AC-1", "not_met", "e2e specs not run"), ("AC-2", "not_applicable", "src/a.ts:12")])
-        finding = {"id": "F-1", "severity": "high", "file": "src/a.ts", "line": 3,
+        finding = {"id": "F-1", "severity": "blocking", "file": "src/a.ts", "line": 3,
                    "text": "AC-1 is not met: the specs were never run", "source": "acceptance"}
         self.unit_file("review.json", self.review_doc(verdict="changes_requested", findings=[finding]))
         self.assertGate("acceptance-reconcile", 0)
-        self.unit_file("review.json", self.review_doc(verdict="changes_requested", findings=[dict(finding, severity="low")]))
-        self.assertGate("acceptance-reconcile", 1, "AC-1: claimed not_met")
+        for weaker in ("high", "low"):
+            self.unit_file("review.json", self.review_doc(verdict="changes_requested",
+                                                          findings=[dict(finding, severity=weaker)]))
+            self.assertGate("acceptance-reconcile", 1, "AC-1: claimed not_met, and no blocking finding names it")
         self.unit_file("review.json", self.review_doc(verdict="changes_requested", findings=[finding]))
         for status in ("triage", "polish"):
             self.set_state(status=status)
@@ -222,7 +249,7 @@ class AcceptanceReconcile(Fixture):
         self.unit_file("review.json", self.review_doc(assumptions=rulings, findings=list(findings), **over))
 
     def test_an_assumption_the_review_did_not_rule_on_fails(self):
-        # ISS-15 U2: the implementer recorded the delete race as a low assumption with false reasoning, the full
+        # ISS-12 U2: the implementer recorded the delete race as a low assumption with false reasoning, the full
         # review read it and approved, and a person found the race on the PR.
         self.assume([])
         self.assertGate("acceptance-reconcile", 1, "A-2: 0 rulings")
@@ -259,19 +286,97 @@ class AcceptanceReconcile(Fixture):
         self.unit_file("review.json", self.review_doc(criteria=[
             {"id": "AC-1", "claim": "not_met", "evidence": "x"},
             {"id": "AC-2", "claim": "not_applicable", "evidence": "y"}]))
-        self.assertGate("acceptance-reconcile", 1, "review.json claims not_met")
+        self.assertGate("acceptance-reconcile", 1, "AC-1: the reviewer finds it not met, and no blocking finding")
         self.unit_file("review.json", self.review_doc(
             criteria=[{"id": "AC-1", "claim": "not_met", "evidence": "x"},
                       {"id": "AC-2", "claim": "not_applicable", "evidence": "y"}],
-            findings=[{"id": "F-1", "severity": "high", "file": "src/a.ts", "line": 3,
+            findings=[{"id": "F-1", "severity": "blocking", "file": "src/a.ts", "line": 3,
                        "text": "AC-1 is not met: x is never returned", "source": "acceptance"}]))
         self.assertGate("acceptance-reconcile", 0)
+        self.set_rows([("AC-1", "met", "src/a.ts:1"), ("AC-2", "met", "src/a.ts:12")])
         self.unit_file("review.json", self.review_doc(criteria=[{"id": "AC-1", "claim": "met", "evidence": "x"}]))
         self.assertGate("acceptance-reconcile", 1, "AC-2: review.json has no row")
 
     def test_missing_verdict_fails(self):
         self.drop("verdict.json")
         self.assertGate("acceptance-reconcile", 1, "no verdict.json")
+
+    def verdict_rows(self, rows, commit=None):
+        self.unit_file("verdict.json", {
+            "task_id": "T1", "unit_id": "U1", "status": "done", "commit": commit or self.head, "summary": "s",
+            "criteria": rows, "deviations": [], "scope_widenings": [], "test_edits": [], "assumptions": [],
+            "questions": [], "disputes": [], "followups": []})
+
+    def test_an_unmet_criterion_is_stopped_before_merge(self):
+        # Revision 5.1 done-when: a seeded unmet criterion is stopped before merge. Leaving review it is a blocking
+        # finding (so it goes to rework, and triage cannot decline it); at merge, nothing unmet passes.
+        self.set_rows([("AC-1", "not_met", "e2e specs not run"), ("AC-2", "not_applicable", "src/a.ts:12")])
+        finding = {"id": "F-1", "severity": "blocking", "file": "src/a.ts", "line": 3,
+                   "text": "AC-1 is not met", "source": "acceptance"}
+        self.unit_file("review.json", self.review_doc(verdict="changes_requested", findings=[finding]))
+        self.assertGate("acceptance-reconcile", 0)
+        self.set_state(status="merge")
+        self.assertGate("acceptance-reconcile", 1, "AC-1: claimed not_met: every criterion must be met before merge")
+        self.set_rows([("AC-1", "met", "test 'returns x' passes"), ("AC-2", "not_applicable", "src/a.ts:12")])
+        self.unit_file("review.json", self.review_doc(criteria=[
+            {"id": "AC-1", "claim": "not_met", "evidence": "x is never returned"},
+            {"id": "AC-2", "claim": "not_applicable", "evidence": "no UI"}]))
+        self.assertGate("acceptance-reconcile", 1, "AC-1: the reviewer finds it not met: every criterion must be met")
+
+    def test_not_applicable_needs_a_reason(self):
+        self.verdict_rows([{"id": "AC-1", "claim": "met", "evidence": "test 'returns x' passes"},
+                           {"id": "AC-2", "claim": "not_applicable", "evidence": ""}])
+        self.assertGate("acceptance-reconcile", 1, "AC-2: not_applicable with no recorded reason")
+        self.verdict_rows([{"id": "AC-1", "claim": "met", "evidence": "test 'returns x' passes"},
+                           {"id": "AC-2", "claim": "not_applicable", "evidence": "", "reason": "src/a.ts"}])
+        self.assertGate("acceptance-reconcile", 1, "AC-2: not_applicable reason 'src/a.ts' is a bare file path")
+        self.verdict_rows([{"id": "AC-1", "claim": "met", "evidence": "test 'returns x' passes"},
+                           {"id": "AC-2", "claim": "not_applicable", "evidence": "",
+                            "reason": "this unit adds no UI; U2 renders it"}])
+        self.assertGate("acceptance-reconcile", 0)
+
+    def test_the_reviewer_confirms_or_rejects_not_applicable(self):
+        self.unit_file("review.json", self.review_doc(criteria=[{"id": "AC-1", "claim": "met", "evidence": "x"}]))
+        self.assertGate("acceptance-reconcile", 1, "AC-2: not_applicable, and the reviewer has not confirmed or rejected")
+        rejected = [{"id": "AC-1", "claim": "met", "evidence": "x"},
+                    {"id": "AC-2", "claim": "not_met", "evidence": "the settings page shows x and does not"}]
+        self.unit_file("review.json", self.review_doc(criteria=rejected))
+        self.assertGate("acceptance-reconcile", 1, "AC-2: the reviewer rejects the not_applicable claim, and no "
+                                                   "blocking finding names it")
+        finding = {"id": "F-1", "severity": "blocking", "file": "src/a.ts", "line": 3,
+                   "text": "AC-2 applies: the settings page shows x", "source": "acceptance"}
+        self.unit_file("review.json", self.review_doc(criteria=rejected, findings=[finding],
+                                                      verdict="changes_requested"))
+        self.assertGate("acceptance-reconcile", 0)
+
+    def test_any_other_reviewer_claim_rejects_not_applicable(self):
+        # The reviewer says AC-2 applies and is met: the implementer's not_applicable is still rejected, so the
+        # criterion is unmet and a finding that is not blocking does not let it through.
+        rejected = [{"id": "AC-1", "claim": "met", "evidence": "x"},
+                    {"id": "AC-2", "claim": "met", "evidence": "the settings page shows x"}]
+        low = {"id": "F-1", "severity": "low", "file": "src/a.ts", "line": 3, "text": "AC-2 does apply",
+               "source": "acceptance"}
+        self.unit_file("review.json", self.review_doc(criteria=rejected, findings=[low]))
+        self.assertGate("acceptance-reconcile", 1, "AC-2: the reviewer rejects the not_applicable claim (it claims "
+                                                   "met), and no blocking finding names it")
+        self.set_state(status="merge")
+        self.assertGate("acceptance-reconcile", 1, "every criterion must be met before merge")
+
+    def test_a_dropped_requirement_needs_the_humans_approval(self):
+        criteria = [{"id": "AC-1", "claim": "met", "evidence": "x"},
+                    {"id": "AC-2", "claim": "not_applicable", "evidence": "no UI", "drops_requirement": True}]
+        self.unit_file("review.json", self.review_doc(criteria=criteria))
+        self.assertGate("acceptance-reconcile", 1, "waive --gate drop-requirement:AC-2")
+        self.waive("drop-requirement:AC-2")
+        self.assertGate("acceptance-reconcile", 0)
+
+    def test_evidence_binds_to_head(self):
+        later = commit_file(self.wt, "c.txt", "hygiene test\n", "test engineer")
+        self.set_state(head=later)
+        self.unit_file("review.json", self.review_doc(commit=later))
+        self.assertGate("acceptance-reconcile", 0)  # the ledger is older, and the review of HEAD confirms it
+        self.unit_file("review.json", self.review_doc())
+        self.assertGate("acceptance-reconcile", 1, "AC-1: evidence was produced at")
 
     def test_missing_brief_is_uncomputable(self):
         self.drop("brief.json")
@@ -292,7 +397,7 @@ class ReviewCoverage(Fixture):
     def test_reviewed_commit_is_not_head(self):
         commit_file(self.wt, "c.txt", "later\n", "after review")
         out = self.assertGate("review-coverage", 1, "review the current commit")
-        self.assertIn("patch_id", out)
+        self.assertIn("patch_hash", out)
 
     def rebase_onto_moved_main(self, edit_b=None):
         """main gains an unrelated commit; feature is replayed onto it (optionally changing what it adds)."""
@@ -310,19 +415,65 @@ class ReviewCoverage(Fixture):
 
     def carried(self, new_base, head):
         doc = self.review_doc(commit=head, base=new_base,
-                              patch_id=sh_patch_id(self.wt, f"git diff {new_base}...HEAD"))
+                              patch_hash=sh_patch_hash(self.wt, new_base, head))
         doc.update(carried_from=self.head, carried_base=self.base)
         self.unit_file("review.json", doc)
 
     def test_a_review_carries_over_a_rebase_that_left_the_change_identical(self):
-        """ISS-3: a clean rebase cost a full re-review (~15 minutes, $13)."""
+        """ISS-8: a clean rebase cost a full re-review (~15 minutes, $13)."""
         new_base, head = self.rebase_onto_moved_main()
         self.assertGate("review-coverage", 1, "review the current commit")
         self.carried(new_base, head)
         self.assertGate("review-coverage", 0, "carries over the rebase")
 
+    def test_a_carry_holds_when_main_changed_a_file_the_unit_touches(self):
+        # What a new base breaks is for the build gates, CI and the merge queue; it cost a full review each time.
+        git(self.wt, "checkout", "-q", "main")
+        new_base = commit_file(self.wt, "a.txt", "zero\none\ntwo\nthree\n", "main edits a.txt")
+        git(self.wt, "checkout", "-q", "feature")
+        git(self.wt, "rebase", "-q", "main")
+        head = git(self.wt, "rev-parse", "HEAD")
+        self.set_state(base=new_base, head=head)
+        self.carried(new_base, head)
+        self.assertGate("review-coverage", 0, "carries over the rebase")
+
+    def test_a_carry_holds_when_main_already_has_part_of_the_change(self):
+        # ISS-26 U1: main had taken some of its lines, so the change shrank, and it got a full review of nothing.
+        git(self.wt, "checkout", "-q", "main")
+        new_base = commit_file(self.wt, "b.txt", "new\n", "main takes b.txt too")
+        git(self.wt, "checkout", "-q", "feature")
+        git(self.wt, "rebase", "-q", "main")
+        head = git(self.wt, "rev-parse", "HEAD")
+        sys.path.insert(0, os.path.dirname(GATES))
+        import patches
+        self.assertFalse(patches.same_change(self.wt, self.base, self.head, new_base, head))
+        self.set_state(base=new_base, head=head)
+        self.carried(new_base, head)
+        self.assertGate("review-coverage", 0, "carries over the rebase")
+
+    def test_a_delta_over_a_rebase_rests_on_the_review_of_the_old_base(self):
+        new_base, head = self.rebase_onto_moved_main(edit_b="new\nrepaired\n")
+        self.unit_file("review-r1.json", self.review_doc())
+        delta = dict(self.review_doc(round=2, commit=head, base=new_base, mode="delta", prior_commit=self.head,
+                                     patch_hash=sh_patch_hash(self.wt, new_base, head)), prior_base=self.base)
+        self.unit_file("review.json", delta)
+        self.assertGate("review-coverage", 0, f"over full review of {self.head[:12]}")
+        self.unit_file("review.json", {k: v for k, v in delta.items() if k != "prior_base"})
+        self.assertGate("review-coverage", 1, "is not an ancestor of HEAD")
+        self.unit_file("review.json", dict(delta, prior_base=new_base))
+        self.assertGate("review-coverage", 1, "no rebase explains")
+        # A base the prior was not reviewed on gives no patch, or another than the one its review recorded.
+        self.unit_file("review.json", dict(delta, prior_base=self.head))
+        self.assertGate("review-coverage", 3, "empty diff")
+
     def test_a_rebase_that_changed_the_change_is_reviewed_again(self):
         new_base, head = self.rebase_onto_moved_main(edit_b="new\nmore\n")
+        self.carried(new_base, head)
+        self.assertGate("review-coverage", 1, "the rebase changed the change")
+
+    def test_a_rebase_that_only_reindented_the_change_is_reviewed_again(self):
+        # Indentation is code in YAML and Python: a review of `new` does not cover `  new`.
+        new_base, head = self.rebase_onto_moved_main(edit_b="  new\n")
         self.carried(new_base, head)
         self.assertGate("review-coverage", 1, "the rebase changed the change")
 
@@ -370,7 +521,7 @@ class ReviewCoverage(Fixture):
         self.unit_file("review-r1.json", self.review_doc())
         polished = commit_file(self.wt, "b.txt", "new\npolished\n", "polish")
         doc = self.review_doc(round=2, commit=polished, mode="delta", prior_commit=self.head,
-                              patch_id=sh_patch_id(self.wt, f"git diff {self.base}...HEAD"))
+                              patch_hash=sh_patch_hash(self.wt, self.base, polished))
         doc.update(over)
         self.unit_file("review.json", doc)
         return polished
@@ -378,6 +529,22 @@ class ReviewCoverage(Fixture):
     def test_delta_resting_on_a_full_review_passes(self):
         self.polish()
         self.assertGate("review-coverage", 0, f"over full review of {self.head[:12]}")
+
+    def test_a_delta_after_a_carried_review_rests_on_the_carry(self):
+        # ISS-6 U1: a polish after a clean rebase got a delta over the carried review, and the gate refused it.
+        new_base, head = self.rebase_onto_moved_main()
+        self.carried(new_base, head)
+        os.rename(os.path.join(self.task, "units", "U1", "review.json"),
+                  os.path.join(self.task, "units", "U1", f"review-r1-{head[:12]}.json"))
+        polished = commit_file(self.wt, "b.txt", "new\npolished\n", "polish")
+        self.set_state(base=new_base, head=polished)
+        self.unit_file("review.json", self.review_doc(round=2, commit=polished, base=new_base, mode="delta",
+                                                      prior_commit=head,
+                                                      patch_hash=sh_patch_hash(self.wt, new_base, polished)))
+        self.assertGate("review-coverage", 0, f"over full review of {head[:12]}")
+        self.unit_file(f"review-r1-{head[:12]}.json", dict(self.review_doc(commit=head, base=new_base),
+                                                          carried_from=self.base, carried_base=self.base))
+        self.assertGate("review-coverage", 1, "but the change there is not the one reviewed")
 
     def test_delta_with_a_non_ancestor_prior_fails(self):
         side = git(self.wt, "commit-tree", f"{self.head}^{{tree}}", "-p", self.base, "-m", "side")
@@ -394,8 +561,8 @@ class ReviewCoverage(Fixture):
 
     def test_delta_prior_review_must_itself_cover_the_prior_commit(self):
         self.polish()
-        self.unit_file("review-r1.json", self.review_doc(patch_id="0" * 40))
-        self.assertGate("review-coverage", 1, "review-r1.json patch_id")
+        self.unit_file("review-r1.json", self.review_doc(patch_hash="sha256:" + "0" * 64))
+        self.assertGate("review-coverage", 1, "review-r1.json patch_hash")
         self.unit_file("review-r1.json", self.review_doc())
         os.remove(os.path.join(self.cr, "scope.json"))
         self.assertGate("review-coverage", 1, "no scope.json")
@@ -404,7 +571,7 @@ class ReviewCoverage(Fixture):
         self.polish()
         commit_file(self.wt, "c.txt", "after the delta\n", "later")
         out = self.assertGate("review-coverage", 1, "review the current commit")
-        self.assertIn("patch_id", out)
+        self.assertIn("patch_hash", out)
 
     def test_delta_without_prior_commit_fails(self):
         self.polish(prior_commit=None)
@@ -419,7 +586,7 @@ class ReviewCoverage(Fixture):
         self.unit_file("review.json", doc)
 
     def test_acceptance_recheck_of_an_unchanged_commit_passes(self):
-        # ISS-19 U1: the second full review ($5.46) re-reviewed a patch the rework had not changed.
+        # ISS-11 U1: the second full review ($5.46) re-reviewed a patch the rework had not changed.
         self.recheck()
         self.assertGate("review-coverage", 0, "unchanged since its full review")
 
@@ -429,7 +596,7 @@ class ReviewCoverage(Fixture):
         self.assertGate("review-coverage", 1, "review the current commit")
         head = git(self.wt, "rev-parse", "HEAD")
         self.recheck(commit=head, prior_commit=self.head,
-                     patch_id=sh_patch_id(self.wt, f"git diff {self.base}...HEAD"))
+                     patch_hash=sh_patch_hash(self.wt, self.base, head))
         self.assertGate("review-coverage", 1, "covers only an unchanged commit")
 
     def test_acceptance_recheck_rests_on_an_archived_full_review(self):
@@ -509,6 +676,81 @@ class TriageComplete(Fixture):
         self.assertGate("triage-complete", 3, "uncomputable")
 
 
+class TriageContested(Fixture):
+    """Revision 5.1: the implementer accepts or contests each finding (responses.json); triage rules only on the
+    contested ones, and never declines a blocking one."""
+
+    def setUp(self):
+        super().setUp()
+        findings = [{"id": "F-1", "severity": "blocking", "file": "src/a.ts", "line": 3, "text": "t", "source": "r"},
+                    {"id": "F-2", "severity": "medium", "file": "src/a.ts", "line": 9, "text": "t", "source": "r"},
+                    {"id": "F-3", "severity": "low", "file": "src/b.ts", "line": None, "text": "t", "source": "r"}]
+        self.unit_file("review.json", self.review_doc(findings=findings, verdict="changes_requested"))
+        self.respond({"F-1": "accept", "F-2": "contest", "F-3": "accept"})
+        self.rule([{"finding": "F-2", "disposition": "decline", "reason": "already guarded",
+                    "evidence": "src/a.ts:5 checks null first"}])
+
+    def respond(self, answers, **over):
+        items = [{"finding": f, "response": r, "reason": "" if r == "accept" else "it is guarded",
+                  "evidence": "" if r == "accept" else "src/a.ts:5 checks null first"} for f, r in answers.items()]
+        doc = {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head, "items": items}
+        doc.update(over)
+        self.unit_file("responses.json", doc)
+
+    def rule(self, items):
+        self.unit_file("triage.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                       "items": items})
+
+    def rebut(self, ruling):
+        self.unit_file("rebuttals.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                          "items": [{"finding": "F-1", "ruling": ruling, "reason": "r"}]})
+
+    def test_triage_rules_only_on_contested_findings(self):
+        # Revision 5.1 done-when: triage runs only on contested findings.
+        self.assertGate("triage-complete", 0, "2 accepted, 1 contested")
+        self.rule([{"finding": "F-2", "disposition": "decline", "reason": "r", "evidence": "src/a.ts:5"},
+                   {"finding": "F-1", "disposition": "fix", "reason": "r", "evidence": "e"}])
+        self.assertGate("triage-complete", 1, "F-1: triage ruled on a finding the implementer did not contest")
+        self.rule([])
+        self.assertGate("triage-complete", 1, "F-2: contested, and 0 triage rulings")
+        self.respond({"F-1": "accept", "F-2": "accept", "F-3": "accept"})
+        self.assertGate("triage-complete", 0, "3 accepted, 0 contested")
+
+    def test_every_finding_is_answered_once_and_a_contest_is_argued(self):
+        self.respond({"F-1": "accept", "F-2": "contest"})
+        self.assertGate("triage-complete", 1, "F-3 (low): 0 responses")
+        self.respond({"F-1": "accept", "F-2": "contest", "F-3": "accept"})
+        doc = json.load(open(os.path.join(self.units, "responses.json")))
+        doc["items"][1]["evidence"] = " "
+        self.unit_file("responses.json", doc)
+        self.assertGate("triage-complete", 1, "F-2: contested without a reason and evidence")
+        self.respond({"F-1": "accept", "F-2": "contest", "F-3": "accept"}, review_commit=self.base)
+        self.assertGate("triage-complete", 1, "the implementer answers the current review")
+
+    def test_a_blocking_finding_is_never_declined(self):
+        self.respond({"F-1": "contest", "F-2": "accept", "F-3": "accept"})
+        self.rule([{"finding": "F-1", "disposition": "decline", "reason": "not worth it", "evidence": "src/a.ts:3"}])
+        self.assertGate("triage-complete", 1, "F-1: a blocking finding is never declined")
+
+    def test_a_blocking_push_back_goes_to_the_reviewer_once_then_the_human(self):
+        self.respond({"F-1": "contest", "F-2": "accept", "F-3": "accept"})
+        self.rule([{"finding": "F-1", "disposition": "push_back", "reason": "the caller validates first",
+                    "evidence": "src/api.ts:40 rejects null"}])
+        self.assertGate("triage-complete", 1, "F-1: push-back on a blocking finding goes back to the reviewer once")
+        self.rebut("withdrawn")
+        self.assertGate("triage-complete", 0, "1 push back")
+        self.rebut("upheld")
+        self.assertGate("triage-complete", 1, "F-1: the reviewer upholds the blocking finding")
+        self.waive("rebuttal:F-1")
+        self.assertGate("triage-complete", 0)
+
+    def test_push_back_needs_the_contract(self):
+        self.drop("responses.json")
+        self.rule([{"finding": f, "disposition": "push_back", "reason": "r", "evidence": "src/a.ts:3"}
+                   for f in ("F-1", "F-2", "F-3")])
+        self.assertGate("triage-complete", 1, "push_back is a ruling on a contest")
+
+
 class CiGreen(Fixture):
     def checks(self, *rows, code=0):
         return {"FAKE_GH_CHECKS": json.dumps([{"name": n, "state": s, "bucket": b} for n, s, b in rows]),
@@ -556,12 +798,156 @@ class CiGreen(Fixture):
         self.set_state(pr=None)
         self.assertGate("ci-green", 3, "has no pr", **self.checks(("ci", "SUCCESS", "pass")))
 
+    def merged(self, runs=(), up_to_date=False):
+        """The PR merged as mc: onto main that moved (the merger's extra commit), or onto the unit's own base."""
+        if up_to_date:
+            mc = git(self.wt, "commit-tree", f"{self.head}^{{tree}}", "-p", self.base, "-m", "squash (#7)")
+        else:
+            git(self.merger, "merge", "-q", "--squash", "origin/feature")
+            git(self.merger, "commit", "-q", "-m", "feature (#7)")
+            git(self.merger, "push", "-q", "origin", "main")
+            git(self.wt, "fetch", "-q", "origin", "main")
+            mc = git(self.merger, "rev-parse", "HEAD")
+        env = self.checks(("ci", "SUCCESS", "pass"))
+        env["FAKE_GH_VIEW"] = json.dumps({"headRefOid": self.head, "state": "MERGED", "mergeCommit": {"oid": mc}})
+        env["FAKE_GH_API_RUNS"] = json.dumps({"check_runs": [
+            {"name": n, "status": "completed", "conclusion": c} for n, c in runs]})
+        return mc, env
+
+    def test_ci_must_pass_on_the_merge_candidate(self):
+        # Revision 5.1 Merge exit: CI green on the merge candidate. A merge queue tests the merge group commit, which
+        # becomes the merge commit; its required checks must have passed there, not only on the PR head.
+        mc, env = self.merged(runs=[("ci", "failure")])
+        self.assertGate("ci-green", 1, f"ci on the merge candidate {mc[:12]}: completed/failure", **env)
+        env["FAKE_GH_API_RUNS"] = json.dumps({"check_runs": [
+            {"name": "ci", "status": "completed", "conclusion": c} for c in ("failure", "success")]})
+        self.assertGate("ci-green", 0, f"on the merge candidate {mc[:12]}", **env)
+
+    def test_no_ci_on_what_merged_fails_unless_the_head_was_the_merge_result(self):
+        _, env = self.merged()
+        self.assertGate("ci-green", 1, "CI never ran on what merged", **env)
+        _, env = self.merged(up_to_date=True)
+        self.assertGate("ci-green", 0, **env)
+
+
+class BaseDrift(Fixture):
+    """Revision 5.1 Merge exit: no change since review in what the patch depends on, or a re-review."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_state(status="merge")
+        self.unit_file("review.json", self.review_doc())
+        self.open = {"FAKE_GH_VIEW": json.dumps({"state": "OPEN", "mergeCommit": None})}
+
+    def main_moves(self, name, text):
+        commit_file(self.merger, name, text, f"main changes {name}")
+        git(self.merger, "push", "-q", "origin", "main")
+
+    def test_a_base_change_after_review_to_a_dependency_is_stopped_before_merge(self):
+        # Revision 5.1 done-when: a seeded base change after review is stopped before merge.
+        self.assertGate("base-drift", 0, **self.open)
+        self.main_moves("a.txt", "zero\none\ntwo\nthree\n")
+        out = self.assertGate("base-drift", 1, "changed 1 file(s) the unit depends on", **self.open)
+        self.assertIn("a.txt", out)
+        self.assertIn("rebase the unit onto its base and run its build gates", out)
+
+    def test_a_base_change_elsewhere_passes(self):
+        git(self.merger, "push", "-q", "origin", "main")  # the merger's unrelated c.txt
+        self.assertGate("base-drift", 0, "no dependency of the unit", **self.open)
+
+    def test_a_named_dependency_counts(self):
+        self.main_moves("schema.sql", "create table t;\n")
+        self.assertGate("base-drift", 0, **self.open)
+        self.unit_file("review.json", self.review_doc(depends_on=["schema.sql"]))
+        self.assertGate("base-drift", 1, "schema.sql", **self.open)
+
+    def test_after_the_merge_the_base_is_what_it_merged_onto(self):
+        # Once merged, main holds the unit's own change: the comparison is with the merge commit's first parent.
+        git(self.merger, "merge", "-q", "--squash", "origin/feature")
+        git(self.merger, "commit", "-q", "-m", "feature (#7)")
+        git(self.merger, "push", "-q", "origin", "main")
+        mc = git(self.merger, "rev-parse", "HEAD")
+        merged = {"FAKE_GH_VIEW": json.dumps({"state": "MERGED", "mergeCommit": {"oid": mc}})}
+        self.assertGate("base-drift", 0, "merged onto", **merged)
+
+
+class BlockingResolved(Fixture):
+    """Revision 5.1 Rework exit: the reviewer confirms each accepted blocking finding resolved; and no blocking
+    finding is open at merge."""
+
+    F1 = {"id": "F-1", "severity": "blocking", "file": "a.txt", "line": 2, "text": "two is wrong", "source": "r"}
+
+    def setUp(self):
+        super().setUp()
+        self.unit_file("review-r1.json", self.review_doc(findings=[self.F1], verdict="changes_requested"))
+        self.unit_file("triage-r1.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                          "items": [{"finding": "F-1", "disposition": "fix", "reason": "real",
+                                                     "evidence": "a.txt:2"}]})
+
+    def round2(self, resolutions=None, findings=()):
+        doc = self.review_doc(round=2, findings=list(findings))
+        if resolutions is not None:
+            doc["resolutions"] = resolutions
+        self.unit_file("review.json", doc)
+
+    def test_each_blocking_finding_sent_to_fix_is_confirmed_resolved(self):
+        self.round2()
+        self.assertGate("blocking-resolved", 1, "r1:F-1: blocking finding sent to fix in round 1, and 0 resolution")
+        self.round2([{"finding": "r1:F-1", "resolved": True, "evidence": "a.txt:2 now reads TWO"}])
+        self.assertGate("blocking-resolved", 0, "1 blocking finding(s) of the previous round confirmed resolved")
+        self.round2([{"finding": "r1:F-1", "resolved": True, "evidence": "a.txt"}])
+        self.assertGate("blocking-resolved", 1, "marked resolved without evidence")
+
+    def test_an_unresolved_one_is_raised_again(self):
+        self.round2([{"finding": "r1:F-1", "resolved": False, "evidence": "still lowercase"}])
+        self.assertGate("blocking-resolved", 1, "r1:F-1: not resolved, and no blocking finding")
+        again = dict(self.F1, id="F-1", text="r1:F-1 is still open: two is still wrong")
+        self.round2([{"finding": "r1:F-1", "resolved": False, "evidence": "still lowercase"}], findings=[again])
+        self.assertGate("blocking-resolved", 0)
+
+    def test_an_accepted_finding_counts_as_sent_to_fix(self):
+        self.unit_file("triage-r1.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                          "items": []})
+        self.round2()
+        self.assertGate("blocking-resolved", 0)
+        self.unit_file("responses-r1.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                             "items": [{"finding": "F-1", "response": "accept", "reason": "",
+                                                        "evidence": ""}]})
+        self.assertGate("blocking-resolved", 1, "r1:F-1")
+
+    def test_no_blocking_finding_is_open_at_merge(self):
+        self.drop("review-r1.json")
+        self.set_state(status="merge")
+        self.unit_file("review.json", self.review_doc(findings=[self.F1]))
+        self.assertGate("blocking-resolved", 1, "F-1: a blocking finding of the review of HEAD is still open")
+        self.unit_file("triage.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                       "items": [{"finding": "F-1", "disposition": "push_back", "reason": "r",
+                                                  "evidence": "a.txt:1"}]})
+        self.assertGate("blocking-resolved", 1, "still open (push_back)")
+        self.unit_file("rebuttals.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                          "items": [{"finding": "F-1", "ruling": "withdrawn", "reason": "r"}]})
+        self.assertGate("blocking-resolved", 0)
+
+    def test_the_humans_side_settles_only_the_review_it_was_asked_about(self):
+        # Finding ids restart every round: siding with round 1's F-1 does not settle round 2's F-1.
+        self.drop("review-r1.json")
+        self.set_state(status="merge")
+        self.unit_file("review.json", self.review_doc(findings=[self.F1]))
+        self.unit_file("triage.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                       "items": [{"finding": "F-1", "disposition": "push_back", "reason": "r",
+                                                  "evidence": "a.txt:1"}]})
+        self.unit_file("rebuttals.json", {"task_id": "T1", "unit_id": "U1", "round": 1, "review_commit": self.head,
+                                          "items": [{"finding": "F-1", "ruling": "upheld", "reason": "r"}]})
+        self.waive("rebuttal:F-1", review_commit=self.base)
+        self.assertGate("blocking-resolved", 1, "F-1: a blocking finding of the review of HEAD is still open")
+        self.waive("rebuttal:F-1")
+        self.assertGate("blocking-resolved", 0)
+
 
 class MergeVerify(Fixture):
     def setUp(self):
         super().setUp()
-        self.set_state(status="merged", reviewed_patch=self.patch)
-        self.unit_file("review.json", self.review_doc())
+        self.set_state(status="merged", reviewed_patch=self.hash)
         self.unit_file("review.json", self.review_doc())
 
     def merge(self, kind="squash", extra=None):
@@ -588,6 +974,40 @@ class MergeVerify(Fixture):
         mc = self.merge("merge")
         self.assertGate("merge-verify", 0, "is the reviewed one", **self.view(mc))
 
+    def test_main_moved_under_the_merge_but_the_edit_is_the_reviewed_one(self):
+        # A merge queue lands the PR on a main that moved: the context around the edit changed, so the verbatim
+        # hash differs, but the merged diff makes exactly the reviewed edit.
+        commit_file(self.merger, "a.txt", "one\ntwo\nthree\nfour\n", "main moved under the queue")
+        mc = self.merge("squash")
+        self.assertGate("merge-verify", 0, "main moved under the merge", **self.view(mc))
+
+    def test_a_whitespace_change_merged_is_not_the_reviewed_patch(self):
+        # The old patch-id comparison ignored whitespace; the verbatim hash does not.
+        mc = self.merge("squash", extra=("b.txt", "new \n"))
+        out = self.assertGate("merge-verify", 1, "is not the reviewed patch", **self.view(mc))
+        self.assertIn("b.txt: merged diff differs from the reviewed diff", out)
+
+    def test_a_legacy_patch_id_is_compared_only_with_a_patch_id(self):
+        # A unit that left review before Revision 5.1 recorded a patch id: never compared with a hash.
+        self.set_state(status="merged", reviewed_patch=self.patch)
+        mc = self.merge("squash")
+        self.assertGate("merge-verify", 0, f"patch {self.patch[:12]} is the reviewed one", **self.view(mc))
+        self.set_state(status="merged", reviewed_patch="0" * 40)
+        self.assertGate("merge-verify", 1, "is not the reviewed patch", **self.view(mc))
+
+    def test_an_edit_main_made_first_is_not_a_difference(self):
+        # ISS-10 U2: another PR landed one of the unit's edits first, so the squash lacked it.
+        commit_file(self.merger, "a.txt", "one\nTWO\nthree\n", "main makes the same edit first")
+        mc = self.merge("squash")
+        self.assertGate("merge-verify", 0, "less what was already on main", **self.view(mc))
+        self.set_state(status="merged", reviewed_patch=self.patch)  # a legacy patch id, as U2's was
+        self.assertGate("merge-verify", 0, "less what was already on main", **self.view(mc))
+
+    def test_a_reviewed_edit_the_merge_dropped_and_main_never_made_fails(self):
+        mc = self.merge("squash", extra=("a.txt", "one\ntwo\nthree\n"))
+        self.assertIn("a.txt: reviewed, not merged",
+                      self.assertGate("merge-verify", 1, "is not the reviewed patch", **self.view(mc)))
+
     def test_merged_patch_differs_from_reviewed(self):
         mc = self.merge("squash", extra=("b.txt", "new\nsneaked in\n"))
         out = self.assertGate("merge-verify", 1, "is not the reviewed patch", **self.view(mc))
@@ -612,7 +1032,7 @@ class MergeVerify(Fixture):
 
     def test_recorded_merge_commit_must_match(self):
         mc = self.merge("squash")
-        self.set_state(status="merged", reviewed_patch=self.patch, merge_commit=self.base)
+        self.set_state(status="merged", reviewed_patch=self.hash, merge_commit=self.base)
         self.assertGate("merge-verify", 1, "is not the PR's merge commit", **self.view(mc))
 
     def test_no_reviewed_patch_is_uncomputable(self):
@@ -685,6 +1105,12 @@ class TransitionChanges(unittest.TestCase):
         write(os.path.join(self.task, "units", "U1", "review.json"), {"patch_id": "f00d" * 10})
         self.walk("build", "hygiene", "review", "triage")
         self.assertEqual(self.unit()["reviewed_patch"], "f00d" * 10)
+
+    def test_leaving_review_records_the_verbatim_hash_over_a_legacy_id(self):
+        h = "sha256:" + "ab" * 32
+        write(os.path.join(self.task, "units", "U1", "review.json"), {"patch_hash": h, "patch_id": "f00d" * 10})
+        self.walk("build", "hygiene", "review", "triage")
+        self.assertEqual(self.unit()["reviewed_patch"], h)
 
     def test_leaving_review_without_review_json_is_refused(self):
         self.walk("build", "hygiene", "review")

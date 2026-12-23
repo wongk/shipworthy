@@ -9,10 +9,10 @@
 
 Why this exists. Campaign's contract says a phase failed when its JSON is "absent,
 unparsable, or missing a required key". Across 24 real chunks that third clause never fired
-once: prd-4/A4's review.json drifted its keys, the 6f gate could not be computed, and no
+once: prd-5/A4's review.json drifted its keys, the 6f gate could not be computed, and no
 rereview.json was ever written. Nothing noticed. A rule that lives only in prose is not a gate.
 
-Shape matters as much as presence. prd-4/B1 carried every required key and still broke the
+Shape matters as much as presence. prd-5/B1 carried every required key and still broke the
 gate, because it wrote prod_files_changed as absolute worktree paths while blocking_high[].file
 is repo-relative -- so the gate's intersection term was guaranteed empty.
 
@@ -98,7 +98,7 @@ def bad_path(p):
         return "absolute path (must be repo-relative)"
     if p.startswith("./") or ".." in p.split("/"):
         return "not normalized (./ or ..)"
-    if "\\\\" in p:
+    if "\\" in p:
         return "backslash separator (use POSIX /)"
     return None
 
@@ -202,7 +202,7 @@ def coverage(cr_dir):
 
     Above its unified threshold the review splits the diff into partitions and caps how many
     bug hunters it spawns. A partition past the cap gets no agent and the run still finishes,
-    so the files nobody hunted read as reviewed. ISS-20 C3 and C6 shipped that way.
+    so the files nobody hunted read as reviewed. ISS-27 C3 and C6 shipped that way.
     """
     import os
     path = os.path.join(cr_dir, "partitions.json")

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Close gate (Revision 5.1 chunk 4): every numbered requirement of a standalone task is met with evidence, out of
+scope as the trace said, or dropped with the operator's approval.
+
+requirements/critic/reconcile.json, filled by the requirements critic (plan-run.py req-critic --phase reconcile),
+holds one row per R-n of expected.json. A `met` row names merged units and criteria their verdict marks met, each
+with a proof that is not a bare path. An `out_of_scope` row matches the trace's. A `dropped` row needs the waiver
+`drop-requirement:R-n` (the orchestrator records the operator's yes). A PRD set passes: its requirements reconcile
+when the whole PRD closes (prd-close.py). So does a task that left requirements before the critique ran (its history shows no
+requirements-critique gate there): it has no numbered requirements to reconcile.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common as c  # noqa: E402
+import reconcile  # noqa: E402
+from schemas import validate  # noqa: E402
+
+
+def read(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def main():
+    a = c.args()
+    st = c.state(a.task_dir)
+    cfg = c.params().get("requirements_critique") or {}
+    if any(str(s).upper().startswith("PRD-") for s in st.get("source") or []):
+        c.finish([], "requirements-reconcile ok: a PRD set reconciles when the PRD closes (prd-close.py)")
+    if st.get("track") not in (cfg.get("tracks") or []):
+        c.finish([], f"requirements-reconcile ok: track {st['track']}: no requirements critique")
+    d = os.path.join(a.task_dir, "requirements", "critic")
+    exp = read(os.path.join(d, "expected.json"))
+    if exp is None:
+        critiqued = any(h.get("from") == "requirements" and "requirements-critique" in (h.get("gates") or {})
+                        for h in st.get("history") or [])
+        if not critiqued:
+            c.finish([], "requirements-reconcile ok: the task left requirements before the critique ran")
+        c.finish(["requirements/critic/expected.json is missing, and the critique ran at requirements"], "")
+    doc = read(os.path.join(d, "reconcile.json"))
+    if doc is None:
+        c.finish(["no requirements/critic/reconcile.json: run plan-run.py req-critic --phase reconcile"], "")
+    errors, _ = validate("req_reconcile", doc)
+    if errors:
+        c.finish([f"reconcile.json: {e}" for e in errors[:5]], "")
+    trace = {r["requirement"]: r for r in (read(os.path.join(d, "findings.json")) or {}).get("trace") or []}
+    ids = [r["id"] for r in exp["requirements"]]
+    problems = reconcile.row_problems(
+        ids, doc["rows"], trace, {w["gate"] for w in st.get("waivers") or []},
+        lambda rid: f"transition.py waive --gate {reconcile.DROP_REQUIREMENT}{rid} --by <who> --reason R",
+        reconcile.unit_citation(a.task_dir, st))
+    c.finish(problems, f"requirements-reconcile ok: {len(ids)} requirement(s): {reconcile.counts(doc['rows'])}")
+
+
+if __name__ == "__main__":
+    c.run(main)

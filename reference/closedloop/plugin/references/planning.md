@@ -35,10 +35,11 @@ In priority order:
 2. **Foundation once, first.** Schema, migrations, shared types and API contracts land in the earliest unit that needs them, and in exactly one unit.
 3. **Independently mergeable.** Each name a unit touches either exists at the base commit or is created by the same unit or an earlier one. `main` stays green after every unit.
 4. **Criteria stay whole.** All of an acceptance criterion's work lands in one unit.
-5. **Reviewable size.** Target 1,000–2,000 lines of churn (insertions plus deletions, tests included, files deleted outright excluded). Soft limit 4,000; a unit never crosses 5,000. Estimate each unit from the work it describes, not from the number of tasks. Two small units where one depends only on the other are one unit.
+5. **Reviewable size.** Target 1,000 to 2,000 lines of churn (insertions plus deletions, tests included; files deleted outright and generated code excluded). A unit never crosses the hard cap of 4,000 (`budgets.pr_hard_lines`). Estimate each unit from the work it describes, not from the number of tasks. Two small units where one depends only on the other are one unit.
 6. **One file's rewrite belongs to one unit.**
+7. **Tests first where they pay.** A unit's `Tests first` line names what the test engineer writes before the implementer builds: the reproduction of the bug a Fix unit fixes, contract tests at an integration point the unit adds or changes, the authorization rules it adds, and business logic you judge complex (branching rules, money or date arithmetic, a state machine). `none` when the unit has none of these.
 
-Critic: check each rule; rules 1, 3 and 5 (over 5,000) are blocking when broken.
+Critic: check each rule; rules 1, 3 and 5 (over 4,000) are blocking when broken; a bug fix or an authorization rule with no `Tests first` entry is should-fix.
 
 ## 4. One mechanism per job
 
@@ -64,7 +65,7 @@ Two units overlap when their scopes, or the symbols in their `Callers checked`, 
 
 - Two overlapping units of the plan are ordered by `Depends on` (either way), or both listed as stacked in `## Overlaps`. Otherwise they cannot run in parallel, and the gate fails.
 - A unit that overlaps an open PR or an unfinished unit of another task is recorded in `## Overlaps` with the reason it is safe, or ordered after it.
-- `## Overlaps` is optional; one line per pair: `- U2 ~ U3: stacked — <reason>`, `- U1 ~ PR #3: <reason>`, `- U1 ~ task <task id>: <reason>`.
+- `## Overlaps` is optional; one line per pair: `- U2 ~ U3: stacked — <reason>`, `- U1 ~ PR #10: <reason>`, `- U1 ~ task <task id>: <reason>`.
 - Two tasks delivering the same source issue are duplicate work, never built twice: the operator decides which owns it.
 
 ## 6. The outline
@@ -77,4 +78,4 @@ An assumption is a claim the plan rests on that the planner could not check: how
 
 - One line each in `## Assumptions`: `- **A-n** (material|low): <falsifiable claim> — <the task that proves it, or why it cannot be checked>`. `material` when, if false, stored data, users or a later unit would be affected.
 - Every material assumption is in the outline's `**Assumptions for veto:**`, and only those (`validate-plan`).
-- Critic: rule on each, `holds`, `false` or `unproven`, with evidence. `false` is a blocking `false_assumption` finding; a material `unproven` needs a finding or a task that proves it (`critic-clear`). ISS-15's plan recorded three material assumptions and nothing read them; one of its units shipped a race behind an assumption nobody checked.
+- Critic: rule on each, `holds`, `false` or `unproven`, with evidence. `false` is a blocking `false_assumption` finding; a material `unproven` needs a finding or a task that proves it (`critic-clear`). ISS-12's plan recorded three material assumptions and nothing read them; one of its units shipped a race behind an assumption nobody checked.

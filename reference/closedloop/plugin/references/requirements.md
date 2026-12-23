@@ -1,7 +1,7 @@
 # Requirements rules — used by the requirements analyst
 
 An issue is **ready** when the planner can plan it and an implementer can build it without asking
-anyone what the user should get. In gen-1, PRD-1's nine issues reached delivery with 26 such questions
+anyone what the user should get. In gen-1, PRD-4's nine issues reached delivery with 26 such questions
 still open; each one was asked mid-build, some after a pull request was up. Your job is to find those
 questions before planning starts, settle the ones the sources settle, and ask the rest once.
 
@@ -43,7 +43,7 @@ source), `na` (does not apply; say why in the gap list or Context), or `gap` (st
 - **Order.** An issue that needs another's change lists it under `Blocked by`, and in `blocked_by`. No cycles.
   Work outside the set that must land first is a blocker too, by its slug (an ISS-n, or a PRD-n when its issues
   do not exist yet), never only an assumption: publishing links it, so the dependency shows in ClosedLoop
-  (PRD-3: ISS-16 needed PRD-2 and nothing linked them).
+  (PRD-2: ISS-24 needed PRD-3 and nothing linked them).
 - **Consistency.** Issues do not contradict the PRD or each other. Where they do, the later human
   ruling wins if one is written down (an issue citing a ruling by name and date); otherwise it is a question.
 
@@ -77,13 +77,20 @@ on about 14 of them.
 | Assumption | The sources do not state it, but the PRD's intent, sibling surfaces or how the product already behaves point to a reasonable answer | Into the issue text, and the issue's `## Assumptions` as A-n, listed for veto |
 | Question | Only the cases below | `questions[]` and the issue's `## Open questions` |
 
-Ask only when:
+Ask only under a blocking row of the escalation policy (`references/escalation.md`), and name that row in
+the question's `trigger`:
 
-- it risks data loss, has a privacy impact, changes a public contract (API, MCP, URL), contradicts an
-  approved record, or two sources of truth conflict;
-- the PRD itself lists it as open; or
-- the context points two ways, each would give users something materially different, and a wrong guess
-  would be costly to undo once built (stored data, migrations, other teams' contracts).
+- `harm`: it risks data loss, has a privacy or security impact, or scale beyond the production profile;
+- `money`: it decides what a customer is charged, refunded or entitled to;
+- `business_semantics`: the PRD itself lists it as open, or the context points two ways, each would give
+  users something materially different, and a wrong guess would be costly to undo once built (stored data,
+  migrations, other teams' contracts); or
+- `contract`: it changes a public contract (API, MCP, URL), contradicts the approved architecture or an
+  approved record, or two sources of truth conflict.
+
+`spec-valid` fails an unanswered question whose `trigger` names no row, or a row that is decided rather than
+asked (`cheap_detail`, `other`). A Revision 4 name (`requirement_gap`, `conflict`, `data_loss`, ...) is read
+as its row.
 
 Everything else is an assumption: behaviour by platform or flag, what an unmarked field does, wording,
 where a control sits, empty and error states. Decide it the way the PRD's intent and the product's
@@ -119,7 +126,7 @@ item against the code of every surface the issue touches, using codebase-memory-
 issue names. A set is reviewed in one session (`focus: all`), issue by issue, then the set checks (§2).
 
 The orchestrator can instead give each issue its own review (`focus: <key>`, siblings as read-only
-context) and run one set pass (`focus: set`) over the merged result. On PRD-1 that surfaced 4 more
+context) and run one set pass (`focus: set`) over the merged result. On PRD-4 that surfaced 4 more
 answer-key items and one more late gap, for four times the cost and an outline three times as long, so
 it is not the default. The comparison rests on one PRD and is to be rerun on a larger sample
 (`evals/step-3-requirements.md`, Open).

@@ -112,6 +112,37 @@ class PrePush(unittest.TestCase):
             self.set_unit(**{gate: None})
             self.assertBlocked("git push", contains=f"gate {gate} has no recorded result")
 
+    def test_a_gate_enabled_after_the_unit_passed_its_steps_waits_for_the_next_commit(self):
+        # ISS-6 U1, U2: gates enabled while the units waited at merge blocked every push and PR write.
+        with open(self.config) as fh:
+            cfg = json.load(fh)
+        try:
+            with open(self.config, "w") as fh:
+                json.dump(dict(cfg, enabled_at={"c": "2026-12-10T00:00:00Z"}), fh)
+            self.set_unit(c=None)  # the others passed at HEAD on December 9
+            self.assertAllowed("git push")
+            self.set_unit(c=None, a={"at": "2026-12-11T00:00:00Z"}, b={"at": "2026-12-11T00:00:00Z"},
+                          shared={"at": "2026-12-11T00:00:00Z"})
+            self.assertBlocked("git push", contains="gate c has no recorded result")
+            self.set_unit(c=None, a={"commit": self.old}, b={"commit": self.old}, shared={"commit": self.old})
+            self.assertBlocked("git push", contains="gate c has no recorded result")
+        finally:
+            with open(self.config, "w") as fh:
+                json.dump(cfg, fh)
+
+    def test_a_shadow_gate_is_never_owed(self):
+        # cr-41347: transition.py logs a shadow gate and never records it, and clearance still asked for its result.
+        with open(self.config) as fh:
+            cfg = json.load(fh)
+        try:
+            with open(self.config, "w") as fh:
+                json.dump(dict(cfg, shadow=["c"]), fh)
+            self.set_unit(c=None)
+            self.assertAllowed("git push")
+        finally:
+            with open(self.config, "w") as fh:
+                json.dump(cfg, fh)
+
     def test_disabled_and_later_step_gates_are_not_required(self):
         self.set_unit()
         self.assertAllowed("git push")
@@ -130,7 +161,17 @@ class PrePush(unittest.TestCase):
                          ("git status && git push", wt),
                          ("git fetch\ngit push", wt),
                          ("git push", os.path.join(wt, "src")),
-                         ("cd src && git push 2>&1 | tail -1", wt)):
+                         ("cd src && git push 2>&1 | tail -1", wt),
+                         (f"bash -lc 'cd {wt} && git push'", self.elsewhere),
+                         (f"sh -ec 'git -C {wt} push'", self.elsewhere),
+                         ("env -i git push", wt),
+                         ("sudo -u me git push", wt),
+                         (f"env -C {wt} git push", self.elsewhere),
+                         ("for b in x; do git push; done", wt),
+                         ("if true; then git push; fi", wt),
+                         ("{ git push; }", wt),
+                         ("! git push", wt),
+                         ("time -p git push", wt)):
             self.assertBlocked(cmd, cwd=cwd, contains="T1/U1 is at review")
 
     def test_gh_stack_commands_that_push_are_caught(self):

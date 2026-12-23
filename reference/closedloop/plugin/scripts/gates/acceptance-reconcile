@@ -1,12 +1,31 @@
 #!/usr/bin/env python3
-"""Review gate: the acceptance ledger reconciles with the brief and with the review, and every assumption is ruled on.
+"""Review and merge gate: the acceptance ledger reconciles with the brief and with the review, its evidence is of HEAD,
+and every assumption is ruled on.
 
-Passes when verdict.json has exactly one row per brief.json criterion and none extra; every row is
-`met` or `not_applicable` with evidence that names a test, a file:line, or an observed output; and
-review.json agrees with every row: its claim for the criterion is the same, or one of its findings
-names the criterion id (in the finding's id or text) and so is a finding against the row.
+Passes when verdict.json has exactly one row per brief.json criterion and none extra (a duplicate is refused);
+every row is `met` or `not_applicable`; a `met` row's evidence names a test, a file:line, or an observed output,
+never a bare file path; a `not_applicable` row records its reason (`reason`, or for a row written before
+Revision 5.1, its evidence), never empty or a bare path; and review.json agrees with every row: its claim for
+the criterion is the same, or one of its findings names the criterion id (in the finding's id or text).
 
 A criterion's id is the text before the first colon of its brief line ("AC-n: <verbatim text>").
+
+Evidence of HEAD. The ledger's evidence must have been produced at the unit's HEAD: verdict.json `commit` is the
+worktree HEAD, or review.json reviewed HEAD and its row for the criterion makes the same claim (the reviewer
+re-judged it there).
+
+Not applicable. A `not_applicable` claim is the implementer's, and the reviewer confirms it (its row is
+`not_applicable` too) or rejects it (any other claim, which makes the criterion unmet). A confirmed row the
+reviewer marks `drops_requirement` removes behavior an approved criterion promised: it is a dropped requirement
+and passes only with the human's recorded approval, the waiver `drop-requirement:<AC-n>` for the unit
+(asked in the digest; the orchestrator records their yes: `transition.py waive --gate drop-requirement:AC-n --unit U
+--by <who> --reason R`).
+
+Unmet criteria. A criterion is unmet when the implementer claims `not_met`, the reviewer claims `not_met`, or the
+reviewer rejects a `not_applicable` claim. Leaving review (the unit's status is `review`), an unmet criterion
+passes only when a finding of severity `blocking` names it: the reviewer raises every unmet criterion as a blocking
+finding, which triage cannot decline, so the unit goes to rework. Everywhere else (leaving polish, triage -> merge
+or polish, and merge itself) every criterion must be met or confirmed not applicable.
 
 Bare-path heuristic. Evidence is a bare file path, and fails, when after stripping whitespace it is
 one token (no other words), that token carries no line reference (`:12`, `#L12`), and the token,
@@ -14,31 +33,24 @@ with any surrounding backticks or quotes removed, is path-like: it contains `/` 
 extension. A quoted test name that is not itself path-like, a file:line, or any evidence with more
 than one word passes this check. Empty evidence fails.
 
-Leaving review (the unit's status is `review`), a row that is not met passes when the review agrees: a
-finding of severity medium or higher names the criterion. That finding sends the unit to rework through
-triage; the gate only refuses an unmet row nobody has flagged. Everywhere else (leaving polish, and
-triage -> merge or polish, which transition.py gates with this script) every row must be met.
-
 Assumptions. Each `assumptions` row of verdict.json needs exactly one ruling in review.json's `assumptions`: `holds`,
 with evidence that is not empty or a bare path; `false`, with a finding of severity medium or higher that names its
 id; or `unproven`, with a finding that names it (in a delta or acceptance review, evidence is enough: the full
-review's finding was triaged). ISS-15 U2 recorded a false assumption about a concurrent writer, the review read it,
+review's finding was triaged). ISS-12 U2 recorded a false assumption about a concurrent writer, the review read it,
 and nothing made it say so.
 
-Missing brief.json is uncomputable (the brief defines the criteria); missing verdict.json or
-review.json fails; a file that does not match its schema is uncomputable.
+Missing brief.json is uncomputable (the brief defines the criteria), and so is a unit with no worktree (HEAD
+is unknown); missing verdict.json or review.json fails; a file that does not match its schema is uncomputable.
 """
-import json
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
-from schemas import validate  # noqa: E402
+from support import same_sha  # noqa: E402
 
 CRITERION_ID = re.compile(r"^\s*([^:\s]+)\s*:")
-OK_CLAIMS = ("met", "not_applicable")
 BLOCKING = ("medium", "high", "critical", "blocking")
 
 
@@ -49,18 +61,6 @@ def unit_of(st, uid):
         if u["id"] == uid:
             return u
     raise c.Uncomputable(f"no unit {uid!r} in state.json")
-
-
-def load(task_dir, uid, name, kind):
-    path = os.path.join(task_dir, "units", uid, name)
-    if not os.path.exists(path):
-        return None
-    with open(path) as fh:
-        doc = json.load(fh)
-    errors, _ = validate(kind, doc)
-    if errors:
-        raise c.Uncomputable(f"{name} invalid: " + "; ".join(errors[:3]))
-    return doc
 
 
 bare_path, names = c.bare_path, c.names
@@ -88,11 +88,19 @@ def assumption_problems(verdict, review):
     return problems
 
 
+def head_of(unit):
+    wt = unit.get("worktree")
+    if not wt or not os.path.isdir(wt):
+        raise c.Uncomputable(f"unit {unit['id']} has no worktree on disk ({wt}): HEAD is unknown")
+    return c.git(wt, "rev-parse", "HEAD").strip()
+
+
 def main():
     a = c.args()
     st = c.state(a.task_dir)
-    leaving_review = unit_of(st, a.unit)["status"] == "review"
-    brief = load(a.task_dir, a.unit, "brief.json", "brief")
+    unit = unit_of(st, a.unit)
+    leaving_review = unit["status"] == "review"
+    brief = c.unit_doc(a.task_dir, a.unit, "brief", missing_ok=True)
     if brief is None:
         raise c.Uncomputable("no brief.json: the unit has no acceptance criteria to reconcile")
     ids = []
@@ -103,8 +111,8 @@ def main():
         ids.append(m.group(1))
     if len(set(ids)) != len(ids):
         raise c.Uncomputable(f"brief.json repeats a criterion id: {ids}")
-    verdict = load(a.task_dir, a.unit, "verdict.json", "verdict")
-    review = load(a.task_dir, a.unit, "review.json", "review")
+    verdict = c.unit_doc(a.task_dir, a.unit, "verdict", missing_ok=True)
+    review = c.unit_doc(a.task_dir, a.unit, "review", missing_ok=True)
     problems = []
     if verdict is None:
         problems.append("no verdict.json: the implementer has not written the acceptance ledger")
@@ -112,6 +120,11 @@ def main():
         problems.append("no review.json: the reviewer has not checked the criteria")
     if problems:
         c.finish(problems, "")
+    head = head_of(unit)
+    ledger_at_head = same_sha(verdict["commit"], head)
+    review_at_head = same_sha(review["commit"], head)
+    drops = {w["gate"].split(":", 1)[1] for w in st.get("waivers") or []
+             if w.get("unit") == a.unit and str(w.get("gate", "")).startswith("drop-requirement:")}
 
     rows = {}
     for r in verdict["criteria"]:
@@ -119,38 +132,72 @@ def main():
     for rid in rows:
         if rid not in ids:
             problems.append(f"{rid}: verdict.json row matches no brief.json criterion")
-    review_rows = {r["id"]: r for r in review["criteria"]}
+    review_rows = {}
+    for r in review["criteria"]:
+        review_rows.setdefault(r["id"], r)
+    unmet = 0
     for cid in ids:
         got = rows.get(cid, [])
         if not got:
             problems.append(f"{cid}: no row in verdict.json")
             continue
         if len(got) > 1:
-            problems.append(f"{cid}: {len(got)} rows in verdict.json, expected one")
+            problems.append(f"{cid}: {len(got)} rows in verdict.json, expected exactly one")
             continue
-        row = got[0]
-        if row["claim"] not in OK_CLAIMS:
-            flagged = [f for f in review["findings"] if names(f, cid) and f.get("severity") in BLOCKING]
-            if leaving_review and flagged:
-                continue  # the review's finding routes it to rework
-            problems.append(f"{cid}: claimed {row['claim']}" + ("" if leaving_review else ": every criterion must be met before merge"))
+        row, rr = got[0], review_rows.get(cid)
+        claim = row["claim"]
         ev = row["evidence"].strip()
-        if not ev:
+        if claim == "not_applicable":
+            reason = (row.get("reason") or ev).strip()
+            if not reason:
+                problems.append(f"{cid}: not_applicable with no recorded reason")
+            elif bare_path(reason):
+                problems.append(f"{cid}: not_applicable reason {reason!r} is a bare file path; say why it does not apply")
+        elif not ev:
             problems.append(f"{cid}: no evidence")
         elif bare_path(ev):
             problems.append(f"{cid}: evidence {ev!r} is a bare file path; name a test, a file:line or an observed output")
-        rr = review_rows.get(cid)
-        if rr and rr["claim"] == row["claim"]:
+        why = None
+        if claim == "not_met":
+            why = "claimed not_met"
+        elif claim == "not_applicable" and rr and rr["claim"] != "not_applicable":
+            why = "the reviewer rejects the not_applicable claim" + (
+                "" if rr["claim"] == "not_met" else f" (it claims {rr['claim']})")
+        elif rr and rr["claim"] == "not_met":
+            why = "the reviewer finds it not met"
+        elif claim == "not_applicable":
+            if not rr:
+                problems.append(f"{cid}: not_applicable, and the reviewer has not confirmed or rejected the claim")
+                continue
+            if rr["claim"] == "not_applicable" and rr.get("drops_requirement") and cid not in drops:
+                problems.append(f"{cid}: not_applicable drops a requirement an approved criterion promised: it needs "
+                                f"the operator's approval, asked in the digest (on their yes: transition.py waive --gate "
+                                f"drop-requirement:{cid} --unit {a.unit} --by <who> --reason <what they approved>)")
+        if why:
+            unmet += 1
+            blocking = [f for f in review["findings"] if names(f, cid) and f.get("severity") == "blocking"]
+            if leaving_review and not blocking:
+                problems.append(f"{cid}: {why}, and no blocking finding names it: the reviewer raises every unmet "
+                                "criterion as a blocking finding")
+            elif not leaving_review:
+                problems.append(f"{cid}: {why}: every criterion must be met before merge")
+            continue
+        if not ledger_at_head and not (review_at_head and rr and rr["claim"] == claim):
+            problems.append(f"{cid}: evidence was produced at {verdict['commit'][:12]}, HEAD is {head[:12]}, and the "
+                            "review of HEAD does not confirm it: evidence binds to HEAD")
+            continue
+        if rr and rr["claim"] == claim:
             continue
         if any(names(f, cid) for f in review["findings"]):
             continue
         if rr:
-            problems.append(f"{cid}: review.json claims {rr['claim']}, verdict.json claims {row['claim']}, "
+            problems.append(f"{cid}: review.json claims {rr['claim']}, verdict.json claims {claim}, "
                             f"and no review finding names {cid}")
         else:
             problems.append(f"{cid}: review.json has no row for it and no finding names it")
     problems += assumption_problems(verdict, review)
-    c.finish(problems, f"acceptance reconciled: {len(ids)} criteria, {len(verdict.get('assumptions') or [])} assumption(s)")
+    c.finish(problems, f"acceptance reconciled: {len(ids)} criteria ({unmet} unmet, each a blocking finding), "
+                       f"{len(verdict.get('assumptions') or [])} assumption(s)")
 
 
 if __name__ == "__main__":

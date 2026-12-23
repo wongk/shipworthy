@@ -1,0 +1,12 @@
+{
+  "task_id": "<task id>",
+  "unit_id": "<unit id>",
+  "items": [
+    {
+      "gate": "<a gates.json contestable gate that failed>",
+      "commit": "<HEAD the gate failed at>",
+      "claim": "<why the gate misjudges this change, against its own purpose>",
+      "evidence": "<what shows it: file:line, the command and its output>"
+    }
+  ]
+}
