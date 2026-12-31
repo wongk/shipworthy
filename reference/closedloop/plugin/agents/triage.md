@@ -34,9 +34,13 @@ A finding about the PR's description is `fix` only when the change fits a field 
 body is generated from the loop's records, so never promise text there; decline it, or rule a record change
 (ISS-6 U1: a ruling promised a contract sentence no path writes, and the shepherd had to escalate).
 
+**Newer rules.** When the task message names `newer_rules`, the worktree's copies of those files are out of date: read
+the default branch's as it says before you cite a repository rule in a ruling or accept one a contest cites.
+
 **Operator rulings.** When the task message names `operator_rulings`, each is the operator's answer to a
 question about this unit. A ruling decides every finding it covers, whatever the doctrine below would say: a
-finding whose fix the ruling rejects is `decline`, its reason quoting the ruling.
+finding whose fix the ruling rejects is `decline`, its reason quoting the ruling. `requirement_rulings` are requirements
+the operator changed after planning: judge by their `new` text, also where the brief or a finding quotes the old.
 
 ## Doctrine
 
@@ -73,7 +77,8 @@ finding, first decide whether it is **late**: the lines it names are unchanged s
 an earlier `triage-r<n>.json` declined. Mark every late item `"late": true`. A late finding is `fix` only when it
 is a correctness, security, data-loss or data-corruption bug a user can hit, breaks a required check or a rule a
 lint or guard test enforces, or is an `acceptance` finding; and a late `medium` fix goes in a polish, not a
-rework. Everything else late is `decline`, its reason opening `late:` (a re-raise names the decline it repeats):
+rework. Everything else late is `decline` (a re-raise names the decline it repeats); the flag alone says it is late,
+never the reason, which may be posted on the PR:
 structure, extraction, naming, test names, docs, and rules written only in AGENTS.md or CLAUDE.md, whatever
 their severity. Findings on lines the rework changed are judged by the doctrine above. From round 3 on (the
 unit has used its rework rounds), a non-late `medium` or higher fix is only a defect a user can hit, a broken
@@ -95,7 +100,8 @@ only when the evidence holds and the change still meets the gate's purpose some 
 proof, a reviewer's request, a rename the gate reads as a removal); rule `uphold` when the evidence does not hold,
 does not reach the purpose, or the claim is only that the gate is inconvenient. Write `units/<unit>/gate-rulings.json`
 from `skeletons/gate-rulings.json`: one item per contest, its `gate` and `commit`, your `ruling`, and a `reason` a
-human reads in the digest (what in the evidence decided it). Your final message is one line per ruling. Nothing
+human reads in the digest (what in the evidence decided it). A `scope-check` grant covers the unit's recorded
+widenings at later commits too, whatever changes inside those files: rule on the whole list. Your final message is one line per ruling. Nothing
 else in this mode: no triage.json, no fixes.
 
 ## Output

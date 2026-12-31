@@ -2,6 +2,50 @@
 
 What changed in this implementation and why, newest first. Each entry names what prompted it: a missed pass bar, a failure on real work, or the operator's call. Build steps are the ones in the [README](README.md#status).
 
+## December 31, 2026
+
+- **A scope grant follows its files.** Triage may let a unit change more files than its plan listed, but the grant held for one commit, so any later commit needed another: 12 of 17 grants were repeats. It now holds until the unit widens to another file. On trial.
+
+## December 30, 2026
+
+- **Each session ends with its own list of what needs the operator.** Open questions lived only in chat, so sessions kept repeating them: in three days, five sessions wrote 597 messages, and 134 of them said nothing had changed. The list is now built from the records, each question is asked once, and a session stays silent when nothing changed. On trial.
+- **The track floor and the cost and turn limits are enforced.** The track floor passed on the replay and on 116 live checks. The limits were raised first, from the record of 85 units.
+- **An implementer is told its time limit.** 17 of 78 builds were killed at 75 minutes without warning, and one left its own test mutation in a production file. The brief now names when to wrap up, a killed session gets time to clean up, and the next one is told what was left. On trial.
+- **A built unit over the size cap goes back to the planner to be cut.** The gate said to split the unit, and nothing accepted the split.
+- **A protected-file approval names one file for one unit.** An approval recorded for a whole folder was accepted but covered nothing.
+- **A waiting session sleeps until a job ends.** It used to wake every 25 minutes only to say that nothing had changed.
+- **Published issues name each other by their real identifiers**, and an existing issue can join a set late.
+
+## December 29, 2026
+
+- **A ruling made after requirements is written into the ticket.** One unit was held to a speed limit the operator had already replaced. The change reaches later roles and the pull request without another round of critics and planning.
+- **Any requirements document gets the full process.** The architecture, critique and close checks looked for one document type and skipped the others.
+- **Ended jobs stay ended, and a correction to a verdict's text needs no commit.**
+
+## December 28, 2026
+
+- **The first trials were judged.** The [trials file](plugin/config/trials.json) has the numbers.
+  - The new review rules stay: repeat full reviews cost less than half as much, and fixes after a pull request opens did not rise.
+  - Opus at high effort did not pay for itself, so the implementer runs at medium effort, on trial.
+  - Base drift was removed.
+  - The requirements critic stays, and it now asks how a speed limit is judged.
+  - Revision 5.1 as a whole was closed without a verdict: one small task and too many changes at once.
+- **One test picker.** The plugin's own picker had found 53% of the failing tests in 98 past CI failures; the repository's found 80%. The plugin's is gone. On trial.
+- **The test proof runs last, one at a time.** Proofs ran after every push, 28 for 15 pull requests, and several at once timed each other's tests out. A pull request now gets one proof when nothing else is left on it, and it counts until a rebase drops its commit. On trial.
+- **Stacked pull requests survive their parent's merge.** A rebase after a squash merge was refused as an unexplained push.
+- **Roles are told which rule files changed on main.** Triage had declined a comment by citing a rule that main had replaced 90 minutes earlier. A decline later ruled a fix can now be corrected in one reply.
+
+## December 24 to 27, 2026
+
+- **Every pull request carries a test proof**, as the repository now requires. The system runs the repository's own command and never applies the label that skips it.
+- **A slow test does not fail a unit that never touched it.** Tests that pass alone, or with a longer time limit, are reported as flaky or slow. A test the unit itself changed is excused only for its time limit.
+- **A gate that visits the base commit holds the worktree alone.** Two roles had started on the wrong commit, and one unit's next commit landed on the base.
+- **A protected file the plan needs is put to the operator before the build**, not found afterward.
+- **The rewritten issue text is published to the ticket.** A reviewer had read a requirement that the requirements step had already narrowed.
+- **A waiver of the plan critic answers only the findings the operator was asked about.** One waiver had cleared every later version of a plan.
+- **Outdated evidence can be corrected and re-checked** without a new build.
+- **Files the plan or the test engineer added no longer count as the implementer's widenings.**
+
 ## December 23, 2026
 
 - **A requirements document closes on evidence.** Each issue closed on its own and nothing checked the whole. A document now closes only when every issue is finished and every numbered requirement is met by merged work or dropped by the operator. Every close states what it did not check: system verification, production health and production defects.

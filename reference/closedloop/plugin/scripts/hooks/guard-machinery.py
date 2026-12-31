@@ -151,6 +151,43 @@ def at(cwd, p, env=None):
     return os.path.join(cwd, expand(p, env or {}))
 
 
+def edited_in_place(prog, words):
+    """The files `sed` or `perl` edits in place, given the words after its name; [] without an in-place option. The
+    script is not a file: it is an option's value, or the first word that is no option. BSD sed's separate empty
+    suffix (`-i ''`) made the script look like a file under the working directory (ISS-18)."""
+    files, script, in_place, i = [], False, False, 0
+    while i < len(words):
+        t = words[i]
+        i += 1
+        if t == "--":
+            files += words[i:]
+            break
+        if t.startswith("--"):
+            in_place |= t.split("=")[0] == "--in-place"
+            if t.split("=")[0] in ("--expression", "--file"):
+                script = True
+                i += "=" not in t
+            continue
+        if not t.startswith("-") or t == "-":
+            files.append(t)
+            continue
+        for k, ch in enumerate(t[1:], 1):
+            if ch == "i":  # the rest of the word is the backup suffix
+                in_place = True
+                if prog == "sed" and k == len(t) - 1 and words[i:i + 1] == [""]:
+                    i += 1
+                break
+            if ch in ("ef" if prog == "sed" else "eE"):
+                script = True
+                i += k == len(t) - 1
+                break
+            if prog == "perl" and ch in "IMm":  # the rest names a directory or module
+                break
+    if not in_place:
+        return []
+    return files if script else files[1:]
+
+
 def write_targets(cmd, cwd, depth=0):
     """Paths a shell command writes, as far as its words show (also inside `bash -c`/`sh -c`/`eval`, after shell
     keywords and wrapper options, past git's global options); None when it cannot be parsed."""
@@ -210,8 +247,8 @@ def write_targets(cmd, cwd, depth=0):
             out.append(at(cwd, args[-1], env))
         elif prog == "mv":
             out.extend(at(cwd, a, env) for a in args)
-        elif prog in ("sed", "perl") and any(a.startswith("-i") or a.startswith("-pi") for a in seg[1:]):
-            out.extend(at(cwd, a, env) for a in args[1:])
+        elif prog in ("sed", "perl"):
+            out.extend(at(cwd, a, env) for a in edited_in_place(prog, seg[1:]))
         elif prog == "patch":
             out.append(cwd)
         elif prog == "git":

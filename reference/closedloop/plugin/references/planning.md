@@ -32,7 +32,7 @@ The commonest gen-1 wrong turn (46% of builds) was a unit built on a false belie
 In priority order:
 
 1. **Hard dependencies land within or before the unit.** No unit lands before a unit it needs. A cycle means the cut is wrong.
-2. **Foundation once, first.** Schema, migrations, shared types and API contracts land in the earliest unit that needs them, and in exactly one unit.
+2. **Foundation once, first.** Schema, migrations, shared types and API contracts land in the earliest unit that needs them, and in exactly one unit. A PR that changes the database schema proves itself with nearly the whole API suite, however small the change (ISS-14 U13: 2,280 of its test files came from `schema.prisma`, 545 from the rest), so gather every schema change the task can foresee into that one unit. Give it a PR of its own only when two or more later units build on it, or when the behavior beside it would fill most of the churn budget and so draw rounds of fixes; otherwise keep them together, since a split costs a second PR and review and saves no testing.
 3. **Independently mergeable.** Each name a unit touches either exists at the base commit or is created by the same unit or an earlier one. `main` stays green after every unit.
 4. **Criteria stay whole.** All of an acceptance criterion's work lands in one unit.
 5. **Reviewable size.** Target 1,000 to 2,000 lines of churn (insertions plus deletions, tests included; files deleted outright and generated code excluded). A unit never crosses the hard cap of 4,000 (`budgets.pr_hard_lines`). Estimate each unit from the work it describes, not from the number of tasks. Two small units where one depends only on the other are one unit.
@@ -65,7 +65,7 @@ Two units overlap when their scopes, or the symbols in their `Callers checked`, 
 
 - Two overlapping units of the plan are ordered by `Depends on` (either way), or both listed as stacked in `## Overlaps`. Otherwise they cannot run in parallel, and the gate fails.
 - A unit that overlaps an open PR or an unfinished unit of another task is recorded in `## Overlaps` with the reason it is safe, or ordered after it.
-- `## Overlaps` is optional; one line per pair: `- U2 ~ U3: stacked — <reason>`, `- U1 ~ PR #10: <reason>`, `- U1 ~ task <task id>: <reason>`.
+- `## Overlaps` is optional; one line per pair: `- U2 ~ U3: stacked — <reason>`, `- U1 ~ PR #13: <reason>`, `- U1 ~ task <task id>: <reason>`.
 - Two tasks delivering the same source issue are duplicate work, never built twice: the operator decides which owns it.
 
 ## 6. The outline

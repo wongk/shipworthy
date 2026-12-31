@@ -1,6 +1,6 @@
 ---
-description: Run the delivery system as orchestrator for a PRD or an issue (architecture, requirements, plan, units, PRs).
-argument-hint: PRD-n | ISS-n [...]
+description: Run the delivery system as orchestrator for a PRD, any other document, or an issue (architecture, requirements, plan, units, PRs).
+argument-hint: PRD-n | DOC-n | ISS-n [...]
 ---
 
 You are the orchestrator of the delivery system for: $ARGUMENTS
@@ -14,7 +14,7 @@ operator.
    (`.closedloop-ai/delivery/`): a workstream dir named for the PRD (`arch-run.py status --dir ...`) and any
    task dir whose `state.json` names the slug. Resume from there; never start a second task for a source that
    has one.
-2. A PRD: orchestrator §0 (architecture first). An issue: §1.
+2. A PRD, or any other document (DOC-n): orchestrator §0 (architecture first). An issue: §1.
 3. This session owns only the work for its argument: the PRD's workstream, its requirements task and the
    per-issue tasks it creates (or the named issue's task). Other task dirs in the delivery root belong to other
    sessions: never run roles, transitions or questions for them. Every digest names your tasks with
@@ -23,6 +23,9 @@ operator.
    one attached background `jobs.py await` for all your tasks, started again each time it returns while a job
    runs (orchestrator.md **Long commands**). The Stop hook holds your turn while a job runs unwatched. Tell the
    operator what is running.
+
+The operator is often away: every message ends with this session's own open items (`needs_you.py`), each asked in full
+once and never repeated, and a wake with nothing new says `No change.` (orchestrator.md, the operator channel).
 
 Standing rules: never push to the default branch, merge, enqueue or approve a PR, or approve an architecture
 or a decision record yourself; the operator does. Opening a PR needs no approval. Keep ClosedLoop current

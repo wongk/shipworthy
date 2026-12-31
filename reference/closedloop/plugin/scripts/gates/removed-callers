@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Ready gate: nothing the target branch gained since the unit's base still uses what the unit removes.
 
-ISS-10 U3 (#12) was ejected from the merge queue twice for typecheck: it deletes the gitHubIssueMirror model,
+ISS-10 U3 (#15) was ejected from the merge queue twice for typecheck: it deletes the gitHubIssueMirror model,
 and each time another task merged a test using it after U3's base (the second 55 seconds before the merge group
-ran). base-drift reads the files the unit depends on, not new files that depend on what it removes; the quality
-gate and PR CI typecheck against the unit's base.
+ran). The quality gate and PR CI typecheck against the unit's base.
 
 What the unit removes, from its diff (base...HEAD): exported TypeScript declarations (const, let, var, function,
 class, interface, type, enum), less any name the diff declares again (a move); Prisma models and enums the client

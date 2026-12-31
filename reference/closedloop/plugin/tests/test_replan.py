@@ -116,6 +116,55 @@ class Replan(unittest.TestCase):
         self.assertEqual(st["history"][-1]["to"], "plan v2")
         self.assertIn("U2 planned REBRIEF", self.ok("show", self.task))
 
+    def critic(self, plan_text, *blocking):
+        os.makedirs(os.path.join(self.task, "critic"), exist_ok=True)
+        with open(os.path.join(self.task, "critic", "findings.json"), "w") as fh:
+            json.dump({"plan_sha256": hashlib.sha256(plan_text.encode()).hexdigest(), "findings": list(blocking)}, fh)
+
+    def waive_critic(self, *more):
+        return self.run_t("waive", self.task, "--gate", "critic-clear", "--by", "kris", "--reason", "asked F-1; yes", *more)
+
+    def test_a_critic_waiver_covers_only_the_findings_it_was_asked_about(self):
+        # iss-17: a waiver of the first plan's F-1 cleared the critic gate for every later version, unread.
+        with open(self.config) as fh:
+            cfg = json.load(fh)
+        cfg["stages"]["plan"], cfg["enabled"]["critic-clear"] = ["critic-clear"], 1
+        with open(self.config, "w") as fh:
+            json.dump(cfg, fh)
+        write_gate(self.gates, "critic-clear", 1, "blocking F-1")
+        self.assertIn("no critic/findings.json", self.waive_critic()[1])
+        self.assertEqual(self.revise("v2", 2)[0], 1)
+        self.critic("v2", "F-1")
+        self.assertEqual(self.waive_critic()[0], 0)
+        code, out = self.revise("v2 edited", 2)
+        self.assertEqual(code, 1, "a version the critic has not read")
+        code, out = self.revise("v2", 2)
+        self.assertEqual(code, 0, out)
+        self.assertIn("GATE critic-clear waived", out)
+        self.critic("v3", "a new F-1")
+        code, out = self.revise("v3", 3)
+        self.assertEqual(code, 1, out)
+        self.assertIn("answered an earlier critic review: asked F-1; yes", out)
+        self.assertEqual(self.state()["plan"]["version"], 2)
+        self.assertEqual(self.waive_critic("--standing")[0], 0)
+        self.assertEqual(self.revise("v3", 3)[0], 0)
+        self.critic("v4", "another")
+        self.assertEqual(self.revise("v4", 4)[0], 0, "the answer covered later plans")
+        self.assertIn("--standing is for critic-clear",
+                      self.run_t("waive", self.task, "--gate", "g", "--by", "k", "--reason", "r", "--standing")[1])
+
+    def test_a_critic_waiver_while_planning_survives_an_edit_but_not_another_critic_run(self):
+        self.critic("v1", "F-1")
+        findings = self.t.critic_findings(self.task)[0]
+        st = {"stage": "plan", "plan": {"sha256": "edited"}}
+        holds = lambda w, st=st: self.t.critic_waiver_holds(w, self.task, st)
+        self.assertTrue(holds({"critic_findings": findings}))
+        self.critic("edited", "F-9")
+        self.assertFalse(holds({"critic_findings": findings}))
+        legacy = {"by": "kris"}  # recorded before waivers named their findings
+        self.assertTrue(holds(legacy))
+        self.assertFalse(holds(legacy, dict(st, stage="units")))
+
     def test_planned_unit_refuses_to_start_until_rebriefed_from_the_current_version(self):
         self.assertEqual(self.revise()[0], 0)
         self.refused("no units/U2/brief.json", "advance", self.task, "--unit", "U2", "--to", "build")
@@ -155,6 +204,24 @@ class Replan(unittest.TestCase):
         self.assertNotIn("rebrief_needed", self.unit("U2"))
         # Nothing was recorded, so the units start on their old briefs.
         self.ok("advance", self.task, "--unit", "U2", "--to", "build")
+
+    def test_a_unit_scope_check_returned_goes_on_only_from_a_brief_of_the_new_plan(self):
+        # ISS-18 U2: "return to the planner" on a unit at build had no command behind it.
+        st = self.state()
+        st["units"][0]["gates"] = {"scope-check": {"result": "fail", "commit": None, "at": "2026-12-24T17:01:37Z",
+                                                   "detail": "1 problem(s): return to the planner: 6 scope widenings"}}
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump(st, fh)
+        code, out = self.revise()
+        self.assertEqual(code, 0, out)
+        self.assertIn("rebrief before starting: U1, U2, U3", out)
+        self.write_brief("U1", 1)
+        self.refused("regenerate the brief from the current plan", "advance", self.task, "--unit", "U1", "--to",
+                     "hygiene")
+        self.assertEqual(self.unit("U1")["status"], "build")
+        self.write_brief("U1", 2)
+        self.ok("advance", self.task, "--unit", "U1", "--to", "hygiene")
+        self.assertNotIn("rebrief_needed", self.unit("U1"))
 
     def test_refusals(self):
         path = self.plan_file("plan.v2.md", "# Plan v2\n")

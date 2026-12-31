@@ -1,7 +1,7 @@
 # Requirements rules — used by the requirements analyst
 
 An issue is **ready** when the planner can plan it and an implementer can build it without asking
-anyone what the user should get. In gen-1, PRD-4's nine issues reached delivery with 26 such questions
+anyone what the user should get. In gen-1, PRD-5's nine issues reached delivery with 26 such questions
 still open; each one was asked mid-build, some after a pull request was up. Your job is to find those
 questions before planning starts, settle the ones the sources settle, and ask the rest once.
 
@@ -19,7 +19,7 @@ source), `na` (does not apply; say why in the gap list or Context), or `gap` (st
 | `data` | What is stored or changed, and what happens to **existing** data and links |
 | `tenancy` | Organisation scoping; behaviour for orgs on and off any flag or switch |
 | `platforms` | Web and Desktop; any difference is stated and justified, parity is the default. For every action that leaves the page (opening a link, a file, a window, a download), read Desktop's own handler: Desktop routes these through its main process, not the browser |
-| `limits` | Sizes, counts, depth, rate, pagination |
+| `limits` | Sizes, counts, depth, rate, pagination. A speed or resource limit is complete only with how it is judged: the data size it holds at, the conditions (which environment, a quiet or a busy computer, which percentile over how many runs), and what a miss means: which gap is accepted, or that the operator decides. Settle what the source leaves out by default (§3) |
 | `errors` | Every refusal and failure: what the user sees |
 | `copy` | Every new visible or accessible string: verbatim, or a named existing string to reuse |
 | `accessibility` | Accessible names and keyboard paths of new controls |
@@ -31,6 +31,8 @@ source), `na` (does not apply; say why in the gap list or Context), or `gap` (st
 
 ## 2. Set checks (a PRD with its issues, and author mode)
 
+"PRD" in these rules is the document the work comes from, whatever its type (`PRD-n`, `DOC-n`).
+
 - **Coverage.** Every PRD requirement, design element and acceptance criterion is owned by exactly one
   issue. Write the trace in `coverage`. Unowned is a gap: add it to an issue or propose a new one.
 - **Removal coverage.** A PRD that redesigns a surface removes whatever today's surface shows and the
@@ -41,9 +43,9 @@ source), `na` (does not apply; say why in the gap list or Context), or `gap` (st
   help text, docs, and API or MCP descriptions. Each place needs an owner.
 - **Overlap.** Two issues claiming the same requirement is a gap: one owns it, the other names it out of scope.
 - **Order.** An issue that needs another's change lists it under `Blocked by`, and in `blocked_by`. No cycles.
-  Work outside the set that must land first is a blocker too, by its slug (an ISS-n, or a PRD-n when its issues
+  Work outside the set that must land first is a blocker too, by its slug (an ISS-n, or a PRD-n or DOC-n when its issues
   do not exist yet), never only an assumption: publishing links it, so the dependency shows in ClosedLoop
-  (PRD-2: ISS-24 needed PRD-3 and nothing linked them).
+  (PRD-3: ISS-31 needed PRD-4 and nothing linked them).
 - **Consistency.** Issues do not contradict the PRD or each other. Where they do, the later human
   ruling wins if one is written down (an issue citing a ruling by name and date); otherwise it is a question.
 
@@ -126,7 +128,7 @@ item against the code of every surface the issue touches, using codebase-memory-
 issue names. A set is reviewed in one session (`focus: all`), issue by issue, then the set checks (§2).
 
 The orchestrator can instead give each issue its own review (`focus: <key>`, siblings as read-only
-context) and run one set pass (`focus: set`) over the merged result. On PRD-4 that surfaced 4 more
+context) and run one set pass (`focus: set`) over the merged result. On PRD-5 that surfaced 4 more
 answer-key items and one more late gap, for four times the cost and an outline three times as long, so
 it is not the default. The comparison rests on one PRD and is to be rerun on a larger sample
 (`evals/step-3-requirements.md`, Open).

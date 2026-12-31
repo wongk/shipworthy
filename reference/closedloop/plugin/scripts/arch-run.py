@@ -3,8 +3,8 @@
 split into issues (references/architecture.md).
 
 Usage:
-  arch-run.py init      --prd PRD-n [--source SLUG ...] [--extra FILE ...] [--dir DIR]
-      Makes the workstream dir (default <repo>/.closedloop-ai/delivery/<prd>), and snapshots the PRD, every DOC-n it
+  arch-run.py init      --prd SLUG [--source SLUG ...] [--extra FILE ...] [--dir DIR]
+      Makes the workstream dir (default <repo>/.closedloop-ai/delivery/<prd>), and snapshots the PRD (any ClosedLoop document), every DOC-n it
       names and each --source slug from ClosedLoop into sources/, plus each --extra file (a page the driver cannot
       fetch, saved by the orchestrator). workstream.json records them.
   arch-run.py architect --dir DIR [--mode write|revise] [--answers FILE] [--model TIER]
@@ -176,7 +176,7 @@ def cleared(d):
         return False, "the critic disagrees with the classification: revise"
     left = [f["id"] for f in open_findings(d, doc)]
     # After budgets.critic_rounds critic rounds, should_fix findings no longer send the document back: they go to the
-    # human with it, as notes for planning (PRD-2: each round found new inventory gaps that changed no
+    # human with it, as notes for planning (PRD-3: each round found new inventory gaps that changed no
     # recommendation, $20 a revision).
     if left and rounds(d) < sessions.critic_budget(params):
         return False, f"should_fix finding(s) {', '.join(left)} neither fixed nor disputed: revise"
@@ -623,7 +623,7 @@ def main(argv=None):
     ap.add_argument("--holder", help="the lease holder running this command (default $DELIVERY_LEASE_HOLDER)")
     ap.add_argument("--notes", help="discuss: a file of what the human said in chat, discussed as one more thread")
     ap.add_argument("--dir")
-    ap.add_argument("--prd")
+    ap.add_argument("--prd", "--document", dest="prd")
     ap.add_argument("--source", action="append")
     ap.add_argument("--extra", action="append")
     ap.add_argument("--mode", choices=("write", "revise"))
@@ -634,7 +634,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "init":
         if not a.prd:
-            ap.error("init needs --prd")
+            ap.error("init needs --prd (or --document)")
     elif not a.dir:
         ap.error(f"{a.cmd} needs --dir")
     if a.mode and a.cmd != "architect":

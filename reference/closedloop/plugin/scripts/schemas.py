@@ -49,12 +49,14 @@ UNIT = {
     "branch": "str?", "worktree": "str?", "pr": "str?",
     "base": "sha?", "head": "sha?", "reviewed_patch": "str?", "merge_commit": "sha?",
     "churn": "int", "rework_rounds": "int", "gates": {"*": GATE},
-    # Set by `transition.py plan-revised` on planned units; cleared when the unit leaves planned on a
-    # brief written from the current plan version.
+    # Set by `transition.py plan-revised` on planned units and on one a gate returned to the planner;
+    # cleared when the unit next moves on a brief written from the current plan version.
     "rebrief_needed?": "bool",
     # Set with `set-unit --field stacked_on` when the operator approves stacking: the unit may start once
     # this dependency's PR is open (status merge), and its PR stacks on that unit's branch.
     "stacked_on?": "str",
+    # Set by `add-unit --split-from U`: this unit was cut out of U, whose built work stands at `commit` over `base`.
+    "split_from?": {"unit": "str", "commit": "sha", "base": "sha"},
 }
 
 # Concurrency fields of the task and workstream records (spec: State model). `lease` and `in_flight` are null at
@@ -78,7 +80,10 @@ TASK = {
     "open_questions": "int",
     "approvals": [{"what": "str", "by": "str", "at": "time"}],
     "waivers": [{"gate": "str", "unit": "str?", "by": "str", "reason": "str", "at": "time", "commit?": "sha?",
-                 "review_commit?": "sha?"}],
+                 "review_commit?": "sha?",
+                 "paths?": ["path"],  # a granted scope-check contest: the widened files triage ruled on
+                 # critic-clear: the critic's findings it answers (sha256 of findings.json), or every later plan
+                 "critic_findings?": "str", "standing?": "bool"}],
     "turns_used": "int",
     "history": [{"at": "time", "unit": "str?", "from": "str", "to": "str", "gates": {"*": "str"},
                  # transition.py human-merged: the human merged the PR before the loop's merge route reached it
@@ -219,8 +224,7 @@ REVIEW = {
     "carried_from?": "sha?", "carried_base?": "sha?",
     # A delta over a review from before a rebase: the base prior_commit was reviewed on.
     "prior_base?": "sha?",
-    # Files the change relies on beyond those it touches and their relative imports (an aliased import, a schema,
-    # a config the code reads): a change to one on the base requires a re-review at merge.
+    # Read by nothing since base-drift was removed (config/trials.json); reviews written before then carry it.
     "depends_on?": ["path"],
     # A not_applicable row the reviewer confirms but that removes behavior an approved criterion promised: a
     # dropped requirement, which needs the human's recorded approval (acceptance-reconcile).
@@ -265,20 +269,22 @@ GATE_CONTESTS = {
 }
 
 # Triage's ruling on each gate contest at a commit (unit-run.py role --role triage --mode contest). A grant becomes a
-# waiver bound to that commit (transition.py grant-contest); an upheld gate stands.
+# waiver bound to that commit (transition.py grant-contest; scope-check's also names the widened files it covers later);
+# an upheld gate stands.
 GATE_RULINGS = {
     "task_id": "str", "unit_id": "str",
     "items": [{"gate": "str", "commit": "sha", "ruling": "enum:grant|uphold", "reason": "str"}],
 }
 
-DIGEST_KINDS = ("escalation", "requirement", "scope", "record", "outline", "pr_event", "sampling")
+DIGEST_KINDS = ("escalation", "action", "requirement", "scope", "record", "outline", "pr_event", "sampling")
 
 # One item awaiting the operator, in the question digest (scripts/question-digest.py). Facts are conclusions in
-# plain words, never file paths or code; the recommended option is listed first.
+# plain words, never file paths or code; the recommended option is listed first. title and blocks are its line in the
+# session's list (scripts/needs_you.py). An `action` is something only the operator can do: no options.
 DIGEST = {
     "id": "str", "task_id": "str", "kind": enum(DIGEST_KINDS), "subject": "str", "question": "str",
     "facts": ["str"], "options": [{"label": "str", "cost": "str"}], "recommendation": "str",
-    "default": "str",
+    "default": "str", "title?": "str", "blocks?": "str",
 }
 
 # What poll.py reports. units/<unit>/pr-threads.json: GitHub's threads and reviews (refreshed by poll.py and

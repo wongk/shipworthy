@@ -5,7 +5,7 @@ Blocks file tools that target .closedloop-ai/delivery/<task>/state.json (or its
 lock), or a workstream's workstream.json (or its lock), and shell commands that
 write those files in any segment that is not itself a transition.py, arch-run.py or prd-close.py run (a chain that runs
 transition.py and then writes state.json is still a write). Blocks role sessions (DELIVERY_ROLE set)
-from running `transition.py waive` and `prd-close.py drop`: a waiver is the human's answer, which the orchestrator records. Silent (exit 0) for everything else, so it costs nothing in
+from running `transition.py waive|amend-requirement` and `prd-close.py drop`: a waiver is the human's answer, which the orchestrator records. Silent (exit 0) for everything else, so it costs nothing in
 sessions that never touch delivery state.
 """
 import json
@@ -28,7 +28,7 @@ WRITES = re.compile(r"(>|\btee\b|\bsed\s+-i|\bmv\b|\bcp\b|\brm\b|\btruncate\b|\b
                     r"\bjq\b.*>|\bdd\b|\binstall\b|\brsync\b)")
 SEPARATORS = re.compile(r"&&|\|\||[;|&\n]|\$\(|`")
 OWNER = re.compile(r"^\s*(?:\w+=\S*\s+)*(?:env\s+)?(?:python3?\s+(?:-\w+\s+)*)?\S*(?:transition|arch-run|prd-close)\.py\b")
-ROLE_DENIED = re.compile(r"transition\.py\b[^|;&]*\bwaive\b|prd-close\.py\b[^|;&]*\b(?:drop|abandon)\b")
+ROLE_DENIED = re.compile(r"transition\.py\b[^|;&]*\b(?:waive|amend-requirement)\b|prd-close\.py\b[^|;&]*\b(?:drop|abandon)\b")
 REDIRECT_TO_STATE = re.compile(r"(?:>|\btee\b(?:\s+-\w+)*)\s*['\"]?[^\s'\"]*" + STATE.pattern)
 
 
@@ -68,8 +68,8 @@ def main():
             if not isinstance(cmd, str):
                 continue
             if os.environ.get("DELIVERY_ROLE") and ROLE_DENIED.search(cmd):
-                block("guard-state: a waiver is the human's answer, which the orchestrator records. Name the gate and "
-                      "the reason in your final message.")
+                block("guard-state: a waiver or a changed requirement is the human's answer, which the orchestrator records. "
+                      "Name it and the reason in your final message.")
             if writes_state(cmd):
                 block("guard-state: state.json is written only by transition.py.")
     sys.exit(0)

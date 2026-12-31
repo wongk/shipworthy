@@ -22,6 +22,19 @@
       "metadata_checks": [
         "PR Metadata Gates / pr-metadata-gates"
       ],
+      "_test_proof": "The repo's targeted test proof (docs/runbooks/pr-authoring.md, required by pr-metadata-gates since 2026-12-25): scripts/pr_proof.py runs `command` for a PR into one of `bases` once nothing else is left on it (watch.py proof_due); since the repo's #1 it picks the tests itself, and asks for closedloop-graph pages only for a branch that cannot. `script` tells whether a checkout has the command; an older branch is pointed at with `worktree_env`.",
+      "test_proof": {
+        "command": ["pnpm", "test:proof"],
+        "script": "scripts/lint/run-test-proof.ts",
+        "worktree_env": "TEST_PROOF_WORKTREE",
+        "bases": ["main", "production"],
+        "_host_queue": "The repo's own line for whole-branch runs (its #2), under the temp directory or `dir_env`: a checkout with `taken_by` takes its place itself, and scripts/repo_queue.py takes one for an older branch.",
+        "host_queue": {
+          "dir": "closedloop-test-lanes-host",
+          "dir_env": "TEST_LANES_RESERVATION_DIR",
+          "taken_by": "scripts/lint/test-proof-admission.ts"
+        }
+      },
       "_bot_authors": "GraphQL logins (no [bot] suffix) whose PR comments and non-blocking reviews scripts/watch.py logs as noise instead of acting on. vercel: deploy previews; chatgpt-codex-connector: review summaries and usage notices (its inline threads still act); github-actions: the merge-queue ETA comment (merge-queue-thrash-guard.yml posts it with GITHUB_TOKEN).",
       "bot_authors": [
         "vercel",
@@ -37,12 +50,17 @@
     },
     "production_branch": "production"
   },
+  "_local_tests": "Cores each kind of local test run may use, in the repo's own variable (its e2e/HOST.md); without it every run takes all of them. role: a role session's own runs; gate: a gate's; proof: `pnpm test:proof`, of which one runs at a time, with no quality gate's tests beside it (scripts/run_slot.py). Set for a 10-core computer with several tasks at once.",
+  "local_tests": {
+    "cores_env": "CL_LOCAL_TEST_CORES",
+    "cores": {"role": 3, "gate": 4, "proof": 6}
+  },
   "commands": {
     "vitest_file": "pnpm --filter <pkg> exec vitest run <file>",
     "test_affected": "pnpm test:affected",
     "test_lanes": "pnpm test:lanes --exec",
     "desktop_node_tests": "pnpm -C apps/desktop test:node",
-    "_e2e": "One spec, one test (-g), never a suite. Prefer the host runner: no image build, about 3 minutes warm against an hour cold in Docker (product-repo #1), and worktrees run it side by side. It serves the chromium and local-trusted projects only and exits 2, naming the containerized command, for anything else (Clerk-gated projects, visual) or a missing prerequisite.",
+    "_e2e": "One spec, one test (-g), never a suite. Prefer the host runner: no image build, about 3 minutes warm against an hour cold in Docker (product-repo #3), and worktrees run it side by side. It serves the chromium and local-trusted projects only and exits 2, naming the containerized command, for anything else (Clerk-gated projects, visual) or a missing prerequisite.",
     "e2e_host": "pnpm e2e:host -- --project=chromium --project=local-trusted <spec> -g '<test name>'",
     "e2e_containerized": "e2e/run-containerized.sh -- --project=<project> <spec> -g '<test name>'",
     "e2e_desktop": "pnpm -C apps/desktop exec playwright test --config playwright.config.ts <spec> -g '<test name>'",
@@ -146,21 +164,21 @@
     "critic_rounds": 3
   },
   "limits": {
-    "_comment": "Revision 5.1 Limits, enforced between invocations by scripts/budget-check.py before every role session. Rework rounds, the critic round limit, the scope widening limit and the units-in-review cap stay in `budgets`; maxTurns per role is each agent definition's own `maxTurns` (agents/*.md), the one value Claude Code enforces. A task limit is {base, per_unit}: base plus per_unit for each planned unit. enforce false ships the check report-only: an over-limit run prints OVER (report-only) and still launches.",
-    "_basis": "Starting values (2026-12-18) from the role runs recorded under product-repo .closedloop-ai/delivery (scripts/usage-report.py). Unit cost: max $63.68 (ISS-5 U2), $61.04 (U5, after a rework-limit grant); next $41.47 (ISS-12 U2). Unit turns: max 950 (ISS-12 U2). Unit wall time: max 25.7h (ISS-5 U2, U5), most of it waiting on CI and the human. Task cost: $376.81 over 5 units (ISS-5, about $75 a unit), $120.49 over 2 (ISS-12), $88.17 over 1 (ISS-8), $49.79 over 2 (ISS-11); in flight, ISS-6 has $235.03 with 5 units planned and 3 runs on units. Task turns: 4,745 over 5 units (ISS-5). Task wall time: 69.2h over 5 units (ISS-5), 23.8h over 2 (ISS-13). Delegations of one role on one unit: at most 6 on a delivered unit (ISS-5 U5 test engineer and triage); planning reached 13 planner and 13 plan-critic runs on ISS-5 (with re-plans) and 12 each on ISS-6, the runs the operator called too many. Workstream: PRD-2 architecture alone cost $213.47 over 14 runs. Scope widenings: per unit p50 1, max 6 on a delivered unit (ISS-5 U2) and 11 on ISS-13 U2.",
-    "enforce": false,
+    "_comment": "Revision 5.1 Limits, enforced between invocations by scripts/budget-check.py before every role session. Rework rounds, the critic round limit, the scope widening limit and the units-in-review cap stay in `budgets`; maxTurns per role is each agent definition's own `maxTurns` (agents/*.md), the one value Claude Code enforces. A task limit is {base, per_unit}: base plus per_unit for each planned unit. enforce lists the measures that stop work, of cost, turns, elapsed and delegations; the others print OVER (report-only) and still launch. On since December 30, 2026 for cost and turns, on the operator's yes. elapsed only warns: it counts waits for a merge and days off, and most units would have parked on it. A workstream's limits only warn: it has no waivers to lift them.",
+    "_basis": "Raised December 30, 2026 from 85 units and 29 tasks: unit turns 1200 to 2000 (8 units passed 1200, the highest 1963), task base cost 100 to 200 and turns 1500 to 2500 (ISS-6 used $736.37 and 9151 turns with 7 units). Before that, starting values (2026-12-18) from the role runs recorded under product-repo .closedloop-ai/delivery (scripts/usage-report.py). Unit cost: max $63.68 (ISS-5 U2), $61.04 (U5, after a rework-limit grant); next $41.47 (ISS-12 U2). Unit turns: max 950 (ISS-12 U2). Unit wall time: max 25.7h (ISS-5 U2, U5), most of it waiting on CI and the human. Task cost: $376.81 over 5 units (ISS-5, about $75 a unit), $120.49 over 2 (ISS-12), $88.17 over 1 (ISS-8), $49.79 over 2 (ISS-11); in flight, ISS-6 has $235.03 with 5 units planned and 3 runs on units. Task turns: 4,745 over 5 units (ISS-5). Task wall time: 69.2h over 5 units (ISS-5), 23.8h over 2 (ISS-13). Delegations of one role on one unit: at most 6 on a delivered unit (ISS-5 U5 test engineer and triage); planning reached 13 planner and 13 plan-critic runs on ISS-5 (with re-plans) and 12 each on ISS-6, the runs the operator called too many. Workstream: PRD-3 architecture alone cost $213.47 over 14 runs. Scope widenings: per unit p50 1, max 6 on a delivered unit (ISS-5 U2) and 11 on ISS-13 U2.",
+    "enforce": ["cost", "turns"],
     "unit": {
       "cost_usd": 100,
-      "turns": 1200,
+      "turns": 2000,
       "elapsed_hours": 48
     },
     "task": {
       "cost_usd": {
-        "base": 100,
+        "base": 200,
         "per_unit": 80
       },
       "turns": {
-        "base": 1500,
+        "base": 2500,
         "per_unit": 1000
       },
       "elapsed_hours": {
@@ -217,6 +235,13 @@
     "opus": "claude-opus-5-6",
     "sonnet": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5"
+  },
+  "model_prices": {
+    "_comment": "Dollars per million tokens, first-party API rates (December 2026), used only to estimate what a session killed at its time limit cost (runlog.transcript_usage). A cache write costs 2x input for one hour and 1.25x for five minutes.",
+    "claude-opus-5-6": {"input": 4, "output": 20, "cache_read": 0.2},
+    "claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.2},
+    "claude-sonnet-5-6": {"input": 2, "output": 10, "cache_read": 0.1},
+    "claude-sonnet-5-5": {"input": 2, "output": 10, "cache_read": 0.1}
   },
   "gen1_turns": {
     "_source": "scripts/role-turns.py, 2026-12-08",

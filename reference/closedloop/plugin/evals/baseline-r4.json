@@ -9,15 +9,15 @@
     "median_churn_lines": 1576
   },
   "runs": {
-    "step4_fix_ISS-14": {
-      "source": "evals/step-4-delivery.md 4.2; iss-14/state.json; iss-14/units/U1/runs",
+    "step4_fix_ISS-20": {
+      "source": "evals/step-4-delivery.md 4.2; iss-20/state.json; iss-20/units/U1/runs",
       "units": 1,
-      "prs": ["#2"],
+      "prs": ["#5"],
       "churn_lines": 72,
       "first_pass_approved": "1/1",
       "rework_rounds_per_unit": {"U1": 2},
       "accepted_fixes": {"review": 2, "pr_threads": 2, "note": "both review fixes were low findings; the two thread fixes (a filter bypass and a test name) were made outside the loop with /resolve"},
-      "human_changes_a_gate_or_reviewer_should_have_caught": {"#2": 1},
+      "human_changes_a_gate_or_reviewer_should_have_caught": {"#5": 1},
       "critic_rounds": null,
       "waivers": 0,
       "digests": null,
@@ -34,12 +34,12 @@
     "step5_attempt3_ISS-12": {
       "source": "evals/step-5-multi-unit.md 5.7; iss-12/state.json; iss-12/runs and units/*/runs; digest/20261214T*.json",
       "units": 2,
-      "prs": ["#3", "#4"],
+      "prs": ["#6", "#7"],
       "churn_lines": {"U1": 2159, "U2": 1230, "total": 3389, "median": 1695},
       "first_pass_approved": "2/2",
       "rework_rounds_per_unit": {"U1": 0, "U2": 0},
       "accepted_fixes_per_pr": {"U1": 2, "U2": 8, "mean": 5.0},
-      "human_changes_a_gate_or_reviewer_should_have_caught": {"#3": 2, "#4": 2},
+      "human_changes_a_gate_or_reviewer_should_have_caught": {"#6": 2, "#7": 2},
       "critic_rounds": 3,
       "critic_blocking_by_round": [1, 2, 0],
       "plan_defect_rate_per_unit": 1.5,
@@ -63,9 +63,9 @@
       "result": "miss (bars 1, 4, 5, 6, 10)"
     },
     "step5_attempt4_ISS-5": {
-      "source": "evals/step-5-multi-unit.md 5.10; iss-5/state.json; iss-5/runs and units/*/runs; units/*/triage*.json and review*.json; digest/20261215T*.json and 20261216T235328Z.json; gh for PRs #5 #6 #7 #8 #9",
+      "source": "evals/step-5-multi-unit.md 5.10; iss-5/state.json; iss-5/runs and units/*/runs; units/*/triage*.json and review*.json; digest/20261215T*.json and 20261216T235328Z.json; gh for PRs #8 #9 #10 #11 #12",
       "units": 5,
-      "prs": ["#5", "#6", "#7", "#8", "#9"],
+      "prs": ["#8", "#9", "#10", "#11", "#12"],
       "churn_lines": {"U1": 294, "U2": 1729, "U3": 1790, "U4": 2100, "U5": 977, "total": 6890, "median": 1729},
       "first_pass_approved": "4/5",
       "merged_without_rework": "0/5",
@@ -80,12 +80,12 @@
         "median": 12
       },
       "pr_review_outside_loop_accepted": {
-        "human_written": {"#5": 0, "#6": 0, "#7": 1, "#8": 0, "#9": 1},
-        "teammate_automated_reviewer": {"#5": 2, "#6": 1, "#7": 1, "#8": 1, "#9": 1},
-        "operator_auto_reviewer": {"#5": 0, "#6": 1, "#7": 1, "#8": 1, "#9": 0},
+        "human_written": {"#8": 0, "#9": 0, "#10": 1, "#11": 0, "#12": 1},
+        "teammate_automated_reviewer": {"#8": 2, "#9": 1, "#10": 1, "#11": 1, "#12": 1},
+        "operator_auto_reviewer": {"#8": 0, "#9": 1, "#10": 1, "#11": 1, "#12": 0},
         "total": 11
       },
-      "human_changes_a_gate_or_reviewer_should_have_caught": {"#5": 0, "#6": 0, "#7": 1, "#8": 0, "#9": 1},
+      "human_changes_a_gate_or_reviewer_should_have_caught": {"#8": 0, "#9": 0, "#10": 1, "#11": 0, "#12": 1},
       "ci_failures": 0,
       "critic_rounds": {"before_units": 6, "discarded_no_index": 2, "re_plans": 7},
       "plan_defect_rate_per_unit": {"widenings": 12, "re_briefs": 3, "invalidating_deviations": 0, "per_unit": 3.0},
@@ -112,9 +112,9 @@
       "result": "miss (bars 1, 3, 7, 8, 10; 9 open)"
     },
     "step5b_architect": {
-      "source": "evals/step-5b-architect.md Results; prd-2 and prd-3 workstream.json and runs",
-      "PRD-2": {"classification": "investigation", "critic_rounds": 7, "critic_blocking_by_round": [2, 1, 0, 0, 0, 0, 0], "operator_comment_rounds": 3, "operator_threads": [10, 3, 1], "approved": "December 17, 2026 (DOC-1)", "architect_usd": 191.37, "architect_model": "claude-fable-5-2", "critic_usd": 22.10, "total_usd": 213.47},
-      "PRD-3": {"classification": "fit, by the operator's ruling after four investigation writes", "critic_rounds": 7, "critic_blocking_by_round": [4, 1, 2, 0, 0, 0, 0], "architect_usd": 33.02, "architect_model": "claude-opus-5-5", "critic_usd": 24.41, "total_usd": 57.43},
+      "source": "evals/step-5b-architect.md Results; prd-3 and prd-4 workstream.json and runs",
+      "PRD-3": {"classification": "investigation", "critic_rounds": 7, "critic_blocking_by_round": [2, 1, 0, 0, 0, 0, 0], "operator_comment_rounds": 3, "operator_threads": [10, 3, 1], "approved": "December 17, 2026 (DOC-2)", "architect_usd": 191.37, "architect_model": "claude-fable-5-2", "critic_usd": 22.10, "total_usd": 213.47},
+      "PRD-4": {"classification": "fit, by the operator's ruling after four investigation writes", "critic_rounds": 7, "critic_blocking_by_round": [4, 1, 2, 0, 0, 0, 0], "architect_usd": 33.02, "architect_model": "claude-opus-5-5", "critic_usd": 24.41, "total_usd": 57.43},
       "result": "miss (bars 2, 3, 4, 5, 6)"
     }
   }

@@ -28,6 +28,24 @@ class Refused(Exception):
     pass
 
 
+TO_PLANNER = "return to the planner"  # how a gate's detail says the unit's plan, not its code, is what fails
+
+
+def replannable(unit):
+    """Whether the unit is in work and without a PR: a gate may still return it to the planner."""
+    return unit["status"] in ("build", "hygiene", "review", "triage", "rework") and not unit.get("pr")
+
+
+def returned_to_planner(unit):
+    """{gate: detail} of the recorded failures that return the unit to the planner: scope-check (its scope is wrong)
+    and size-budget (it is over the hard cap: cut it; ISS-39 U1). Empty when none does, or the unit is past it."""
+    if not replannable(unit):
+        return {}
+    gates = {g: (unit.get("gates") or {}).get(g) or {} for g in ("scope-check", "size-budget")}
+    return {g: r["detail"] for g, r in gates.items()
+            if r.get("result") == "fail" and TO_PLANNER in (r.get("detail") or "")}
+
+
 def unit_dir(task_dir, uid):
     d = os.path.join(task_dir, "units", uid)
     os.makedirs(d, exist_ok=True)
@@ -96,15 +114,29 @@ def load(path, what):
         raise Refused(f"{what} is not JSON ({path}): {e}")
 
 
-def triage_items(d):
-    """{finding id: triage item}, the newest triage first. For the PR shepherd and pr-guard, whose findings are PR
-    threads with ids unique across rounds; the PR body uses triage_by_review."""
+LATE = re.compile(r"\s*late:\s*", re.I)
+
+
+def ruled(it):
+    """A triage item with its reason as the public reads it, in a PR body or a reply: without the `late:` older rulings
+    open with, which the item's `late` flag already says (PR #19 published it)."""
+    return dict(it, reason=LATE.sub("", it["reason"], count=1)) if LATE.match(it.get("reason") or "") else it
+
+
+def triage_rulings(d):
+    """{finding id: [triage item, ...]}, the newest triage first. For the PR shepherd and pr-guard, whose findings are
+    PR threads with ids unique across rounds; the PR body uses triage_by_review."""
     items = {}
     for path in newest_first(d, "triage"):
         if os.path.exists(path):
             for it in load(path, os.path.basename(path)).get("items") or []:
-                items.setdefault(it["finding"], it)
+                items.setdefault(it["finding"], []).append(ruled(it))
     return items
+
+
+def triage_items(d):
+    """{finding id: its newest triage item}."""
+    return {finding: rulings[0] for finding, rulings in triage_rulings(d).items()}
 
 
 def triage_by_review(d):
@@ -116,7 +148,7 @@ def triage_by_review(d):
         if os.path.exists(path):
             doc = load(path, os.path.basename(path))
             for it in doc.get("items") or []:
-                items.setdefault((doc.get("review_commit"), it["finding"]), dict(it, round=doc.get("round")))
+                items.setdefault((doc.get("review_commit"), it["finding"]), dict(ruled(it), round=doc.get("round")))
     return items
 
 
@@ -131,6 +163,27 @@ def accepted_by_review(d):
             for it in doc.get("items") or []:
                 items.setdefault((doc.get("review_commit"), it["finding"]), dict(it, round=doc.get("round")))
     return {k: it for k, it in items.items() if it.get("response") == "accept"}
+
+
+def rests_on_delta(d, review):
+    """The archived delta review an acceptance re-check rests on; None for any other review, and for a re-check of a
+    commit whose full (or carried) review is archived."""
+    if not review or review.get("mode") != "acceptance" or review.get("carried_from"):
+        return None
+    docs = [doc for doc in (read_json(p) for p in newest_first(d, "review")[1:])
+            if doc and same_sha(doc.get("commit") or "-", review["commit"])]
+    if any(doc.get("mode") == "full" or doc.get("carried_from") for doc in docs):
+        return None
+    return next((doc for doc in docs if doc.get("mode") == "delta"), None)
+
+
+def full_round(d, commit, default):
+    """The round whose plain archive is the full review of `commit`; `default` when none is."""
+    for n in reversed(plain_rounds(d, "review")):
+        doc = read_json(os.path.join(d, archive_name("review", n))) or {}
+        if doc.get("mode") == "full" and same_sha(doc.get("commit") or "-", commit):
+            return n
+    return default
 
 
 def review_findings(d):
@@ -149,19 +202,23 @@ def review_findings(d):
 
 def archive_round(task_dir, uid, n):
     """Keep review.json and its triage as review-r<n>.json / triage-r<n>.json. A triage.json already of a later
-    round (PR findings triaged at merge, after this archive) is not round n's and stays where it is."""
+    round (PR findings triaged at merge, after this archive) is not round n's and stays where it is. A delta after a
+    delta reuses its round: the last one is the round's record, and the one before it is kept under its commit."""
     d = unit_dir(task_dir, uid)
+    now, before = (read_json(p) or {} for p in (current(d, "review"), os.path.join(d, archive_name("review", n))))
+    rewritten = now.get("mode") == before.get("mode") == "delta"
     for kind in ARCHIVED:
         src, dst = current(d, kind), os.path.join(d, archive_name(kind, n))
         doc, kept = read_json(src), read_json(dst)
         if doc is None or (kind != "review" and doc.get("round", n) > n):
             continue
         if kept is not None and kept != doc:
-            if kind == "review" or not same_sha(kept.get("review_commit"), doc.get("review_commit")):
+            if not rewritten and (kind == "review" or
+                                  not same_sha(kept.get("review_commit"), doc.get("review_commit"))):
                 sys.exit(f"units/{uid}/{kind}-r{n}.json exists and differs from {kind}.json: rounds collide")
             # A rerun of the same review's triage (or response) to apply a ruling (ISS-6 U5): the rerun is the
             # round's record, and the earlier one is kept beside it under its commit or a timestamp.
-            commit = str(kept.get("review_commit"))[:12]
+            commit = str(kept.get("review_commit") or kept.get("commit"))[:12]
             for name in (f"{kind}-r{n}-{commit}.json", f"{kind}-r{n}-{commit}-{time.time_ns()}.json"):
                 if read_json(os.path.join(d, name)) in (None, kept):
                     write_json(os.path.join(d, name), kept)
@@ -188,6 +245,14 @@ def preserve(task_dir, uid, kind):
     # A PR triage at merge stays the round and commit it followed, so a second one, or one rerun to apply a ruling,
     # takes a timestamped name (ISS-6 U2: preserve exited and the ruling could not be applied).
     write_json(os.path.join(d, f"{kind}-r{n}-{commit}-{time.time_ns()}.json"), doc)
+
+
+def reject(task_dir, uid, kind):
+    """Set <kind>.json aside under a name no reader of kind matches; returns the name."""
+    d = unit_dir(task_dir, uid)
+    name = f"rejected-{kind}-{time.time_ns()}.json"
+    os.replace(current(d, kind), os.path.join(d, name))
+    return name
 
 
 def next_round(task_dir, uid):

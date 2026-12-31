@@ -61,6 +61,7 @@
       "machinery-check",
       "tamper-check",
       "size-budget",
+      "track-floor",
       "fail-proof",
       "removal-scope"
     ],
@@ -71,6 +72,7 @@
       "machinery-check",
       "tamper-check",
       "size-budget",
+      "track-floor",
       "fail-proof",
       "review-coverage",
       "acceptance-reconcile",
@@ -84,16 +86,14 @@
       "review-coverage",
       "size-budget",
       "acceptance-reconcile",
-      "base-drift",
       "blocking-resolved"
     ],
     "merged": [
       "merge-verify"
     ]
   },
-  "_ready": "Gates the PR watch (watch.py) runs before it reports a PR ready to queue and labels it, each only when enabled: the human is never told to queue a unit whose review is stale or that has a blocking finding open.",
+  "_ready": "Gates the PR watch (watch.py) runs before it reports a PR ready to queue and labels it, each only when enabled: the human is never told to queue a unit that has a blocking finding open.",
   "ready": [
-    "base-drift",
     "blocking-resolved",
     "removed-callers"
   ],
@@ -127,24 +127,23 @@
     "overlap-check": 5,
     "issues-published": 5, "blocking-resolved": "5.1-1", "removal-scope": "5.1-1", "machinery-check": "5.1-2",
     "requirements-critique": "5.1-4", "requirements-reconcile": "5.1-4",
-    "removed-callers": "ISS-10 U3"
+    "removed-callers": "ISS-10 U3",
+    "track-floor": 6
   },
-  "_contestable": "Judgment gates a role may contest with evidence (units/<U>/gate-contests.json): triage rules (unit-run.py role --role triage --mode contest), and a grant is a waiver bound to that commit (transition.py grant-contest), listed in the digest and the PR body. Gates that guard an irreversible action, the human's decisions, independence or evidence are not listed.",
+  "_contestable": "Judgment gates a role may contest with evidence (units/<U>/gate-contests.json): triage rules (unit-run.py role --role triage --mode contest), and a grant is a waiver bound to that commit (transition.py grant-contest; for scope-check, to the widened files too, at later commits), listed in the digest and the PR body. Gates that guard an irreversible action, the human's decisions, independence or evidence are not listed.",
   "contestable": ["fail-proof", "tamper-check", "scope-check"],
   "_shadow": "Gates that run at their steps and log their result to <task>/shadow-gates.jsonl without blocking or being recorded on the unit: a planned gate on trial, or an enforced one on trial for retirement (a gate listed here is not enforced even when enabled). scripts/gate-stats.py reports each gate's fails across tasks, enforced and shadow.",
-  "shadow": ["track-floor", "base-drift"],
+  "shadow": [],
   "_enabled_at": "When a gate was enabled after units were under way. A unit that passed its steps at its current HEAD before then (any step gate recorded there earlier) need not have this gate's result until HEAD moves; any later commit runs it.",
-  "enabled_at": {"blocking-resolved": "2026-12-19T16:04:41Z", "removal-scope": "2026-12-19T16:04:41Z", "machinery-check": "2026-12-19T16:04:41Z"},
+  "enabled_at": {"blocking-resolved": "2026-12-19T16:04:41Z", "removal-scope": "2026-12-19T16:04:41Z", "machinery-check": "2026-12-19T16:04:41Z", "track-floor": "2026-12-30T15:24:01Z"},
   "timeouts": {
-    "quality": 2400,
+    "quality": 7200,
     "fail-proof": 1800
   },
   "_planned": "Gates built but not yet enabled: a build step number, or 5.1-<chunk> for the Revision 5.1 upgrade.",
   "planned": {
-    "track-floor": 6,
     "security-scan": 6,
     "investigation-cited": 7,
-    "index-regen": 7,
-    "base-drift": "5.1-1"
+    "index-regen": 7
   }
 }

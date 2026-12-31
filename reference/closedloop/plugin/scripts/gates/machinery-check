@@ -6,7 +6,8 @@ Spec, Deterministic components: "A change to any of them is a system change that
 autonomy level." A recorded scope widening does not cover it. The human approves one path for one unit with
 the human's approval, asked in the digest and recorded by the orchestrator (`transition.py waive --gate
 machinery:<path> --unit U --by <who> --reason R`); this gate
-passes a path with such a waiver and fails every other machinery path the diff touches.
+passes a path with such a waiver and fails every other machinery path the diff touches. In a unit cut out of another,
+the other unit's approval holds for a file that is unchanged from what was built there (clearance.carried_machinery).
 """
 import os
 import subprocess
@@ -14,6 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
+import clearance  # noqa: E402
 
 
 def main():
@@ -32,8 +34,7 @@ def main():
     if out.returncode != 0:
         raise c.Uncomputable(f"git diff: {out.stderr.strip()[:300]}")
     changed = [p for p in out.stdout.split("\0") if p]
-    approved = {w["gate"].split(":", 1)[1] for w in st.get("waivers", [])
-                if w.get("unit") == a.unit and str(w.get("gate", "")).startswith("machinery:")}
+    approved = clearance.cleared_machinery(st, a.unit)
     hits = [p for p in changed if any(r.match(p) for r in pats)]
     problems = [f"{p} is enforcement machinery: ask the operator in the digest; on their yes, record it "
                 f"(`transition.py waive --gate machinery:{p} --unit {a.unit} --by <who> --reason <what they approved>`)"

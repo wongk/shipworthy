@@ -56,7 +56,7 @@ def outline_items(task, task_dir, st):
 def scope_items(task, task_dir, st):
     """The scope screen of a PRD set in stage requirements, once the critic has compared (references/
     requirements-critique.md): one veto item keyed on the readiness and findings text it summarizes."""
-    if st["stage"] != "requirements" or not any(str(s).upper().startswith("PRD-") for s in st.get("source") or []):
+    if st["stage"] != "requirements" or not support.document_of(st):
         return []
     req = os.path.join(task_dir, "requirements")
     paths = [os.path.join(req, "readiness.json"), os.path.join(req, "critic", "findings.json"),

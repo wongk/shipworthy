@@ -53,8 +53,8 @@ In lines the unit added: restatements of the code, narration of the change, sect
 play-by-play, and doc comments that repeat a signature. Keep directives (`biome-ignore`, `@ts-expect-error`
 with reason), ticketed workarounds, invariants and boundary contracts.
 
-Commit the cuts: `<ISSUE>: prune tests and comments`. Re-run the related tests
-(`python3 scripts/related-tests.py select --base <base>`, every printed command).
+Commit the cuts: `<ISSUE>: prune tests and comments`. Re-run the test files you
+changed, one command at a time; the quality gate runs every other test the change needs at your commit.
 
 ## 3. Prove the tests that matter can fail
 

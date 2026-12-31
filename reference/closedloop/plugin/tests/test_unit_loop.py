@@ -133,6 +133,19 @@ class RemovalScope(Built):
             json.dump({"test_edits": [{"file": "src/math.test.ts", "criterion": "AC-1"}]}, fh)
         self.assertGate("removal-scope", 0)
 
+    def test_a_renamed_tests_first_file_is_judged_under_its_new_name(self):
+        self.commit({"src/new.test.ts": TEST}, "tests first")
+        self.ran(mode="first", start=self.built)
+        self.git("mv", "src/new.test.ts", "src/newer.test.ts")
+        self.git("commit", "-qm", "rename")
+        self.assertGate("removal-scope", 0)
+        self.git("mv", "src/newer.test.ts", "src/new.test-db.ts")
+        self.git("commit", "-qm", "a name no test run collects")
+        self.assertGate("removal-scope", 1, "assertion(s) the test engineer wrote before the build are gone")
+        with open(os.path.join(self.units, "verdict.json"), "w") as fh:
+            json.dump({"test_edits": [{"file": "src/new.test-db.ts", "criterion": "AC-1"}]}, fh)
+        self.assertGate("removal-scope", 0)
+
     def test_no_session_recorded_is_nothing_to_check(self):
         self.assertGate("removal-scope", 0, "no test-engineer session recorded")
 
@@ -193,17 +206,6 @@ class TestScopeHook(Built):
         self.assertEqual(self.hook("Write", file_path=self.path("src/new.test.ts"), content="it('x', () => {});\n")[0], 0)
 
 
-class Dependencies(Repo):
-    def test_a_relative_import_is_a_dependency(self):
-        import patches
-        head = self.commit({"src/use.ts": 'import { add } from "./math";\nexport const y = add(2, 2);\n'}, "use")
-        deps = patches.dependencies(self.wt, self.base, head)
-        self.assertEqual(sorted(deps), ["src/math.ts", "src/use.ts"])
-        self.git("checkout", "-q", "-b", "upstream", self.base)
-        moved = self.commit({"src/math.ts": MATH.replace("a + b", "b + a"), "README.md": "x\n"}, "main edits math")
-        self.assertEqual(patches.drift(self.wt, self.base, moved, deps), ["src/math.ts"])
-
-
 class Escalation(unittest.TestCase):
     def test_a_question_names_a_blocking_row_of_the_policy(self):
         from schemas import question_problems
@@ -224,7 +226,7 @@ class ReadyGates(Repo):
         super().setUp()
         self.gates = os.path.join(self.tmp, "gates")
         os.makedirs(self.gates)
-        for name, code in (("base-drift", 1), ("blocking-resolved", 0)):
+        for name, code in (("removed-callers", 1), ("blocking-resolved", 0)):
             path = os.path.join(self.gates, name)
             with open(path, "w") as fh:
                 fh.write(f"#!/bin/sh\necho '{name} said {code}'\nexit {code}\n")
@@ -245,29 +247,29 @@ class ReadyGates(Repo):
 
     def configure(self, enabled):
         with open(self.config, "w") as fh:
-            json.dump({"ready": ["base-drift", "blocking-resolved"], "enabled": {g: 1 for g in enabled}}, fh)
+            json.dump({"ready": ["removed-callers", "blocking-resolved"], "enabled": {g: 1 for g in enabled}}, fh)
 
-    def test_a_stale_review_is_not_ready(self):
-        self.configure(["base-drift", "blocking-resolved"])
-        self.assertEqual(self.watch.ready_gates(self.task, {"id": "U1"}), "gate base-drift: base-drift said 1")
+    def test_a_failed_ready_gate_is_not_ready(self):
+        self.configure(["removed-callers", "blocking-resolved"])
+        self.assertEqual(self.watch.ready_gates(self.task, {"id": "U1"}), "gate removed-callers: removed-callers said 1")
         self.configure(["blocking-resolved"])
         self.assertIsNone(self.watch.ready_gates(self.task, {"id": "U1"}))
 
 
     def test_a_waived_or_shadow_ready_gate_does_not_hold_the_unit(self):
         # cr-41347: the watch ran its ready gates straight, so a gate the human waived blocked readiness forever.
-        self.configure(["base-drift", "blocking-resolved"])
+        self.configure(["removed-callers", "blocking-resolved"])
         with open(os.path.join(self.task, "state.json")) as fh:
             st = json.load(fh)
-        st["waivers"] = [{"gate": "base-drift", "unit": "U1", "by": "kris", "reason": "r", "at": "x", "commit": "h1"}]
+        st["waivers"] = [{"gate": "removed-callers", "unit": "U1", "by": "kris", "reason": "r", "at": "x", "commit": "h1"}]
         with open(os.path.join(self.task, "state.json"), "w") as fh:
             json.dump(st, fh)
         self.assertIsNone(self.watch.ready_gates(self.task, {"id": "U1"}, "h1"))
-        self.assertEqual(self.watch.ready_gates(self.task, {"id": "U1"}, "h2"), "gate base-drift: base-drift said 1",
+        self.assertEqual(self.watch.ready_gates(self.task, {"id": "U1"}, "h2"), "gate removed-callers: removed-callers said 1",
                          "a waiver bound to a commit holds there only")
         with open(self.config, "w") as fh:
-            json.dump({"ready": ["base-drift", "blocking-resolved"], "enabled": {"base-drift": 1, "blocking-resolved": 1},
-                       "shadow": ["base-drift"]}, fh)
+            json.dump({"ready": ["removed-callers", "blocking-resolved"], "enabled": {"removed-callers": 1, "blocking-resolved": 1},
+                       "shadow": ["removed-callers"]}, fh)
         self.assertIsNone(self.watch.ready_gates(self.task, {"id": "U1"}, "h2"))
 
 

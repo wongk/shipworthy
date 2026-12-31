@@ -97,7 +97,7 @@ def check(text, repo_root, hard_limit, record_status):
     relied = fields.get("Records relied on", "")
     # "none" relies on nothing, whatever the line goes on to say ("none. ADR-1 was rejected", ISS-13).
     relied = "" if re.match(r"\s*none\b", relied, re.I) else relied
-    # Each entry's id leads it; ids inside its parenthetical note are aliases ("DOC-2 (ADR-1, approved: ...)").
+    # Each entry's id leads it; ids inside its parenthetical note are aliases ("DOC-3 (ADR-1, approved: ...)").
     relied = re.sub(r"\([^)]*\)", "", relied)
     for rec in sorted(set(P.RECORD_ID.findall(relied))):
         status = record_status(rec)

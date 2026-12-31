@@ -280,13 +280,13 @@ class Budget(Fixture):
                        f"2026-12-10T1{i}:00:00Z", i)
         os.environ["DELIVERY_NOW"] = "2026-12-10T20:00:00Z"
 
-    def enforce(self, on=True):
-        self.params["limits"]["enforce"] = on
+    def enforce(self, *measures):
+        self.params["limits"]["enforce"] = list(measures)
         self.save_params()
 
     def test_a_runaway_unit_is_parked_by_its_budget(self):
         self.runaway()  # $120 on U1, over the $100 unit budget
-        self.enforce()
+        self.enforce("cost")
         code, out = quiet(budget.main, ["--task-dir", self.task, "--unit", "U1", "--role", "implementer", "--park"])
         self.assertEqual(code, budget.EXIT_PARK, out)
         self.assertIn("OVER unit U1 cost: $120.00 of $100.00", out)
@@ -303,14 +303,14 @@ class Budget(Fixture):
 
     def test_the_runner_does_not_launch_a_parked_unit(self):
         self.runaway()
-        self.enforce()
+        self.enforce("cost")
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(io.StringIO()):
             budget.gate_launch(self.task, "U1", "implementer")
         self.assertIn("over budget and parked", str(cm.exception))
 
     def test_report_only_prints_the_limit_and_launches(self):
         self.runaway()
-        self.enforce(False)
+        self.enforce("turns")
         code, out = quiet(budget.main, ["--task-dir", self.task, "--unit", "U1", "--role", "implementer", "--park"])
         self.assertEqual(code, 0)
         self.assertIn("OVER (report-only) unit U1 cost", out)
@@ -319,14 +319,14 @@ class Budget(Fixture):
 
     def test_repeated_delegations_of_one_role_on_one_unit_are_capped(self):
         self.runaway(n=8, cost=1.0)
-        self.enforce()
+        self.enforce("delegations")
         res = budget.check(self.task, "U1", "implementer")
-        self.assertEqual(res["over"], ["implementer on U1 delegations (this one included): 9 of 8"])
+        self.assertEqual(res["parks"]["unit"], ["implementer on U1 delegations (this one included): 9 of 8"])
         self.assertEqual(budget.check(self.task, "U1", "reviewer")["over"], [])
 
     def test_a_budget_waiver_grants_one_more_allotment(self):
         self.runaway()
-        self.enforce()
+        self.enforce("cost")
         self.edit_state(lambda st: st["waivers"].append({"gate": "budget", "unit": "U1", "by": "human",
                                                          "reason": "one more", "at": "2026-12-10T19:00:00Z"}))
         res = budget.check(self.task, "U1", "implementer")
@@ -336,15 +336,37 @@ class Budget(Fixture):
     def test_the_task_budget_scales_with_its_units(self):
         self.runaway(n=1, cost=10.0)
         lines = budget.check(self.task, None, "planner")["lines"]
-        self.assertIn("task cost: $10.00 of $260.00", lines)  # base 100 + 80 for each of 2 units
+        self.assertIn("task cost: $10.00 of $360.00", lines)  # base 200 + 80 for each of 2 units
+
+    def test_a_task_over_its_limit_asks_for_the_grant_that_lifts_it(self):
+        """The question named the unit, and a waiver on the unit left the task's limit as it was."""
+        self.runaway(n=3, cost=30.0)  # $90 on U1, within its own limit
+        self.params["limits"]["task"]["cost_usd"] = 50
+        self.enforce("cost")
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+            budget.gate_launch(self.task, "U1", "implementer")
+        self.assertEqual(self.state()["units"][0]["status"], "planned")
+        self.assertEqual(os.listdir(os.path.join(self.task, "inbox")), ["task-budget.json"])
+        self.edit_state(lambda st: st["waivers"].append({"gate": "budget", "unit": None, "by": "human",
+                                                         "reason": "one more", "at": "2026-12-10T19:00:00Z"}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            budget.gate_launch(self.task, "U1", "implementer")
+
+    def test_hours_and_a_workstreams_limits_only_warn(self):
+        self.runaway(n=1, cost=10.0)
+        with open(os.path.join(self.task, "workstream.json"), "w") as fh:
+            json.dump({"prd": "PRD-9"}, fh)
+        self.params["limits"].update(workstream={"cost_usd": 1}, unit={"elapsed_hours": 1})
+        self.enforce("cost", "turns")
+        res = budget.check(self.task, "U1", None)
+        self.assertEqual((len(res["over"]), res["parks"]), (2, {}))
 
     def test_plan_run_checks_the_budget_before_launching(self):
         self.runaway(n=9, cost=1.0)
         run_record(os.path.join(self.task, "runs"), "001-planner-plan", "planner", "plan", 1.0, 1, 1,
                    "2026-12-10T10:00:00Z")
         self.params["limits"]["delegation_cap"] = {"default": 1}
-        self.save_params()
-        self.enforce()
+        self.enforce("delegations")
         pr = script("plan-run")
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(io.StringIO()):
             pr.launch(self.task, {}, {}, "planner", "revise", writes=[], check=None)

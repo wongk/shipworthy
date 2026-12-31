@@ -281,6 +281,16 @@ class Close(unittest.TestCase):
         self.assertIn("1 of 2", out.getvalue())
         self.assertEqual(reconcile.progress(path, dict(st, source=["ISS-99"])), [])
 
+    def test_a_doc_is_the_document_of_its_own_task_only(self):
+        """DOC-4: a document is a document, whatever its slug. One that cites it, or an issue that does, is not its task."""
+        dump(os.path.join(self.root, "doc-5", "workstream.json"), dict(self.ws(), prd="DOC-5"))
+        self.task("doc-5-issues", ["DOC-5", "ISS-3"], stage="closed")
+        self.task("prd-9-issues", ["PRD-9", "DOC-5", "ISS-2"], stage="closed")
+        self.task("iss-3", ["ISS-3", "DOC-5"], units=["build"])
+        doc = reconcile.Prd(os.path.join(self.root, "doc-5"), dict(self.ws(), prd="DOC-5"))
+        self.assertEqual(os.path.basename(doc.requirements), "doc-5-issues")
+        self.assertEqual(os.path.basename(doc.tasks["ISS-3"][0]), "iss-3")
+
 
 if __name__ == "__main__":
     unittest.main()

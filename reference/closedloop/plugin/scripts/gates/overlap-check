@@ -28,8 +28,8 @@ Checks:
 
 ## Overlaps lines:
   - U2 ~ U3: stacked — <reason>
-  - U1 ~ PR #10: <reason>
-  - U1 ~ task ISS-20: <reason>
+  - U1 ~ PR #13: <reason>
+  - U1 ~ task ISS-26: <reason>
 
 With no plan recorded (intake), only units that already have a brief, and the sources, are compared.
 """
@@ -43,6 +43,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
 import plan as P  # noqa: E402
+import support  # noqa: E402
 from schemas import UNIT_TERMINAL  # noqa: E402
 
 TERMINAL = UNIT_TERMINAL
@@ -382,7 +383,7 @@ def main():
         claimed_branches.add(u.get("branch"))
     for d, other in others:
         tid = other.get("task_id", os.path.basename(d))
-        for slug in sorted(set(st["source"]) & set(other.get("source", []))):
+        for slug in sorted(support.delivers(st) & support.delivers(other)):
             problems.append(f"task {tid} also delivers {slug}: duplicate work; the operator says which task owns it")
         theirs = lazy_plan_units(d, other)
         for ou in other["units"]:

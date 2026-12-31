@@ -47,6 +47,7 @@ def parse(text):
         "questions": [m.group(1) for l in section(text, "Open questions") or [] for m in [Q_ID.match(l.strip())] if m],
         "parent": field(deps, "Parent"),
         "blocked_by": None if blocked is None else KEY.findall(blocked),
+        "blocked_text": blocked or "",
     }
 
 
@@ -79,7 +80,9 @@ def check_issue(key, text, entry):
         out.append(f"{key}: Dependencies has no **Parent:**")
     if p["blocked_by"] is None:
         out.append(f"{key}: Dependencies has no **Blocked by:**")
-    elif sorted(set(p["blocked_by"])) != sorted(set(entry["blocked_by"])):
+    # A document other than a PRD (DOC-n) counts when readiness.json lists it: the text also cites documents as reasons.
+    elif sorted({*p["blocked_by"], *(b for b in entry["blocked_by"] if re.search(rf"\b{re.escape(b)}\b", p["blocked_text"]))}) \
+            != sorted(set(entry["blocked_by"])):
         out.append(f"{key}: Blocked by {p['blocked_by']} differs from readiness.json {entry['blocked_by']}")
     body = "\n".join(l for s, lines in sections(text) if s != "Open questions" for l in lines)
     for m in MARKER.finditer(body):

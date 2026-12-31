@@ -108,6 +108,34 @@ class Brief(unittest.TestCase):
             self.assertIn("plan-wide point", cons)  # names no unit: every unit's implementer settles it
             self.assertIn("Work of U2 (report from it)", b["out_of_scope"])
 
+    def test_a_protected_path_a_finding_asks_for_is_put_to_the_operator_before_the_build(self):
+        # ISS-19 U1: critic F-3 asked for a lint rule edit; the operator was asked only after the build made it.
+        rule = "scripts/lint/rules/population.ts"
+        with tempfile.TemporaryDirectory() as t:
+            open(os.path.join(t, "plan.md"), "w").write(PLAN.replace("`src/ledger.ts`", "`src/ledger.ts`, `.github/ci.yml`"))
+            os.makedirs(os.path.join(t, "critic"))
+            json.dump({"findings": [
+                {"id": "F-1", "grade": "should_fix", "where": "U1", "text": f"Add {rule} to U1's scope. See `{rule}`."},
+                {"id": "F-2", "grade": "should_fix", "where": "U2", "text": "Edit .husky/pre-push."}]},
+                open(os.path.join(t, "critic", "findings.json"), "w"))
+            st = {"task_id": "T1", "track": "change", "plan": {"path": "plan.md", "version": 1},
+                  "units": [{"id": "U1", "status": "planned", "base": "a" * 40}]}
+
+            def brief(*approved):
+                st["waivers"] = [{"gate": f"machinery:{p}", "unit": u} for p, u in approved]
+                json.dump(st, open(os.path.join(t, "state.json"), "w"))
+                r = subprocess.run(["python3", os.path.join(SCRIPTS, "unit-run.py"), "brief", "--task-dir", t,
+                                    "--unit", "U1"], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout, json.load(open(os.path.join(t, "units", "U1", "brief.json")))["constraints"]
+            out, cons = brief((rule, "U2"))
+            self.assertIn(f"ASK the operator before U1 builds: its scope or a critic finding names protected path(s) "
+                          f".github/ci.yml, {rule}.", out)
+            self.assertIn(f"not approved for this unit: .github/ci.yml, {rule}.", cons[-1])
+            out, cons = brief((rule, "U1"), (".github/ci.yml", "U1"))
+            self.assertNotIn("ASK", out)
+            self.assertNotIn("not approved", "\n".join(cons))
+
     def test_the_shipped_plan_skeleton_gives_the_brief_its_goals_and_decisions(self):
         # The skeleton lists units under **Units:** with a dash between id and line, and decisions as `### D-1:`
         # headings; the brief's `- U1: ` and `- D-1: ` patterns matched neither, so it lost goals and decisions.

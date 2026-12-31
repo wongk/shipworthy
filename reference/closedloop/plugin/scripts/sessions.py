@@ -14,13 +14,16 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import budget  # noqa: E402
+import runlog  # noqa: E402
 import support  # noqa: E402
 from support import read_json_or_exit as read_json, write_json  # noqa: E402
 
@@ -44,6 +47,9 @@ CBM_WRITES = ["mcp__cbm__delete_project", "mcp__cbm__index_repository"]
 PARKING = ["ScheduleWakeup", "Monitor", "CronCreate", "RemoteTrigger"]
 # A role session past this is killed: it has stopped making progress or is waiting on itself.
 ROLE_TIMEOUT = 75 * 60
+WRAP_UP = 15 * 60  # how long before that its brief tells an implementer to commit and write down what is left
+CLEAN_UP = 20  # seconds what a session at its limit was running gets to clean up in, once interrupted
+SESSION_ENV = "DELIVERY_SESSION"  # marks everything one session starts
 
 
 def sh(*cmd, cwd=None, env=None, check=True, inp=None):
@@ -190,8 +196,62 @@ def command(launcher, role, model, allow, deny, add_dirs, *, settings=None, resu
 
 
 def run(cmd, cwd, env):
-    """The finished session's process; raises subprocess.TimeoutExpired after ROLE_TIMEOUT."""
-    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=ROLE_TIMEOUT)
+    """The finished session's process; raises subprocess.TimeoutExpired after ROLE_TIMEOUT, once what it was running
+    had CLEAN_UP seconds to clean up. Either way, nothing it started is left running."""
+    mark = f"{SESSION_ENV}={uuid.uuid4()}"
+    env = support.test_env("role", dict(env, **dict([mark.split("=", 1)])))
+    # A background shell starts its jobs with SIGINT ignored, and everything below would inherit that.
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    late = None
+    try:
+        out, err = p.communicate(timeout=ROLE_TIMEOUT)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except subprocess.TimeoutExpired as e:
+        late = e
+        interrupt_marked(mark, p.pid)
+        raise
+    finally:
+        if p.poll() is None:
+            p.kill()
+        stop_marked(mark)
+        if late:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                late.stdout, late.stderr = p.communicate(timeout=5)
+
+
+def marked(mark):
+    """The pids of the processes whose environment holds `mark`."""
+    said = subprocess.run(["ps", "-Eww", "-axo", "pid=,command="], capture_output=True, text=True, errors="replace")
+    return [int(line.split(None, 1)[0]) for line in said.stdout.splitlines() if mark in line]
+
+
+def interrupt_marked(mark, session):
+    """Interrupt what the session `session` (a pid) is running and wait up to CLEAN_UP seconds for it to end. SIGINT, not
+    SIGTERM: Python runs a `finally` on the first only (ISS-37 U1's mutation script was killed before it restored
+    the production file). The session is stopped first, so it does not go on to its next step."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(session, signal.SIGSTOP)
+    for pid in marked(mark):
+        if pid != session:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGINT)
+    end = time.time() + CLEAN_UP
+    while time.time() < end and set(marked(mark)) - {session}:
+        time.sleep(0.5)
+
+
+def stop_marked(mark):
+    """Kill the processes whose environment holds `mark`. A role's background commands outlive it, in groups of their
+    own and with no parent left to find them by (ISS-35 U1's tests ran on after it was killed)."""
+    for _ in range(3):  # one may start another between the look and the kill
+        pids = marked(mark)
+        if not pids:
+            return
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.2)
 
 
 def save(runs, stem, proc):
@@ -415,7 +475,7 @@ class Planning:
     def launch(self, ws, rec, role, mode, *, writes, check, model=None, brief=None, resume=None, rnd=None, meta=None,
                deny=()):
         """Run one headless session of `role` in the planning worktree (call under lock(ws)); return its result."""
-        budget.gate_launch(ws.dir, None, role)  # refuses the launch at a limit when params limits.enforce is on
+        budget.gate_launch(ws.dir, None, role)  # refuses the launch at a limit params limits.enforce lists
         p = self.params()
         tier = model or self.roles.tiers[role]
         runs = runs_dir(ws.dir)
@@ -439,6 +499,7 @@ class Planning:
         try:
             proc = run(cmd, rec["worktree"], env)
         except subprocess.TimeoutExpired:
+            runlog.record_killed(os.path.join(runs, stem), self.transcripts, rec["worktree"], t0, time.time())
             sys.exit(f"{role}: killed after {ROLE_TIMEOUT // 60} minutes; rerun it")
         save(runs, stem, proc)
         r = result(proc, role, f"runs/{stem}.err")

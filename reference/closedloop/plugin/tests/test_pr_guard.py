@@ -29,8 +29,16 @@ if st.get("fail"):
     sys.exit("gh: " + st["fail"])
 if sys.argv[1:3] == ["pr", "list"]:
     print(json.dumps(st.get("prs", [])))
+elif sys.argv[1:3] == ["pr", "view"]:
+    print(json.dumps({"body": st.get("body", "")}))
 elif len(sys.argv) > 2 and sys.argv[1] == "api" and "/issues/" in sys.argv[2]:
     print(json.dumps(st.get("issue_comments", [])))
+elif sys.argv[1:3] == ["api", "graphql"] and any(a.startswith("ids[]=") for a in sys.argv):
+    on = st.get("on", {})
+    print(json.dumps({"data": {"nodes": [
+        on[t] and {"id": t, "pullRequest": {"number": on[t][1], "headRefName": on[t][2],
+                                            "repository": {"nameWithOwner": on[t][0]}}}
+        for t in (a.split("=", 1)[1] for a in sys.argv if a.startswith("ids[]="))]}}))
 elif sys.argv[1:3] == ["api", "graphql"]:
     tid = [a.split("=", 1)[1] for a in sys.argv if a.startswith("id=")][0]
     print(json.dumps({"data": {"node": {"comments": {"nodes": st.get("threads", {}).get(tid, [])}}}}))
@@ -172,9 +180,79 @@ class PrGuard(unittest.TestCase):
         self.set_unit(gate_commit=self.raised)
         self.assertBlocked(RESOLVE, f"gate a passed at {self.raised[:12]}, not at HEAD")
 
+    def test_a_thread_raised_before_a_rebase_is_answered_by_a_fix_after_its_rewritten_commit(self):
+        # ISS-36 U1: the rebase rewrote the raised-at commit, so no fix could ever be past it.
+        def commit(msg):
+            git(self.wt, "commit", "-q", "--allow-empty", "-m", msg)
+            return git(self.wt, "rev-parse", "HEAD")
+
+        def at(sha, base):
+            with open(os.path.join(self.dir, "pr-threads.json")) as fh:
+                doc = json.load(fh)
+            doc["findings"][0]["at"] = sha
+            self.put("pr-threads.json", doc)
+            head = git(self.wt, "rev-parse", "HEAD")
+            git(self.wt, "update-ref", "refs/remotes/origin/feature", head)
+            self.set_unit(gate_commit=head)
+            with open(os.path.join(self.task, "state.json")) as fh:
+                st = json.load(fh)
+            st["units"][0]["base"] = base
+            with open(os.path.join(self.task, "state.json"), "w") as fh:
+                json.dump(st, fh)
+        old_base = self.raised
+        git(self.wt, "checkout", "-q", "-B", "feature", old_base)
+        commit("polish"), commit("unit work")
+        raised = commit("polish")
+        git(self.wt, "checkout", "-q", "--detach", old_base)
+        base = commit("main moved")
+        git(self.wt, "checkout", "-q", "-B", "feature")
+        first, _, copy = commit("polish"), commit("unit work"), commit("polish")
+        at(raised, base)
+        self.assertBlocked(RESOLVE, "HEAD is not past the commit it was raised at")
+        fix = commit("the fix")
+        at(raised, base)
+        self.assertAllowed(self.reply(f"Fixed in {fix[:9]}."))
+        self.assertAllowed(RESOLVE)
+        for sha in (first, copy, base):
+            self.assertBlocked(self.reply(f"Fixed in {sha[:9]}."), f"cites no commit after {copy[:12]}")
+        git(self.wt, "checkout", "-q", "-B", "feature", base)
+        commit("something else")
+        at(raised, base)
+        self.assertBlocked(RESOLVE, "HEAD is not past the commit it was raised at")
+
     def test_a_fix_reply_cites_the_fix_commit(self):
         self.assertBlocked(self.reply("Fixed, thanks."), "cites no commit")
         self.assertBlocked(self.reply(f"Fixed in {self.raised[:9]}."), "cites no commit")
+
+    def test_a_description_fix_is_answered_by_what_the_description_says(self):
+        # ISS-18 U1: a fix ruled into pr_summary has no commit, and its thread could never be answered.
+        git(self.wt, "reset", "-q", "--hard", self.raised)
+        git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
+        self.set_unit(gate_commit=self.raised)
+        self.put("triage.json", {"task_id": "T1", "unit_id": "U1", "round": 2, "review_commit": self.raised, "items": [
+            {"finding": "pr-thread-11", "disposition": "fix", "reason": "r",
+             "evidence": "pr_summary.review_focus: say the event no longer fires on a list failure"}]})
+        new = "The event fires only when the summary read fails."
+        self.put("verdict.json", {"pr_summary": {"why": "w", "highlights": ["h"], "review_focus": ["Old item.", new]}})
+        live = "## Summary\r\n\r\n- Old item.\r\n- The event fires only when\r\nthe summary read fails.\r\n"
+        good = self.reply(f"The PR description now says: {new}")
+        self.github(body=live)
+        self.assertBlocked(good, "no implementer summary run has made it")
+        os.makedirs(os.path.join(self.dir, "runs"))
+        self.put("runs/implementer-summary-r1-1.meta.json", {"description_fixes": ["pr-thread-9"]})
+        self.assertBlocked(RESOLVE, "no implementer summary run has made it")
+        self.put("runs/implementer-summary-r1-2.meta.json", {"description_fixes": ["pr-thread-11"]})
+        self.assertAllowed(good)
+        self.assertAllowed(RESOLVE)
+        self.assertBlocked(self.reply("Updated the description."), "quotes nothing the description now says")
+        self.github(body="## Summary\n\n- Old item.")
+        self.assertBlocked(good, "does not hold verdict.json's pr_summary.review_focus")
+        self.assertBlocked(RESOLVE, "does not hold verdict.json's pr_summary.review_focus")
+        self.github(fail="HTTP 502")
+        self.assertBlocked(good, "cannot read the PR's description")
+        self.github(body=live)
+        self.set_unit(status="polish", gate_commit=self.raised)
+        self.assertBlocked(good, "is at polish")
 
     def test_nothing_is_answered_before_triage(self):
         self.triage(fix=None)
@@ -184,6 +262,7 @@ class PrGuard(unittest.TestCase):
     def test_a_decline_needs_no_fix_commit(self):
         decline = f"gh api repos/acme/app/pulls/7/comments/12/replies -f body='Declined: no rule behind it {MARK12}'"
         self.assertAllowed(decline)
+        self.assertBlocked(decline.replace("Declined: no", "late: no"), "quote the reason without it")
         git(self.wt, "update-ref", "refs/remotes/origin/feature", self.raised)
         self.assertBlocked(decline, "is not pushed")
 
@@ -195,6 +274,32 @@ class PrGuard(unittest.TestCase):
                            "no new review comments")
         self.assertAllowed("gh api repos/acme/app/pulls/7/comments")
         self.assertAllowed("gh api repos/acme/app/pulls/8/comments/99/replies -f body=hi")
+
+    def test_a_thread_on_a_pr_no_unit_owns_is_not_guarded(self):
+        # #16: a repair PR's thread could be answered over REST but not resolved.
+        def resolve(*ids):
+            return "gh api graphql -f query='mutation { %s }'" % " ".join(
+                f'r{i}: resolveReviewThread(input: {{threadId: "{t}"}}) {{ thread {{ id }} }}' for i, t in enumerate(ids))
+        named = ("gh api graphql -f query='mutation resolveReviewThread($t: ID!) { resolveReviewThread(input: "
+                 "{threadId: $t}) { thread { id } } }' -f t=")
+        self.github(on={"PRRT_9": ["acme/app", 8, "repair"], "PRRT_8": ["acme/app", 7, "x"],
+                        "PRRT_7": ["acme/app", 9, "feature"], "PRRT_6": None})
+        self.assertAllowed(resolve("PRRT_9"))
+        self.assertAllowed(named + "PRRT_9")
+        self.assertAllowed("gh api graphql -f query='mutation { addPullRequestReviewThreadReply(input: "
+                           "{pullRequestReviewThreadId: \"PRRT_9\", body: \"x\"}) { comment { id } } }'")
+        self.assertBlocked(resolve("PRRT_8"), "PR #7 is a delivery unit's")
+        self.assertBlocked(resolve("PRRT_7"), "PR #9 is a delivery unit's")  # its branch; the PR not yet recorded
+        self.assertBlocked(resolve("PRRT_9", "PRRT_8"), "on thread PRRT_8")
+        self.assertBlocked(resolve("PRRT_6"), "GitHub cannot say")
+        self.assertBlocked(named + '"$ID"', "not a literal thread id")
+        self.assertBlocked("gh api graphql -f query='mutation($i: X!) { resolveReviewThread(input: {threadId: "
+                           "\"PRRT_9\"}) { thread { id } } b: resolveReviewThread(input: $i) { thread { id } } }'",
+                           "cannot tell which thread")
+        self.set_unit(status="polish")
+        self.assertBlocked(resolve("PRRT_9", "PRRT_1"), "is at polish")
+        self.github(fail="HTTP 502")
+        self.assertBlocked(resolve("PRRT_9"), "GitHub cannot say")
 
     def test_a_paginated_listing_of_a_unit_prs_comments_is_a_read(self):
         self.assertAllowed("gh api -X GET repos/acme/app/issues/7/comments -F per_page=100")
@@ -244,6 +349,28 @@ class PrGuard(unittest.TestCase):
         self.assertBlocked(self.reply(fixed), "already answered (reply 55 in shepherd.json)")
         self.assertAllowed(RESOLVE)
 
+    def test_a_decline_that_triage_has_since_ruled_a_fix_is_corrected_once(self):
+        # ISS-35 U1: the decline cited a rule main had replaced, and the guard refused the corrected answer.
+        fixed = f"Fixed in {self.fix[:9]}; this replaces the earlier answer."
+        decline = {"finding": "pr-thread-11", "reply_id": 55, "disposition": "decline"}
+        on_github = [{"databaseId": 55, "body": f"No: the rule bans it.\n\n{MARK11}"}]
+        self.put("shepherd.json", {"replies": [decline]})
+        self.github(threads={"PRRT_1": on_github})
+        self.assertAllowed(self.reply(fixed))
+        # The correction is on GitHub and not yet recorded, then recorded: no third reply.
+        self.github(threads={"PRRT_1": on_github + [{"databaseId": 56, "body": f"{fixed}\n\n{MARK11}"}]})
+        self.assertBlocked(self.reply(fixed), "already answered on GitHub (comment 56)")
+        self.put("shepherd.json", {"replies": [decline, dict(decline, reply_id=56, disposition="fix")]})
+        self.assertBlocked(self.reply(fixed), "is already answered")
+        # A decline that still stands is not answered twice.
+        with open(os.path.join(self.dir, "triage.json")) as fh:
+            tri = json.load(fh)
+        next(i for i in tri["items"] if i["finding"] == "pr-thread-11")["disposition"] = "decline"
+        self.put("triage.json", tri)
+        self.put("shepherd.json", {"replies": [decline]})
+        self.github(threads={"PRRT_1": on_github})
+        self.assertBlocked(self.reply("No."), "already answered (reply 55 in shepherd.json)")
+
     def test_a_review_body_is_answered_once_by_a_marked_pr_comment(self):
         # ISS-6 U2: the shepherd's answer to a human review body had no permitted way out.
         with open(os.path.join(self.dir, "pr-threads.json")) as fh:
@@ -265,11 +392,26 @@ class PrGuard(unittest.TestCase):
         self.assertBlocked(post(shlex.quote(body)), "already answered on GitHub (comment 90)")
         self.github()
         self.assertAllowed(post(shlex.quote(body)))
+        # Ruled a fix since: the recorded decline does not stand in the way of the corrected answer.
+        self.github(issue_comments=[{"id": 90, "body": f"earlier\n\n{mark}"}])
+        self.put("shepherd.json", {"replies": [{"finding": "pr-review-31", "reply_id": 90, "disposition": "decline"}]})
+        tri["items"][-1]["disposition"] = "fix"
+        self.put("triage.json", tri)
+        self.assertAllowed(post(shlex.quote(f"In reply to review 31: fixed in {self.fix[:9]}.\n\n{mark}")))
+        tri["items"][-1]["disposition"] = "decline"
+        self.put("triage.json", tri)
         self.set_unit(status="polish")
         self.assertBlocked(post(shlex.quote(body)), "is at polish")
         self.assertAllowed("gh api repos/acme/other/issues/7/comments -f body=x")
 
     # ---- auto-merge and reviewers -----------------------------------------------------------------
+
+    def test_the_untested_label_is_the_operators_on_any_pr(self):
+        for cmd in ("gh pr edit 999 --add-label untested-merge-approved", "gh issue edit 999 --add-label=x,untested-merge-approved",
+                    "gh pr create --label untested-merge-approved --fill",
+                    "gh api repos/acme/app/issues/999/labels -f 'labels[]=untested-merge-approved'"):
+            self.assertBlocked(cmd, "human's statement")
+        self.assertAllowed("gh pr list --label untested-merge-approved")
 
     def test_auto_merge_is_never_armed(self):
         self.assertBlocked("gh pr merge 7 --auto --squash", "auto-merge")
@@ -297,7 +439,7 @@ class PrGuard(unittest.TestCase):
         return path
 
     def test_title_carries_the_task_and_unit_and_fits_the_repo_limit(self):
-        # ISS-11 PR #14: the repo's PR Metadata Gates failed a 66-character title with no ticket prefix.
+        # ISS-11 PR #20: the repo's PR Metadata Gates failed a 66-character title with no ticket prefix.
         body = self.body_file()
         self.assertBlocked(f"gh pr create --base main --head feature --title 'U1: feature' --body-file {body}",
                            "must start with 'T1 U1: '", cwd=self.wt)
@@ -362,7 +504,7 @@ class PrGuard(unittest.TestCase):
         return f"gh pr edit {ref} --title {shlex.quote(title)} --body-file {body} {extra}".replace("  ", " ")
 
     def test_edit_the_pr_metadata_once_gates_passed_at_a_pushed_head(self):
-        # ISS-11 PR #14: the orchestrator fixed a PR Metadata Gates failure by hand with `gh pr edit`.
+        # ISS-11 PR #20: the orchestrator fixed a PR Metadata Gates failure by hand with `gh pr edit`.
         self.assertAllowed(self.edit())
         self.assertAllowed(self.edit(ref=PR))
         self.assertAllowed(self.edit(ref="feature"))

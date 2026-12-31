@@ -12,10 +12,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_poll as tp  # noqa: E402  (the module, not its Poll class: discovery would run Poll's tests here again)
 from test_poll import check_run, comment, pull, thread  # noqa: E402
+from test_release import proof_block  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 WATCH = os.path.join(ROOT, "scripts", "watch.py")
-RELATED = os.path.join(ROOT, "scripts", "related-tests.py")
 PR = "https://github.com/acme/app/pull/7"
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -64,9 +64,10 @@ elif a[:2] == ["label", "list"]:
 elif a[:2] == ["label", "create"]:
     write("repo-labels.json", read("repo-labels.json", []) + [a[2]])
 elif a[:2] == ["pr", "view"]:
-    doc = read(f"pr-{a[2]}.json", None)
-    head = doc["data"]["repository"]["pullRequest"]["headRefOid"]
-    print(json.dumps({"labels": [{"name": x} for x in read(f"labels-{a[2]}.json", [])], "headRefOid": head}))
+    n = a[2].rsplit("/", 1)[-1]
+    doc = read(f"pr-{n}.json", None)["data"]["repository"]["pullRequest"]
+    print(json.dumps({"labels": [{"name": x} for x in read(f"labels-{n}.json", [])], "headRefOid": doc["headRefOid"],
+                      "state": doc["state"], "baseRefName": doc["baseRefName"], "body": read(f"body-{n}.json", "")}))
 elif a[:2] == ["pr", "edit"]:
     labels = read(f"labels-{a[2]}.json", [])
     if "--add-label" in a:
@@ -106,8 +107,8 @@ def removed(i, reason):
 
 
 class Watch(unittest.TestCase):
-    """Unit U1 at merge with PR 7 and a worktree on branch feature whose HEAD is the PR head, related tests
-    verified there; the PR answered by the fake gh."""
+    """Unit U1 at merge with PR 7 and a worktree on branch feature whose HEAD is the PR head, tests
+    passed there; the PR answered by the fake gh."""
     tearDown, answer, units = tp.Poll.tearDown, tp.Poll.answer, tp.Poll.units
 
     def setUp(self):
@@ -119,12 +120,18 @@ class Watch(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "feature", self.wt], check=True, env=GIT_ENV)
         git(self.wt, "commit", "-q", "--allow-empty", "-m", "unit")
         self.head = git(self.wt, "rev-parse", "HEAD")
-        self.mark()
         with open(os.path.join(self.task, "state.json"), "w") as fh:
             json.dump({"units": [{"id": "U1", "status": "merge", "pr": PR, "worktree": self.wt}]}, fh)
+        self.mark()
 
-    def mark(self):
-        subprocess.run([sys.executable, RELATED, "mark"], cwd=self.wt, check=True, capture_output=True, env=GIT_ENV)
+    def mark(self, result="pass"):
+        """Record the quality gate's result at the worktree's HEAD."""
+        path = os.path.join(self.task, "state.json")
+        with open(path) as fh:
+            state = json.load(fh)
+        state["units"][0]["gates"] = {"quality": {"result": result, "commit": git(self.wt, "rev-parse", "HEAD")}}
+        with open(path, "w") as fh:
+            json.dump(state, fh)
 
     def pr(self, **kw):
         """Answer PR 7 at the worktree's head; a clean, mergeable PR with one green required check by default."""
@@ -137,7 +144,7 @@ class Watch(unittest.TestCase):
         gates = os.path.join(self.tmp.name, "gates.json")
         if not os.path.exists(gates):
             with open(gates, "w") as fh:
-                json.dump({"ready": ["base-drift", "blocking-resolved"], "enabled": {}}, fh)
+                json.dump({"ready": ["removed-callers", "blocking-resolved"], "enabled": {}}, fh)
         full = dict(GIT_ENV, DELIVERY_GH=self.gh, FAKE_GH_DIR=self.gh_dir, DELIVERY_GATES_CONFIG=gates)
         full.pop("DELIVERY_ROLE", None)
         full.update(env or {})
@@ -313,7 +320,7 @@ class Watch(unittest.TestCase):
         out = self.acted()
         (item,) = out["items"]
         self.assertEqual((item["kind"], item["id"]), ("unverified", self.head))
-        self.assertTrue(item["said"].startswith("NOT VERIFIED"), item)
+        self.assertTrue(item["said"].startswith("no test run at"), item)
         self.assertIsNone(out["events_file"], "nothing for the shepherd: the orchestrator verifies")
         self.mark()
         self.baseline()
@@ -366,7 +373,7 @@ class Watch(unittest.TestCase):
         return rev, comment(71, "In reply to review 61: settled in thread 11.", who="wongk")
 
     def test_the_loops_own_reply_to_a_review_does_not_wake_the_watch(self):
-        # ISS-12 attempt 3 PR #4: the PR comment answering a review woke the next wait as if a human wrote it.
+        # ISS-12 attempt 3 PR #7: the PR comment answering a review woke the next wait as if a human wrote it.
         rev, reply = self.answer_review()
         self.pr(reviews=[rev], comments=[reply])
         self.assertEqual(self.wait()["verdict"], "ready")
@@ -414,6 +421,156 @@ class Watch(unittest.TestCase):
         self.assertEqual(out["verdict"], "stuck", out)
         self.assertEqual([(i["id"], i["again_on_same_commit"]) for i in out["items"]], [("42", True)])
         self.assertIsNone(self.state())
+
+    def metadata(self, cid):
+        c = check_run(cid, name="pr-metadata-gates")
+        c["checkSuite"]["workflowRun"]["workflow"]["name"] = "PR Metadata Gates"
+        return c
+
+    def test_a_held_proof_keeps_the_watch_up_until_the_other_pr_merges(self):
+        # ISS-18 U3: the proof waited on purpose, and the loop ended stuck on it with nobody watching for comments.
+        self.answer(9, pull(number=9))
+        self.pr(checks=[green(), self.metadata(41)])
+        self.assertIn("needs --until-pr", self.cmd("hold")["error"])
+        self.assertIn("own PR", self.cmd("hold", "--until-pr", "7", "--reason", "r")["error"])
+        self.assertEqual(self.cmd("hold", "--until-pr", "9", "--reason", "it conflicts")["verdict"], "held")
+        self.start()
+        out = self.wait("3", "1", "--idle-limit", "0")
+        self.assertEqual((out["verdict"], out["proof_held_until"]), ("waiting", 9), out)
+        self.assertEqual(out["blockers"], ["required checks not passing: PR Metadata Gates / pr-metadata-gates (FAILURE)"])
+        self.assertIn("held until PR 9", self.noise()[0]["noise"])
+        self.pr(checks=[green(), self.metadata(41), self.metadata(42)], threads=[thread("T1", comment(11))])
+        self.assertEqual([i["kind"] for i in self.acted()["items"]], ["thread"], "a comment still acts")
+        self.baseline()
+        self.pr(checks=[check_run(43), self.metadata(42)], threads=[thread("T1", comment(11))])
+        self.assertEqual([i["id"] for i in self.acted()["items"]], ["43"], "and so does another failure")
+        self.baseline()
+        self.pr(checks=[green(), self.metadata(42)], threads=[thread("T1", comment(11))])
+        self.answer(9, pull(number=9, state="MERGED", merge_commit="c" * 40))
+        out = self.acted()
+        self.assertEqual([(i["kind"], i["id"], i["state"]) for i in out["items"]], [("proof_hold_over", "9", "MERGED")])
+        self.assertIsNone(out["events_file"])
+        self.baseline()
+        self.assertEqual(self.wait("3")["verdict"], "waiting", "said once")
+        self.assertIn("MERGED", self.cmd("hold", "--until-pr", "9", "--reason", "r")["error"])
+        self.assertFalse(self.cmd("hold", "--clear")["was_held"])
+
+    def test_a_missing_proof_is_asked_for_only_when_nothing_else_is_left(self):
+        # 28 proofs ran for 15 PRs: one after every push, each made worthless by the next review fix.
+        # The metadata check is itself required by the branch's rules (#23: it then counted as not reported).
+        with open(os.path.join(self.gh_dir, "rules.json"), "w") as fh:
+            json.dump([{"type": "required_status_checks", "parameters": {"required_status_checks": [
+                {"context": "test"}, {"context": "pr-metadata-gates"}]}}], fh)
+        self.pr(checks=[green(), self.metadata(41)], threads=[thread("T1", comment(11))])
+        self.start()
+        self.assertEqual([i["kind"] for i in self.acted()["items"]], ["thread"])
+        self.baseline()
+        self.pr(checks=[green(), self.metadata(41)], threads=[thread("T1", comment(11))])
+        self.assertEqual(self.wait("3")["verdict"], "waiting", "an open thread may still move the head")
+        self.pr(checks=[check_run(43), self.metadata(41)])
+        self.assertEqual([i["id"] for i in self.acted()["items"]], ["43"])
+        self.baseline()
+        self.pr(checks=[green(), self.metadata(41)])
+        out = self.acted()
+        self.assertEqual([(i["kind"], i["id"]) for i in out["items"]], [("proof_due", self.head)])
+        self.assertIsNone(out["events_file"])
+        self.baseline()
+        # Proved: the check's old failure and its next pass bring nothing back.
+        with open(os.path.join(self.gh_dir, "body-7.json"), "w") as fh:
+            json.dump("## Test plan\n\n" + proof_block(self.head), fh)
+        self.assertEqual(self.wait("3")["verdict"], "waiting")
+        done = dict(self.metadata(44), conclusion="SUCCESS")
+        self.pr(checks=[green(), self.metadata(41), done])
+        self.assertEqual(self.wait()["verdict"], "ready")
+
+    def test_a_head_the_human_left_untested_waits_for_their_label(self):
+        os.makedirs(os.path.join(self.task, "units", "U1"), exist_ok=True)
+        with open(os.path.join(self.task, "units", "U1", "proof-decision.json"), "w") as fh:
+            json.dump({"commit": self.head, "choice": "skip", "said": "skip", "block": "x"}, fh)
+        self.pr(checks=[green(), self.metadata(41)])
+        self.start()
+        out = self.wait("4", "1", "--idle-limit", "0")
+        self.assertEqual(out["verdict"], "waiting", out)
+        self.assertIn("untested-merge-approved", out["blockers"][-1])
+        self.pr(checks=[green(), self.metadata(41), dict(self.metadata(44), conclusion="SUCCESS")])
+        self.assertEqual(self.wait()["verdict"], "ready")
+
+    def github_rebased(self, text="unit\n"):
+        """The unit's one commit on main, and the PR's head: that commit rebased onto a moved main, writing `text`."""
+        def commit(name, body, msg):
+            with open(os.path.join(self.wt, name), "w") as fh:
+                fh.write(body)
+            git(self.wt, "add", name)
+            git(self.wt, "commit", "-q", "-m", msg)
+            return git(self.wt, "rev-parse", "HEAD")
+        origin = os.path.join(self.tmp.name, "o.git")
+        subprocess.run(["git", "init", "-q", "--bare", origin], check=True, env=GIT_ENV)
+        git(self.wt, "remote", "add", "origin", origin)
+        base = git(self.wt, "rev-parse", "HEAD")
+        mine = commit("a.ts", "unit\n", "unit work")
+        git(self.wt, "checkout", "-q", "-b", "main", base)
+        commit("b.ts", "main\n", "main moved")
+        git(self.wt, "checkout", "-q", "-b", "gh")
+        self.head = commit("a.ts", text, "unit work")
+        git(self.wt, "push", "-q", "origin", "main", "gh:feature")
+        git(self.wt, "checkout", "-q", "feature")
+        self.assertEqual(git(self.wt, "rev-parse", "HEAD"), mine)
+        with open(os.path.join(self.task, "state.json"), "w") as fh:
+            json.dump({"units": [{"id": "U1", "status": "merge", "pr": PR, "worktree": self.wt, "base": base,
+                                  "branch": "feature"}]}, fh)
+        self.answer(9, pull(number=9))
+        self.pr()
+
+    def test_a_held_pr_github_rebased_keeps_its_watch(self):
+        # ISS-14 U13: GitHub rebased the stack above a merged PR, and the held watch ended on `unverified`.
+        self.github_rebased()
+        self.cmd("hold", "--until-pr", "9", "--reason", "stacked on it")
+        self.start()
+        out = self.wait("4")
+        self.assertEqual((out["verdict"], out["blockers"]), ("waiting", ["held until PR 9 merges"]), out)
+        self.cmd("hold", "--clear")
+        (item,) = self.acted()["items"]
+        self.assertEqual(item["kind"], "unverified")
+        self.assertIn("unit-run.py rebase", item["said"])
+
+    def test_a_held_pr_keeps_its_watch_when_its_parent_is_pushed_again(self):
+        # ISS-14 U13: U7 was rebased and pushed after GitHub rebased U13 onto U7's earlier head.
+        self.github_rebased()
+        git(self.wt, "checkout", "-q", "main")
+        git(self.wt, "commit", "-q", "--amend", "-m", "main moved, pushed again")
+        git(self.wt, "push", "-q", "-f", "origin", "main")
+        git(self.wt, "checkout", "-q", "feature")
+        self.cmd("hold", "--until-pr", "9", "--reason", "stacked on it")
+        self.start()
+        out = self.wait("4")
+        self.assertEqual((out["verdict"], out["blockers"]), ("waiting", ["held until PR 9 merges"]), out)
+        self.cmd("hold", "--clear")
+        (item,) = self.acted()["items"]
+        self.assertNotIn("unit-run.py rebase", item["said"], "its base is not the parent's: a real rebase is due")
+
+    def test_a_held_pr_whose_head_holds_another_change_still_acts(self):
+        self.github_rebased(text="someone else's\n")
+        self.cmd("hold", "--until-pr", "9", "--reason", "stacked on it")
+        self.start()
+        (item,) = self.acted()["items"]
+        self.assertEqual(item["kind"], "unverified")
+        self.assertNotIn("unit-run.py rebase", item["said"])
+
+    def test_a_held_pr_is_never_ready(self):
+        self.answer(9, pull(number=9))
+        self.pr()
+        self.cmd("hold", "--until-pr", "9", "--reason", "it conflicts")
+        self.start()
+        self.assertEqual(self.wait("4")["verdict"], "waiting")
+
+    def test_a_hold_does_not_hide_a_metadata_failure_the_proof_does_not_explain(self):
+        self.answer(9, pull(number=9))
+        self.pr(checks=[green(), self.metadata(41)])
+        self.cmd("hold", "--until-pr", "9", "--reason", "it conflicts")
+        with open(os.path.join(self.gh_dir, "body-7.json"), "w") as fh:
+            json.dump("## Test plan\n\n" + proof_block(self.head), fh)
+        self.start()
+        self.assertEqual([i["id"] for i in self.acted()["items"]], ["41"])
 
     def test_an_optional_check_failing_again_is_noise_and_does_not_block(self):
         with open(os.path.join(self.gh_dir, "rules.json"), "w") as fh:

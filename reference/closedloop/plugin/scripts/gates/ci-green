@@ -103,19 +103,15 @@ GREEN_RUN = ("success", "skipped", "neutral")
 
 def candidate_problems(wt, mc, head, names):
     """Problems with CI on the merge commit `mc`, judged on the checks named `names`."""
-    runs, err = gh_in(wt, "api", f"repos/{{owner}}/{{repo}}/commits/{mc}/check-runs?per_page=100")
-    if not isinstance(runs, dict) or "check_runs" not in runs:
-        raise c.Uncomputable(f"gh api check-runs {mc[:12]}: {err[:300]}")
-    status, err = gh_in(wt, "api", f"repos/{{owner}}/{{repo}}/commits/{mc}/status")
-    if not isinstance(status, dict):
-        raise c.Uncomputable(f"gh api status {mc[:12]}: {err[:300]}")
+    runs = every_page(wt, f"repos/{{owner}}/{{repo}}/commits/{mc}/check-runs?per_page=100", "check_runs")
+    statuses = every_page(wt, f"repos/{{owner}}/{{repo}}/commits/{mc}/status?per_page=100", "statuses")
     seen, problems = {}, []
-    for r in runs["check_runs"]:
+    for r in runs:
         if r.get("name") in names:
             seen.setdefault(r["name"], []).append(
                 "pass" if r.get("status") == "completed" and r.get("conclusion") in GREEN_RUN
                 else f"{r.get('status')}/{r.get('conclusion')}")
-    for s in status.get("statuses") or []:
+    for s in statuses:
         if s.get("context") in names:
             seen.setdefault(s["context"], []).append("pass" if s.get("state") == "success" else s.get("state"))
     if not seen:
@@ -133,16 +129,23 @@ def candidate_problems(wt, mc, head, names):
     return problems
 
 
-def gh_in(cwd, *argv):
-    """gh(argv) run in the unit's worktree, so {owner}/{repo} resolve to its repository."""
+def every_page(cwd, path, key):
+    """The `key` rows of every page of one API listing, read in `cwd` so {owner}/{repo} resolve to its repository.
+
+    A merge commit can carry hundreds of check runs, so one page can miss every required one. A call that fails
+    part way is refused rather than judged on the pages it got."""
+    argv = [GH, "api", path, "--paginate", "--slurp"]
     try:
-        p = subprocess.run([GH, *argv], capture_output=True, text=True, timeout=GH_TIMEOUT, cwd=cwd)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise c.Uncomputable(f"gh {' '.join(argv)}: {e}")
+        raise c.Uncomputable(f"gh api {path}: {e}")
     try:
-        return json.loads(p.stdout), p.stderr
+        pages = json.loads(p.stdout) if p.returncode == 0 else None
     except ValueError:
-        return None, (p.stderr or p.stdout).strip()
+        pages = None
+    if not isinstance(pages, list) or not all(isinstance(g, dict) and isinstance(g.get(key), list) for g in pages):
+        raise c.Uncomputable(f"gh api {path}: {(p.stderr or p.stdout).strip()[:300]}")
+    return [row for g in pages for row in g[key]]
 
 
 if __name__ == "__main__":

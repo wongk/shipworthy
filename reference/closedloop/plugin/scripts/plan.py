@@ -19,7 +19,7 @@ LOCAL_ID = re.compile(r"\bADR-[\w-]+\b")
 
 def record_aliases(text):
     """{DOC-n: ADR-x} for each published record whose note names the local id it was drafted as
-    ("DOC-2 (ADR-1, approved: ...)"): the mapping the plan records when a record is published."""
+    ("DOC-3 (ADR-1, approved: ...)"): the mapping the plan records when a record is published."""
     out = {}
     for m in RECORD_NOTE.finditer(text):
         local = LOCAL_ID.search(m.group(2))

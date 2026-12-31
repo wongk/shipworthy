@@ -231,7 +231,7 @@ class Check(Repo):
         self.assertCheck(1, "with no escalation", escalations=[])
 
     def test_a_pr_metadata_failure_goes_to_the_release_engineer(self):
-        # ISS-11 PR #14: a PR Metadata Gates failure is not a code finding; the orchestrator fixed it outside the loop.
+        # ISS-11 PR #20: a PR Metadata Gates failure is not a code finding; the orchestrator fixed it outside the loop.
         self.runs(head="fail", base="pass")
         with open(self.events, "a") as fh:
             fh.write(json.dumps({"unit": "U1", "kind": "ci_failure", "id": "42", "metadata": True,
@@ -260,10 +260,20 @@ class Check(Repo):
         r.update(over)
         return r
 
-    def triage(self, disposition="fix", reason="real bug"):
+    def triage(self, disposition="fix", reason="real bug", evidence="a.ts:3"):
         self.put("triage.json", {"task_id": "T1", "unit_id": "U1", "round": 2, "review_commit": self.main,
                                  "items": [{"finding": "pr-thread-11", "disposition": disposition, "reason": reason,
-                                            "evidence": "a.ts:3"}]})
+                                            "evidence": evidence}]})
+
+    def test_a_description_fix_cites_its_field(self):
+        self.runs(head="fail", base="pass")
+        r = self.reply(cites="pr_summary.why", body="The PR description now says: it was broken.")
+        self.triage()
+        self.assertCheck(1, "cites the fix commit's SHA", replies=[r])
+        self.triage(evidence="pr_summary.why: say what broke")
+        self.assertCheck(0, replies=[r])
+        self.assertCheck(0, replies=[self.reply()])
+        self.assertCheck(1, "`cites` is pr_summary.why", replies=[dict(r, cites="pr_summary.highlights")])
 
     def test_replies(self):
         self.runs(head="fail", base="pass")
@@ -280,8 +290,34 @@ class Check(Repo):
         self.assertCheck(0, replies=[self.reply(disposition="decline", cites="triage",
                                                 body="Declined: null is excluded by the zod schema at the route.")])
 
+    def test_a_posted_reply_stands_on_the_ruling_it_was_written_from(self):
+        # ISS-17 U2: triage ran again, reworded a decline and called a fixed finding declined.
+        self.runs(head="fail", base="pass")
+        def archive(name):
+            os.replace(os.path.join(self.dir, "triage.json"), os.path.join(self.dir, name))
+        declined = self.reply(disposition="decline", cites="triage", body="Declined: the first wording.")
+        self.triage("decline", "the first wording")
+        archive("triage-r2.json")
+        self.triage("decline", "already fixed")
+        self.assertCheck(0, replies=[declined])
+        self.assertCheck(1, "says fix, triage said decline", replies=[self.reply()])
+        archive("triage-r3.json")
+        self.triage()
+        self.assertCheck(1, "says decline, triage said fix", replies=[declined])
+        self.assertCheck(0, replies=[declined, self.reply()])
+        archive("triage-r4.json")
+        self.triage("decline", "no further change")
+        self.assertCheck(0, replies=[self.reply()])
+
+    def test_a_reply_quotes_a_late_decline_without_the_loops_mark(self):
+        # PR #19: the public reply began "late: You are right about the code".
+        self.runs(head="fail", base="pass")
+        self.triage("decline", "late: raised and declined in round 2")
+        self.assertCheck(0, replies=[self.reply(disposition="decline", cites="triage",
+                                                body="raised and declined in round 2")])
+
     def test_a_reply_to_a_review_is_a_pr_comment_known_by_its_id(self):
-        # ISS-12 attempt 3 PR #4: a review has no thread, so the reply was a PR comment recorded with reply_id
+        # ISS-12 attempt 3 PR #7: a review has no thread, so the reply was a PR comment recorded with reply_id
         # null (this check refused the id without an in_reply_to_id to verify), and the next wait woke on it.
         self.runs(head="fail", base="pass")
         threads = self.get("pr-threads.json")
@@ -321,6 +357,7 @@ class ShepherdRole(unittest.TestCase):
         os.makedirs(os.path.join(self.wt, "packages", "database"))
         subprocess.run(["git", "init", "-q", self.wt], check=True, env=GIT_ENV)
         git(self.wt, "commit", "-q", "--allow-empty", "-m", "one")
+        git(self.wt, "checkout", "-q", "-b", "feature")
         bin_dir = os.path.join(self.tmp.name, "bin")
         self.log = os.path.join(self.tmp.name, "log", "calls.jsonl")
         os.makedirs(os.path.dirname(self.log))
@@ -356,6 +393,15 @@ class ShepherdRole(unittest.TestCase):
         with redirect_stdout(out):
             self.ur.cmd_role(a)
         return out.getvalue()
+
+    def test_no_role_starts_off_the_units_branch(self):
+        # ISS-17 U2: two roles were started on a worktree a gate had left detached at the base.
+        self.launcher()
+        git(self.wt, "checkout", "-q", "--detach")
+        with self.assertRaises(SystemExit) as e:
+            self.run_role()
+        self.assertIn("not on the unit's branch feature", str(e.exception))
+        self.assertFalse(os.path.exists(self.log), "nothing was launched")
 
     def launch(self):
         with open(self.log) as fh:

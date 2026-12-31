@@ -1,17 +1,16 @@
-"""What a unit's change is, byte for byte, and what it depends on.
+"""What a unit's change is, byte for byte.
 
 `patch_hash` is the verbatim identity of a reviewed patch (Revision 5.1: the Review gate records a verbatim hash of
 the patch, never a patch id, which ignores whitespace and line numbers). `change_id`/`same_change` say whether a
 rebased branch adds and removes the same lines; `only_rebased` also accepts git's own merge of the reviewed change
 into the new base. Either carries a review over a rebase; `automatic_merge` is what a rebase that needed more than git
-is compared with. `dependencies` and `drift` say whether changes on the base touched what a unit depends on.
+is compared with.
 
 CLI: `patches.py hash --worktree WT --base SHA [--commit SHA]` prints the patch hash the reviewer records.
 """
 import argparse
 import hashlib
 import os
-import posixpath
 import re
 import subprocess
 import sys
@@ -90,6 +89,27 @@ def only_rebased(wt, old_base, old_commit, new_base, new_commit):
     return clean and head.returncode == 0 and head.stdout.strip() == tree
 
 
+def moved_base(wt, base, commit, remote, target=None):
+    """The new base when `remote` is exactly the change base..commit moved by someone else's rebase, all its commits
+    kept: GitHub rebases the PRs above a merged one of its stack by itself. None when it is not, or when the new base is
+    not where `remote` leaves `target`. The base is counted back from `remote`, not read from the parent's branch: a
+    parent pushed again no longer holds it (ISS-14 U13)."""
+    def git(*argv):
+        p = subprocess.run(["git", "-C", wt, *argv], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else None
+    new = git("rev-parse", "-q", "--verify", f"{remote}~{git('rev-list', '--count', f'{base}..{commit}')}")
+    if target and new != git("merge-base", remote, target):
+        return None
+    if not new or new == git("rev-parse", base) or git("rev-parse", remote) == git("rev-parse", commit):
+        return None
+    if git("merge-base", "--is-ancestor", new, base) is not None:
+        return None  # the change already stands on a newer base than theirs
+    ours, theirs = (git("log", "--format=%s", f"{a}..{b}") for a, b in ((base, commit), (new, remote)))
+    if not ours or ours != theirs or git("rev-list", "--merges", f"{new}..{remote}") != "":
+        return None
+    return new if only_rebased(wt, base, commit, new, remote) else None
+
+
 def change_lines(diff):
     """{path: the added and removed lines, verbatim and in order} of a diff: hunk positions, context and index
     lines dropped, whitespace kept. Two diffs with equal change_lines make the same edit to the same files."""
@@ -109,57 +129,6 @@ def change_lines(diff):
 
 # Import specifiers that name a file relative to the importer. Bare package names and aliases do not resolve
 # here; the brief's read_first and the review's depends_on carry those.
-RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(?\s*|\brequire\(\s*|\bexport\s+[^'"]*?\bfrom\s+)['"](\.{1,2}/[^'"]+)['"]""")
-RESOLVE = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", "/index.ts", "/index.tsx",
-           "/index.js", "/index.mjs")
-CODE = re.compile(r"\.(?:[cm]?[jt]sx?)$")
-
-
-def files_at(wt, commit):
-    p = subprocess.run(["git", "-C", wt, "ls-tree", "-r", "--name-only", commit], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"git ls-tree {commit[:12]}: {p.stderr.strip()[:300]}")
-    return set(p.stdout.splitlines())
-
-
-def show(wt, commit, path):
-    p = subprocess.run(["git", "-C", wt, "show", f"{commit}:{path}"], capture_output=True)
-    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else ""
-
-
-def changed_files(wt, a, b, three_dot=True):
-    rng = f"{a}...{b}" if three_dot else f"{a}..{b}"
-    p = subprocess.run(["git", "-C", wt, "diff", "--name-only", "--no-renames", rng], capture_output=True, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"git diff --name-only {rng}: {p.stderr.strip()[:300]}")
-    return set(p.stdout.splitlines())
-
-
-def dependencies(wt, base, commit, extra=()):
-    """The repo-relative files a unit depends on: the files its change touches, the files those import by a
-    relative specifier (resolved at `commit`), and `extra` (the brief's read_first, the review's depends_on)."""
-    touched = changed_files(wt, base, commit)
-    tree = files_at(wt, commit)
-    deps = set(touched) | {e for e in extra if e}
-    for path in sorted(touched):
-        if not CODE.search(path) or path not in tree:
-            continue
-        here = posixpath.dirname(path)
-        for spec in RELATIVE_IMPORT.findall(show(wt, commit, path)):
-            stem = posixpath.normpath(posixpath.join(here, spec))
-            for suffix in RESOLVE:
-                if stem + suffix in tree:
-                    deps.add(stem + suffix)
-                    break
-    return deps
-
-
-def drift(wt, reviewed_base, target, deps):
-    """The dependency files changed on `target` since `reviewed_base` (sorted). Empty when the base did not move
-    or moved only elsewhere."""
-    if reviewed_base == target:
-        return []
-    return sorted(changed_files(wt, reviewed_base, target, three_dot=False) & set(deps))
 
 
 def glob_re(glob):

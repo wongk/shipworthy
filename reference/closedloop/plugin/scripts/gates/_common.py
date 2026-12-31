@@ -3,13 +3,18 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SCRIPTS)
 import support  # noqa: E402
+import tree_hold  # noqa: E402
 from support import same_sha  # noqa: E402
+
+
+MOVES_TREE = ("quality", "fail-proof")  # gates that check out the base or edit files while they judge
 
 
 def args():
@@ -19,7 +24,27 @@ def args():
     p.add_argument("--list", action="store_true", help="fail-proof: print the tests that need a proof")
     p.add_argument("--try", dest="try_", action="append", metavar="TEST_NAME",
                    help="fail-proof: run the named proof from proofs.json and print what it observed")
-    return p.parse_args()
+    a = p.parse_args()
+    if a.unit:
+        hold_tree(a)
+    return a
+
+
+def hold_tree(a):
+    """Hold the unit's worktree for this gate's life (tree_hold.py). Stderr, so a gate's own output stays its answer."""
+    try:
+        units = state(a.task_dir).get("units") or []
+    except (OSError, ValueError, AttributeError):
+        return  # the gate itself reports an unreadable record
+    wt = next((u.get("worktree") for u in units if u.get("id") == a.unit), None)
+    try:
+        said = tree_hold.hold(wt, os.path.basename(sys.argv[0]) in MOVES_TREE)
+    except tree_hold.Busy as e:
+        raise Uncomputable(f"{e} ({wt}): run the gates one after another")
+    except tree_hold.Stranded as e:
+        raise Uncomputable(str(e))
+    if said:
+        print(said, file=sys.stderr)
 
 
 def state(task_dir):
@@ -135,9 +160,9 @@ def bare_path(evidence):
 
 
 def names(finding, cid):
-    """True when a finding's id or text names cid as a whole token."""
+    """True when a finding's id, text or (a plan critic's) `where` names cid as a whole token."""
     pat = re.compile(r"(?<![\w-])" + re.escape(cid) + r"(?![\w-])")
-    return bool(pat.search(finding["id"]) or pat.search(finding["text"]))
+    return any(pat.search(finding.get(k) or "") for k in ("id", "text", "where"))
 
 
 def sided(st, uid, review_commit):
@@ -165,6 +190,9 @@ def finish(problems, ok_detail):
 
 def run(fn):
     """Run a gate body; an Uncomputable or crash exits 3 (uncomputable), never 0 or 1."""
+    # A stopped gate must unwind: `finally` puts the worktree back on its branch.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _: sys.exit(128 + n))
     try:
         fn()
     except SystemExit:

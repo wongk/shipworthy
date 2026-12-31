@@ -56,18 +56,25 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import amend  # noqa: E402
 import branch_facts as facts  # noqa: E402
 import budget  # noqa: E402
+import clearance  # noqa: E402
 import context_pack  # noqa: E402
 import github  # noqa: E402
+import patches  # noqa: E402
+import pr_proof  # noqa: E402
 import release  # noqa: E402
+import routing  # noqa: E402
+import runlog  # noqa: E402
 import sessions  # noqa: E402
 import stacking  # noqa: E402
 import support  # noqa: E402
 import testcode  # noqa: E402
+import tree_hold  # noqa: E402
 import unit_records  # noqa: E402
 from support import plugin_params as params, read_json_or_exit as read_json, same_sha, write_json  # noqa: E402
-from schemas import UNIT_TERMINAL, validate  # noqa: E402
+from schemas import UNIT_CLOSED, UNIT_TERMINAL, validate  # noqa: E402
 from sessions import sh  # noqa: E402
 from unit_records import archive_round, next_round, preserve  # noqa: E402
 
@@ -76,19 +83,21 @@ LAUNCHER = sessions.LAUNCHER
 TRANSITION = sessions.TRANSITION
 WORKTREES = sessions.WORKTREES
 # The implementer writes the code on opus: on sonnet at medium effort its first reviews found 4.2 defects per 1,000
-# lines, against 2.3 for gen-1 builds on opus and fable (24 and 147 PRs, measured 2026-12-22).
+# lines, against 2.3 for gen-1 builds on opus and fable (24 and 147 PRs, measured 2026-12-22). Its effort is on trial
+# (config/trials.json implementer-opus-medium).
 ROLE_TIER = {"implementer": "opus", "test-engineer": "sonnet", "reviewer": "opus", "triage": "opus",
              "pr-shepherd": "sonnet", "release-engineer": "haiku"}
 # Modes with less to do than their role's main job. A delta review reads only an interdiff over a full review (a large
 # one runs on the role's tier: session_tier); an acceptance re-check reads only the criteria against the new evidence;
 # the implementer's modes that build nothing apply named small fixes, move a branch or write a record.
 MODE_TIER = {"delta": "sonnet", "acceptance": "sonnet", "polish": "sonnet", "rebase": "sonnet", "respond": "sonnet",
-             "summary": "sonnet"}
+             "summary": "sonnet", "evidence": "sonnet"}
 # respond: the implementer accepts or contests each review finding (Revision 5.1); rebuttal: the reviewer answers
 # triage's push-back on a blocking finding; first: the test engineer writes the tests a brief marks tests-first,
 # before the implementer builds. summary: the implementer rewrites only verdict.json's pr_summary for an open PR, no
-# commit (ISS-6 #13: a reviewer's thread on the body's Breaking changes had no path at merge).
-ROLE_MODES = {"implementer": ("build", "rework", "polish", "rebase", "respond", "summary"),
+# commit (ISS-6 #17: a reviewer's thread on the body's Breaking changes had no path at merge). evidence: it
+# rewrites only the evidence and assumption text of verdict.json at an unchanged HEAD, which a re-check then judges.
+ROLE_MODES = {"implementer": ("build", "rework", "polish", "rebase", "respond", "summary", "evidence"),
               "reviewer": ("full", "delta", "acceptance", "rebuttal"), "test-engineer": ("hygiene", "first"),
               "pr-shepherd": ("route", "close"), "release-engineer": ("open", "metadata")}
 MODES = sorted({m for ms in ROLE_MODES.values() for m in ms} | {"contest"})  # contest: triage's, on gate contests
@@ -98,7 +107,7 @@ DENY = ["Bash(git push*)", "Bash(git reset*)", "Bash(git rebase*)", "Bash(git ch
         "WebFetch", "WebSearch", *sessions.CBM_WRITES,
         # The PR watch, and the ready label it alone writes, are the orchestrator's (watch.py also refuses to run
         # under DELIVERY_ROLE, which every role session carries).
-        "Bash(python3 */scripts/watch.py*)",
+        "Bash(python3 */scripts/watch.py*)", "Bash(python3 */scripts/pr_proof.py*)",
         *sessions.PARKING]
 FOREGROUND = ("You run headless: nothing wakes you once your turn ends. Run every command in the foreground "
               "(never run_in_background), wait for it, and end with your final message.")
@@ -109,7 +118,7 @@ ALLOW = ["Read", "Grep", "Glob", "Write", "Edit", "mcp__cbm", "Bash(git add *)",
          f"Bash({os.path.join(PLUGIN, 'scripts', 'gates')}/*)"]
 # The implementer moves and deletes files (a move is `git mv`; Write cannot create an empty directory).
 ROLE_EXTRA = {"reviewer": ["Skill", "Agent", "Task"],
-              "implementer": ["Bash(git mv *)", "Bash(git rm *)", "Bash(mkdir *)",
+              "implementer": ["Bash(git mv *)", "Bash(git rm *)", "Bash(mkdir *)", "Bash(date)",
                               # Web e2e: `pnpm e2e:host` first (covered by `pnpm *`: minutes, no image build);
                               # the containerized stack for what the host refuses (Clerk-gated, visual).
                               "Bash(e2e/run-containerized.sh *)", "Bash(./e2e/run-containerized.sh *)",
@@ -291,27 +300,43 @@ def restore_tests_first(task_dir, uid, wt):
              .get("test_edits") or []}
     restored = []
     for path, (asserts, to) in sorted(tests_first(task_dir, uid, wt).items()):
-        if path in edits:
+        names = testcode.tests_first_names(wt, to, path, edits)
+        if names is None:
             continue
+        def text_at(commit):
+            for name in reversed(names):
+                p = subprocess.run(["git", "-C", wt, "show", f"{commit}:{name}"], capture_output=True, text=True)
+                if p.returncode == 0:
+                    return p.stdout
+            return ""
         def holds(commit):
-            p = subprocess.run(["git", "-C", wt, "show", f"{commit}:{path}"], capture_output=True, text=True)
-            return p.returncode == 0 and all(ln in set(p.stdout.split("\n")) for ln in asserts)
+            return set(asserts) <= set(text_at(commit).split("\n"))
         if holds("HEAD"):
             continue
         # As it stood just before the first commit that cut one, so later edits that kept them stay.
-        later = git_out(wt, "rev-list", "--reverse", f"{to}..HEAD", "--", path)[1].split()
+        later = git_out(wt, "rev-list", "--reverse", f"{to}..HEAD", "--", *names)[1].split()
         cut = next((c for c in later if not holds(c)), None)
         good = f"{cut}^" if cut else to
-        full = os.path.join(wt, path)
+        full = os.path.join(wt, names[-1])
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w") as fh:
-            fh.write(subprocess.run(["git", "-C", wt, "show", f"{good}:{path}"], capture_output=True, text=True,
-                                    check=True).stdout)
-        restored.append(path)
+            fh.write(text_at(good))
+        restored.append(names[-1])
     if restored:
         sh("git", "-C", wt, "add", "--", *restored)
-        sh("git", "-C", wt, "commit", "-q", "-m", f"{state(task_dir)['task_id'].upper()}: restore tests-first tests "
-           "cut after the build", "--", *restored)
+        code, out = git_all(wt, "commit", "-q", "-m", f"{state(task_dir)['task_id'].upper()}: restore tests-first "
+                            "tests cut after the build", "--", *restored)
+        if code != 0:
+            # Never leave a refused restore staged: the next session would build on it.
+            sh("git", "-C", wt, "reset", "-q", "HEAD", "--", *restored)
+            for path in restored:
+                if git_out(wt, "cat-file", "-e", f"HEAD:{path}")[0] == 0:
+                    sh("git", "-C", wt, "checkout", "-q", "HEAD", "--", path)
+                else:
+                    os.unlink(os.path.join(wt, path))
+            sys.exit(f"restoring tests-first tests cut after the build ({', '.join(restored)}) was refused by the commit "
+                     "hook; the worktree is as it was. If the change was meant, list each file in verdict.json "
+                     f"test_edits with its criterion:\n{out[-1500:]}")
         for path in restored:
             print(f"RESTORED {path}: a tests-first test changes only through verdict.json test_edits")
     return restored
@@ -383,8 +408,13 @@ def cmd_worktree(a):
     u = unit(a.task_dir, a.unit)
     if u.get("worktree"):
         sys.exit(f"unit {a.unit} already has worktree {u['worktree']}")
+    parent = u.get("stacked_on") and unit(a.task_dir, u["stacked_on"])
+    if parent and parent["status"] not in UNIT_CLOSED and parent["status"] != "merge":
+        sys.exit(f"unit {a.unit} is stacked on {parent['id']}, which is {parent['status']}: cut its worktree once "
+                 f"{parent['id']}'s PR is open (merge), from the branch as it was reviewed")
+    onto = stacking.rebase_target(parent, default)
     sh("git", "-C", repo, "fetch", "-q", "origin", default)
-    base = sh("git", "-C", repo, "rev-parse", f"origin/{default}")
+    base = sh("git", "-C", repo, "rev-parse", f"origin/{default}" if onto == default else f"refs/heads/{onto}")
     branch = a.branch or f"delivery/{st['task_id'].lower()}-{a.unit.lower()}"
     wt = os.path.join(WORKTREES, f"{st['task_id'].lower()}-{a.unit.lower()}")
     os.makedirs(WORKTREES, exist_ok=True)
@@ -456,7 +486,6 @@ def carry_review(task_dir, uid, u, review):
     """Carry review.json over a rebase that only moved the change (patches.only_rebased): archive it, and write it
     again for HEAD with `carried_from`, `carried_base` and the new verbatim `patch_hash`. True when carried. A file
     main changed under the unit does not stop it: the build gates, CI and the merge queue test the result."""
-    import patches
     wt, base = u["worktree"], u["base"]
     old_base = review.get("carried_base") or review.get("base")
     old_commit = review.get("carried_from") or review.get("commit")
@@ -481,7 +510,6 @@ def rebased_basis(task_dir, uid, u, prior):
     """(base, tree) for a delta over `prior`, a reviewed commit a rebase took off the branch: the base it was reviewed
     on, and git's own merge of it into the unit's new base, which `git diff <tree> HEAD` compares with. (None, None)
     when no full or carried review of `prior` on another base is on record, or git cannot merge it."""
-    import patches
     wt = u["worktree"]
     for path in unit_records.newest_first(unit_dir(task_dir, uid), "review"):
         doc = read_json(path)
@@ -557,15 +585,45 @@ def git_out(wt, *argv):
     return p.returncode, p.stdout.strip()
 
 
+def git_all(wt, *argv):
+    """(exit code, stdout and stderr) of a git command in the worktree."""
+    p = subprocess.run(["git", "-C", wt, *argv], capture_output=True, text=True)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
 def rebase_path(task_dir, uid):
     return os.path.join(unit_dir(task_dir, uid), "rebase.json")
+
+
+def mid_rebase(task_dir, u):
+    """Is the unit's rebase still to be finished and recorded? A unit at merge in rebase mode always is; recording it
+    moves the unit's base off the one it started from."""
+    rec = read_json(rebase_path(task_dir, u["id"]))
+    return u["status"] == "merge" or bool(rec and not rec["finished"] and rec["old_base"] == u["base"])
+
+
+def unsettled(task_dir, u, head):
+    """What a unit at polish still has to settle at HEAD before a rebase, or None. Findings, fixes and evidence are
+    tied to the commit they were made at, and a review carried over a rebase goes straight to merge."""
+    d = unit_dir(task_dir, u["id"])
+    review, triage = read_json(os.path.join(d, "review.json")) or {}, read_json(os.path.join(d, "triage.json")) or {}
+    owed = owed_fixes(task_dir, u["id"], head)
+    if owed and not ledger_answers(task_dir, u["id"], owed):
+        return f"{len(owed)} fix(es) owed: run the implementer"
+    if not same_sha(review.get("commit") or "-", head) or review.get("carried_from"):
+        return None
+    if not owed and review.get("findings") and not same_sha(triage.get("review_commit") or "-", head):
+        return f"{len(review['findings'])} finding(s) of the review not triaged: advance to triage"
+    if routing.evidence_unchecked(review, read_json(os.path.join(d, EVIDENCE_REFRESH)) or {}):
+        return "evidence rewritten and not re-checked: run the reviewer"
+    return None
 
 
 def cmd_rebase(a):
     u = unit(a.task_dir, a.unit)
     wt, path = u.get("worktree"), rebase_path(a.task_dir, a.unit)
-    if u["status"] != "merge" or not wt:
-        sys.exit(f"unit {a.unit} is {u['status']}: only a unit at merge, with its worktree, is rebased")
+    if u["status"] not in ("merge", "polish") or not wt:
+        sys.exit(f"unit {a.unit} is {u['status']}: only a unit at merge or polish, with its worktree, is rebased")
     if a.abort:
         if not facts.rebase_in_progress(wt):
             sys.exit(f"no rebase in progress in {wt}")
@@ -576,15 +634,21 @@ def cmd_rebase(a):
     if facts.rebase_in_progress(wt):
         sys.exit(f"a rebase is already in progress in {wt}: run role --role implementer --mode rebase, or rebase --abort")
     prior = read_json(path)
-    if prior and not prior["finished"] and git_out(wt, "merge-base", "--is-ancestor", prior["onto"], "HEAD")[0] == 0:
+    if prior and not prior["finished"] and mid_rebase(a.task_dir, u) and git_out(wt, "merge-base", "--is-ancestor", prior["onto"], "HEAD")[0] == 0:
         return finish_rebase(a.task_dir, a.unit)  # it ended, and recording it failed: pick up there
     if git_out(wt, "status", "--porcelain")[1]:
         sys.exit(f"{wt} has uncommitted changes: refusing to rebase")
+    first = u["status"] == "polish" and unsettled(a.task_dir, u, git_out(wt, "rev-parse", "HEAD")[1])
+    if first:
+        sys.exit(f"unit {a.unit}: {first} first, then rebase; the rebase would lose it")
     target = stacking.rebase_target(u.get("stacked_on") and unit(a.task_dir, u["stacked_on"]),
                                     params()["repo"]["default_branch"])
     sh("git", "-C", wt, "fetch", "-q", "origin", target)
-    onto = sh("git", "-C", wt, "rev-parse", f"origin/{target}")
-    if git_out(wt, "merge-base", "--is-ancestor", onto, "HEAD")[0] == 0:
+    remote = f"origin/{u['branch']}"
+    theirs = git_out(wt, "fetch", "-q", "origin", u["branch"])[0] == 0 and patches.moved_base(
+        wt, u["base"], "HEAD", remote, f"origin/{target}")
+    onto = theirs or sh("git", "-C", wt, "rev-parse", f"origin/{target}")
+    if not theirs and git_out(wt, "merge-base", "--is-ancestor", onto, "HEAD")[0] == 0:
         sys.exit(f"{u['branch']} already contains origin/{target} at {onto[:12]}: nothing to rebase")
     changed = git_out(wt, "diff", "--name-only", u["base"], onto)[1].splitlines()
     rec = {"unit": a.unit, "onto": onto, "target": target, "old_base": u["base"],
@@ -592,9 +656,12 @@ def cmd_rebase(a):
            "commits": git_out(wt, "log", "--reverse", "--format=%s", f"{u['base']}..HEAD")[1].splitlines(),
            "bootstrap": any(os.path.basename(f) in BOOTSTRAP_INPUTS for f in changed),
            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    code, out = git_out(wt, "rebase", "--onto", onto, u["base"])
+    # GitHub already rebased the branch (the PRs above a merged one of its stack) and changed nothing else: take its
+    # commits. The same rebase made here would have other ids, and a second push, CI run and test proof (ISS-14 U13).
+    write_json(path, rec)  # before the branch moves: a run killed after it resumes above
+    code, out = git_out(wt, *(["reset", "-q", "--hard", remote] if theirs else ["rebase", "--onto", onto, u["base"]]))
     if code and not facts.rebase_in_progress(wt):
-        sys.exit(f"git rebase onto {onto[:12]}: exit {code}: {out[-800:]}")
+        sys.exit(f"git {'reset to ' + remote if theirs else 'rebase onto ' + onto[:12]}: exit {code}: {out[-800:]}")
     if code:
         rec["conflicts"] = git_out(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines()
     write_json(path, rec)
@@ -602,12 +669,16 @@ def cmd_rebase(a):
         print(f"rebase onto origin/{target} {onto[:12]} stopped on {len(rec['conflicts'])} conflicted file(s): "
               f"{', '.join(rec['conflicts'][:10])}\nnext: role --role implementer --mode rebase")
         return
+    if theirs:
+        print(f"GitHub had already rebased {u['branch']} onto {onto[:12]} and changed nothing else: the worktree is now at "
+              f"the PR's own head, {git_out(wt, 'rev-parse', 'HEAD')[1][:12]}, so there is nothing to push unless a gate "
+              "needs a fix. If the PR still conflicts, run rebase again once the unit is back at merge")
     finish_rebase(a.task_dir, a.unit)
 
 
 def finish_rebase(task_dir, uid):
     """Record a rebase that ended: every commit the unit had must still be there. The worktree's packages, database
-    and index come to the new base first, so a failure there leaves the unit at merge, and `rebase` resumes here."""
+    and index come to the new base first, so a failure there leaves the unit on its old base, and `rebase` resumes here."""
     u, path = unit(task_dir, uid), rebase_path(task_dir, uid)
     wt, rec = u["worktree"], read_json(path)
     if facts.rebase_in_progress(wt):
@@ -686,6 +757,11 @@ def role_mode(role, status, requested, after_delta=False):
         if status not in ("polish", "merge"):
             sys.exit(f"{role} --mode summary rewrites an open PR's summary: the unit must be at polish or merge; "
                      f"{status} is not")
+    elif requested == "evidence":
+        mode = requested
+        if status not in ("polish", "merge"):
+            sys.exit(f"{role} --mode evidence runs only on a unit at polish or merge, whose review covers HEAD; "
+                     f"{status} is not")
     else:
         mode = requested or {"rework": "rework", "polish": "polish"}.get(status, "build")
         # A PR fix waits for polish: an implementer at merge has nothing to do (ISS-13 U2: $0.28 for nothing).
@@ -700,36 +776,52 @@ def role_mode(role, status, requested, after_delta=False):
     if mode == "delta" and status not in ("polish", "merge") and not (after_delta and status == "review"):
         sys.exit(f"{role} --mode delta runs only on a unit at polish or merge, or back at review from a rework of a "
                  f"delta review's finding; {status} is not")
-    if mode == "acceptance" and status != "review":
-        sys.exit(f"{role} --mode acceptance runs only on a unit back at review from rework; {status} is not")
+    if mode == "acceptance" and status not in ("review", "polish"):
+        sys.exit(f"{role} --mode acceptance runs only on a unit back at review from rework, or at polish after "
+                 f"--mode evidence; {status} is not")
     return mode
 
 
 def acceptance_basis(task_dir, uid, u):
     """(review, None) when the unit is back at review from rework with HEAD still the commit of the review it
-    returns from (a full review, or an acceptance re-check resting on one): the rework changed only evidence, so
-    there is no new code to review. (None, why) otherwise."""
-    if u["status"] != "review" or not u.get("rework_rounds"):
+    returns from: the rework changed only evidence, so there is no new code to review. (None, why) otherwise. Any mode
+    of review will do: a delta rests on a full review of its own prior commit, and review-coverage checks both
+    (ISS-18 U2: a delta review's one finding was the operator's to decide, and no review could follow). A unit at
+    polish qualifies when its evidence was rewritten at HEAD (`--mode evidence`)."""
+    if u["status"] == "polish":
+        refresh = read_json(os.path.join(unit_dir(task_dir, uid), EVIDENCE_REFRESH)) or {}
+        if not u.get("worktree") or refresh.get("commit") != git_out(u["worktree"], "rev-parse", "HEAD")[1]:
+            return None, f"unit {uid} is at polish and its evidence was not rewritten at HEAD (--mode evidence)"
+    elif u["status"] != "review" or not u.get("rework_rounds"):
         return None, f"unit {uid} is not back at review from rework"
     review = read_json(os.path.join(unit_dir(task_dir, uid), "review.json"))
     if review is None or validate("review", review)[0]:
         return None, "no valid review.json to return from"
-    if review["mode"] not in ("full", "acceptance"):
-        return None, f"review.json is a {review['mode']} review: an acceptance re-check rests on a full review"
     if not u.get("worktree"):
         return None, "no worktree"
     head = sh("git", "-C", u["worktree"], "rev-parse", "HEAD")
     if not same_sha(review["commit"], head):
         return None, (f"HEAD {head[:12]} is not the reviewed commit {review['commit'][:12]}: the rework changed code, "
-                      "so it gets a full review")
+                      "so it gets a full or a delta review")
     return review, None
 
 
-def rebased(wt, branch, base):
+def merged_below(st, u):
+    """[(base, head)] of the merged units `u` was stacked on, nearest first."""
+    by_id, out = {x["id"]: x for x in st["units"]}, []
+    below = by_id.get(u.get("stacked_on"))
+    while below and below["status"] in ("merged", "reconciled") and (below["base"], below["head"]) not in out:
+        out.append((below["base"], below["head"]))
+        below = by_id.get(below.get("stacked_on"))
+    return out
+
+
+def rebased(wt, branch, base, below=()):
     """True when origin/<branch> is not an ancestor of HEAD but each of its own commits (those not on base) has a
     commit of the same subject in base..HEAD: the orchestrator's rebase, which the release engineer may push with
-    --force-with-lease (ISS-13 U2: nothing told it so, and it refused). A commit someone else pushed to the
-    branch has no counterpart, so it is never overwritten."""
+    --force-with-lease (ISS-13 U2: nothing told it so, and it refused). A stacked branch also carries the commits of
+    the units under it (`below`, as merged_below gives them), which reach main as one squash (ISS-14 U13). A commit
+    someone else pushed to the branch has no counterpart, so it is never overwritten."""
     def git(*argv):
         return subprocess.run(["git", "-C", wt, *argv], capture_output=True, text=True)
     remote = f"origin/{branch}"
@@ -738,7 +830,8 @@ def rebased(wt, branch, base):
     if git("merge-base", "--is-ancestor", remote, "HEAD").returncode == 0:
         return False
     theirs = git("log", "--format=%s", remote, f"^{base}").stdout.splitlines()
-    ours = set(git("log", "--format=%s", f"{base}..HEAD").stdout.splitlines())
+    ours = {s for start, end in [(base, "HEAD"), *below]
+            for s in git("log", "--format=%s", f"{start}..{end}").stdout.splitlines()}
     return bool(theirs) and all(s in ours for s in theirs)
 
 
@@ -772,9 +865,14 @@ def delta_prior(task_dir, uid):
     if review["mode"] == "delta":
         # A delta after a delta (a rework of a polish commit's finding) rewrites this round: keep the last one.
         preserve(task_dir, uid, "review")
-        return review["prior_commit"], review["round"] - 1, review["round"]
+        n = review["round"]
+        return review["prior_commit"], unit_records.full_round(d, review["prior_commit"], n - 1), n
     n = review["round"]
     archive_round(task_dir, uid, n)
+    under = unit_records.rests_on_delta(d, review)
+    if under:
+        # No full review covers this commit: the interdiff starts at the one the re-checked delta rests on.
+        return under["prior_commit"], unit_records.full_round(d, under["prior_commit"], under["round"] - 1), n + 1
     return review["commit"], n, n + 1
 
 
@@ -827,9 +925,13 @@ def owed_fixes(task_dir, uid, head):
     d = unit_dir(task_dir, uid)
     findings = unit_records.review_findings(d)
     out, seen = [], set()
+    # An acceptance re-check of HEAD carries forward every finding still open: one it dropped was settled by evidence.
+    review = read_json(os.path.join(d, "review.json")) or {}
+    rechecked = review.get("mode") == "acceptance" and same_sha(review.get("commit") or "-", head)
+    still_open = {f["id"] for f in review.get("findings") or []}
 
     def add(commit, fid, source, extra):
-        if fid in seen:
+        if fid in seen or (rechecked and (commit, fid) in findings and fid not in still_open):
             return
         seen.add(fid)
         f = findings.get((commit, fid)) or {}
@@ -844,6 +946,14 @@ def owed_fixes(task_dir, uid, head):
         if same_sha(commit or "-", head) and it.get("disposition") == "fix":
             add(commit, fid, "triage", {"pr_thread": fid not in {k[1] for k in findings if k[0] == commit}})
     return out
+
+
+def ledger_answers(task_dir, uid, owed):
+    """Whether the reviewer may re-check the fixes owed without a commit: verdict.json was corrected after they were
+    ruled (ledger_corrected), and no re-check has followed. A PR thread is no finding of the review, so it needs one."""
+    d = unit_dir(task_dir, uid)
+    review, refresh = (read_json(os.path.join(d, n)) or {} for n in ("review.json", EVIDENCE_REFRESH))
+    return bool(review) and routing.evidence_unchecked(review, refresh) and not any(o.get("pr_thread") for o in owed)
 
 
 def blocking_push_backs(task_dir, uid):
@@ -924,6 +1034,19 @@ def operator_rulings(task_dir, uid):
     return rulings
 
 
+def split_commits(st, uid):
+    """The commits a split has the unit's implementer take files from: the built work it takes over (its `split_from`),
+    and the base a unit that was cut puts files back to."""
+    out = []
+    for u in (st or {}).get("units") or []:
+        cut = u.get("split_from") or {}
+        if u["id"] == uid and cut:
+            out += [cut["commit"], cut["base"]]
+        elif cut.get("unit") == uid:
+            out += [cut["base"]]
+    return list(dict.fromkeys(out))
+
+
 def permissions(role, task_dir, uid, wt, mode=None, pr_open=False):
     """(allowed, disallowed) tool rules for one role's session. pr_open: the unit's PR is already open."""
     allow, deny = list(ALLOW), list(DENY)
@@ -943,7 +1066,9 @@ def permissions(role, task_dir, uid, wt, mode=None, pr_open=False):
             deny += GH_DENY[role] + EDIT_DENY
         else:
             deny += GH_DENY[role] + GH_DENY_MODE.get((role, mode), [])
-    if (role, mode) == ("implementer", "summary"):
+    if role == "implementer" and mode in ("build", "rework", "polish"):
+        allow += [f"Bash(git restore --source={c} *)" for c in split_commits(read_json(os.path.join(task_dir, "state.json")), uid)]
+    if role == "implementer" and mode in ("summary", "evidence"):
         tree = "/" + os.path.abspath(wt) + "/**"
         deny += ["Bash(git add*)", "Bash(git commit*)", "Bash(git push*)", f"Write({tree})", f"Edit({tree})"]
     if role == "pr-shepherd":
@@ -1082,6 +1207,7 @@ def contest_rulings_missing(task_dir, uid, contests):
 
 
 LOCAL_FAILURE = "local-failure.json"
+EVIDENCE_REFRESH = "evidence-refresh.json"  # the ledger evidence rewritten at a commit (--mode evidence)
 LOCAL_TIMEOUT = 1800
 
 
@@ -1196,9 +1322,10 @@ def choose_mode(a, u):
     """(mode, review.json as read, rework_review's record or None) for the run; None when a rebase left the reviewed change identical and the
     review carries over, so no reviewer runs."""
     requested = a.mode
-    if a.role == "reviewer" and not requested and u["status"] == "review" and acceptance_basis(a.task_dir, a.unit, u)[0]:
+    if a.role == "reviewer" and not requested and u["status"] in ("review", "polish") and acceptance_basis(a.task_dir, a.unit, u)[0]:
         requested = "acceptance"
     current = read_json(os.path.join(unit_dir(a.task_dir, a.unit), "review.json")) or {}
+    under = unit_records.rests_on_delta(unit_dir(a.task_dir, a.unit), current)
     if a.role == "reviewer" and u["status"] == "polish" and requested in (None, "delta") and u.get("worktree") and \
             current.get("commit") and off_branch(u["worktree"], current["commit"]):
         # A rebase rewrote the reviewed commit. When it only moved the change, the review carries over and no reviewer
@@ -1208,7 +1335,7 @@ def choose_mode(a, u):
         if carry_review(a.task_dir, a.unit, u, current):
             return None
         prior = current["prior_commit"] if current.get("mode") == "delta" and not current.get("carried_from") \
-            else current["commit"]
+            else (under or {}).get("prior_commit") or current["commit"]
         if rebased_basis(a.task_dir, a.unit, u, prior)[0]:
             print(f"the rebase changed more than the base of {current['commit'][:12]}: delta review of what it changed")
             requested = "delta"
@@ -1217,7 +1344,8 @@ def choose_mode(a, u):
                   "an earlier base is on record: full review")
             requested = "full"
     rereview = None
-    after_delta = a.role == "reviewer" and u["status"] == "review" and current.get("mode") == "delta"
+    after_delta = a.role == "reviewer" and u["status"] == "review" and \
+        (current.get("mode") == "delta" or bool(under))
     if a.role == "reviewer" and requested is None and u["status"] == "review" and not after_delta:
         # A rework is reviewed as its interdiff over the full review it answers, like a polish. A second full review
         # reads the whole unit again: 128 of 159 findings of repeated ones were on code no commit had changed, most
@@ -1235,7 +1363,8 @@ def choose_round(a, u, run):
     mode, current = run.mode, run.current
     head = git_out(u["worktree"], "rev-parse", "HEAD")[1] if os.path.isdir(u.get("worktree") or "") else ""
     run.owed = owed = owed_fixes(a.task_dir, a.unit, head) if u["status"] in ("review", "polish") else []
-    if a.role == "reviewer" and mode in ("full", "delta") and owed:
+    if a.role == "reviewer" and (mode in ("full", "delta") or u["status"] == "polish") and owed and \
+            not (mode == "acceptance" and ledger_answers(a.task_dir, a.unit, owed)):
         sys.exit(f"{len(owed)} fix(es) owed at HEAD {head[:12]} are not made "
                  f"({', '.join(o['finding'] + ' ' + o['source'] for o in owed)}): nothing was committed since they "
                  "were accepted or ruled, so a review would read the same commit again. Run the implementer "
@@ -1263,7 +1392,7 @@ def choose_round(a, u, run):
               "no /code-review:deep")
     if mode == "rebase":
         rec = read_json(rebase_path(a.task_dir, a.unit))
-        if not rec or not u.get("worktree") or (u["status"] == "merge") != facts.rebase_in_progress(u["worktree"]):
+        if not rec or not u.get("worktree") or mid_rebase(a.task_dir, u) != facts.rebase_in_progress(u["worktree"]):
             sys.exit("implementer --mode rebase finishes what unit-run.py rebase started: run that first")
     if mode == "metadata" and not u.get("pr"):
         sys.exit("release-engineer --mode metadata edits an open PR; the unit has none")
@@ -1292,12 +1421,23 @@ def ready_worktree(a, u, mode):
     wt = u["worktree"]
     if not wt:
         sys.exit("no worktree: run unit-run.py worktree first")
+    try:
+        said = tree_hold.settle(wt)
+    except tree_hold.Busy:
+        sys.exit(f"a gate still runs in {wt}: wait for it, or stop it, before a role works there")
+    except tree_hold.Stranded as e:
+        sys.exit(str(e))
+    off = tree_hold.on_branch(wt, u.get("branch"))
+    if said:
+        print(said)
+    if off:
+        sys.exit(f"{a.role} not started: {off}")
     idx_path = os.path.join(unit_dir(a.task_dir, a.unit), "index.json")
     if not os.path.exists(idx_path):
         sys.exit("no index: run unit-run.py worktree or reindex first")
     with open(idx_path) as fh:
         idx = json.load(fh)
-    if not (mode == "rebase" and u["status"] == "merge"):  # mid-rebase, finish_rebase does it
+    if not (mode == "rebase" and mid_rebase(a.task_dir, u)):  # mid-rebase, finish_rebase does it
         follow_branch_database(a.task_dir, a.unit, wt)
     return wt, idx
 
@@ -1316,12 +1456,12 @@ def delta_brief(a, u, run):
 
 
 def acceptance_brief(a, u, run):
-    return dict(prior_commit=run.prior, prior_review=unit_records.archived(a.unit, "review", run.prior_round),
+    return dict(**({"fixes": run.owed} if run.owed else {}), prior_commit=run.prior, prior_review=unit_records.archived(a.unit, "review", run.prior_round),
                 prior_triage=unit_records.archived(a.unit, "triage", run.prior_round))
 
 
 def rebase_brief(a, u, run):
-    return {"rebase": f"units/{a.unit}/rebase.json", "rebase_in_progress": u["status"] == "merge"}
+    return {"rebase": f"units/{a.unit}/rebase.json", "rebase_in_progress": mid_rebase(a.task_dir, u)}
 
 
 def triage_brief(a, u, run):
@@ -1342,6 +1482,7 @@ def contest_brief(a, u, run):
 
 def fixes_brief(a, u, run):
     # Every fix owed, not only triage's: under accept/contest triage lists only the contested findings.
+    run.verdict_before = read_json(os.path.join(unit_dir(a.task_dir, a.unit), "verdict.json"))
     return dict(fixes=run.owed, from_merge=post_pr(a.task_dir, a.unit, u))
 
 
@@ -1366,6 +1507,20 @@ def summary_brief(a, u, run):
     return out
 
 
+def evidence_brief(a, u, run):
+    """Also keeps verdict.json as it was, which the check after the session compares with."""
+    if not a.facts:
+        sys.exit("implementer --mode evidence needs --facts: which rows are out of date, and what now shows each claim")
+    review = read_json(os.path.join(unit_dir(a.task_dir, a.unit), "review.json")) or {}
+    head = git_out(run.wt, "rev-parse", "HEAD")[1]
+    if not same_sha(review.get("commit"), head):
+        sys.exit(f"the review does not cover HEAD {head[:12]}: new commits go through polish, not --mode evidence")
+    run.summary_before = read_json(os.path.join(unit_dir(a.task_dir, a.unit), "verdict.json"))
+    return {"evidence_only": (f"Rewrite only `criteria[].evidence` and `assumptions[].text` in units/{a.unit}/verdict.json "
+                              "where they are out of date at HEAD; change no claim, id or other field and no file in "
+                              "the worktree, and commit nothing"), "facts": a.facts}
+
+
 def rebuttal_brief(a, u, run):
     pushed = blocking_push_backs(a.task_dir, a.unit)
     if not pushed:
@@ -1377,7 +1532,7 @@ def rebuttal_brief(a, u, run):
 # shared, and only by the implementer.
 MODE_BRIEF = {"delta": delta_brief, "acceptance": acceptance_brief, "rebase": rebase_brief, None: triage_brief,
               "contest": contest_brief, "rework": fixes_brief, "polish": fixes_brief, "respond": respond_brief,
-              "summary": summary_brief, "rebuttal": rebuttal_brief}
+              "summary": summary_brief, "evidence": evidence_brief, "rebuttal": rebuttal_brief}
 
 
 def role_message(a, p, u, run, idx):
@@ -1403,26 +1558,74 @@ def role_message(a, p, u, run, idx):
     rulings = operator_rulings(a.task_dir, a.unit)
     if rulings:
         message["operator_rulings"] = rulings
+    amended = amend.rulings(a.task_dir)
+    if amended:
+        # ISS-30: the ticket kept a speed limit the operator had replaced after the plan was written.
+        message["requirement_rulings"] = {
+            "rulings": [{k: r[k] for k in ("issue", "edits", "ruling", "at")} for r in amended],
+            "how": "The operator changed these requirements after the requirements step, and the ticket now carries the "
+                   "`new` text. Where the plan, brief.json or an acceptance criterion still says the `old`, the new text "
+                   "is the requirement: build to it, and judge by it. The outdated wording itself is not a defect, a "
+                   "question or a reason to re-plan. Criterion ids stay as the brief numbers them."}
+    default = p["repo"]["default_branch"]
+    tip, changed = facts.rules_changed(wt, default)
+    if changed:
+        # ISS-35 U1: a reviewer's request was declined on a comment ban that main had replaced 90 minutes before.
+        message["newer_rules"] = {"files": changed, "how": (
+            f"{default} changed these rule files after this branch forked, so your worktree's copies, and any already in "
+            f"your context, are out of date. Read what changed with `git diff HEAD...{tip} -- <file>` and the whole file "
+            f"with `git show {tip}:<file>`. {default}'s text is the rule: follow it, and cite only it. Where it names a "
+            "script or gate your worktree does not have, use the worktree's.")}
     if (p.get("context_pack") or {}).get("enabled") and os.path.exists(os.path.join(unit_dir(a.task_dir, a.unit), "brief.json")):
         # One pack per unit, built before its first role session and rebuilt only when the brief or base changed.
         pack = context_pack.ensure(a.task_dir, a.unit)[0]
         message["context_pack"] = os.path.relpath(pack, a.task_dir)
     run.stem = stem = f"{a.role}{'-' + mode if mode else ''}-r{run.rnd}-{int(time.time())}"
+    if a.role == "implementer" and mode in ("build", "rework", "polish"):
+        before = left_behind(a.task_dir, a.unit, wt)
+        if before:
+            message["previous_session"] = before
     if a.role in GH_ALLOW:
         message.update(branch=u.get("branch"), pr=u.get("pr"), depends_on=[
             {k: d.get(k) for k in ("id", "status", "branch", "pr")}
             for d in state(a.task_dir)["units"] if d["id"] in (u.get("depends_on") or [])])
-    if a.role == "release-engineer" and mode == "open" and u.get("branch") and rebased(wt, u["branch"], u["base"]):
+    if a.role == "release-engineer" and mode == "open" and u.get("branch") and \
+            rebased(wt, u["branch"], u["base"], merged_below(state(a.task_dir), u)):
         message["rebased"] = ("the orchestrator rebased this unit onto its base: the remote branch is not an "
-                              "ancestor of HEAD and every remote commit is on HEAD's branch")
+                              "ancestor of HEAD and every remote commit is on HEAD's branch or a merged unit's under it")
     if mode == "route":
         message["events"] = unit_events(a.task_dir, a.unit, a.events, stem)
     if a.role == "test-engineer" and mode == "hygiene":
         restore_tests_first(a.task_dir, a.unit, wt)
-        kept = sorted(tests_first(a.task_dir, a.unit, wt))
+        kept = sorted(testcode.names_since(wt, to, path)[-1]
+                      for path, (_, to) in tests_first(a.task_dir, a.unit, wt).items())
         if kept:
             message["tests_first"] = kept
     return message
+
+
+def left_behind(task_dir, uid, wt):
+    """What the implementer session before this one left unfinished, or None: it was killed at its time limit, stopped
+    before it with status `partial`, or left files uncommitted. ISS-37 U1's killed session left its own test mutation
+    in a production file, and nothing told the next one."""
+    d = unit_dir(task_dir, uid)
+    metas = [m for m in map(read_json, glob.glob(os.path.join(d, "runs", "implementer-*.meta.json"))) if m]
+    if not metas:
+        return None
+    last = max(metas, key=lambda m: m.get("started_at") or "")
+    killed = last.get("killed") and not last["killed"].get("finished")
+    partial = (read_json(os.path.join(d, "verdict.json")) or {}).get("status") == "partial"
+    dirty = git_out(wt, "status", "--porcelain")[1].splitlines()
+    if not (killed or partial or dirty):
+        return None
+    out = {"ended": "killed at its time limit" if killed else "stopped before its time limit, with work left" if partial
+           else "ended with files uncommitted", "started_at": last.get("started_at"), "uncommitted": dirty}
+    if last.get("head"):
+        out["commits"] = git_out(wt, "log", "--oneline", f"{last['head']}..HEAD")[1].splitlines()
+    if dirty:
+        out["warning"] = ("nobody checked the uncommitted files, and one may hold a deliberate mutation or a debug edit: "
+                          "read `git diff` of each before you build on it or commit it, and restore what is not the work")
+    return out
 
 
 def plan_role(a):
@@ -1467,23 +1670,40 @@ def role_command(a, run):
         write_json(spath, sandbox)
         # e.g. no Chromium in it: the test engineer leaves e2e proofs to the orchestrator
         run.message["sandboxed"] = True
+    if a.role == "implementer" and mode in ("build", "rework", "polish"):
+        at = [time.strftime("%H:%M", time.localtime(time.time() + s))
+              for s in (sessions.ROLE_TIMEOUT - sessions.WRAP_UP, sessions.ROLE_TIMEOUT)]
+        run.message["time_limit"] = {"wrap_up_at": at[0], "killed_at": at[1], "clock": "local time, as `date` prints it"}
     cmd = sessions.command(LAUNCHER, a.role, run.model, allow, deny, [os.path.abspath(a.task_dir), PLUGIN],
                            settings=spath, brief=run.message)
     return cmd, env
+
+
+def finished_work(a, run, t0):
+    """Whether an implementer killed at its limit had finished: this session's verdict.json says done at HEAD, and the
+    worktree is clean (ISS-19 U6, ISS-35 U1: both sat in a last test run the quality gate repeats)."""
+    path = os.path.join(unit_dir(a.task_dir, a.unit), "verdict.json")
+    if a.role != "implementer" or not os.path.exists(path) or os.path.getmtime(path) < t0:
+        return False
+    v = read_json(path) or {}
+    head, dirty = git_out(run.wt, "rev-parse", "HEAD"), git_out(run.wt, "status", "--porcelain")
+    return v.get("status") == "done" and head[0] == dirty[0] == 0 and same_sha(v.get("commit") or "", head[1]) and not dirty[1]
 
 
 def launch_role(a, run, cmd, env):
     """(process, start time) of the session, after the budget gate and its run record; records a test engineer's
     span, and exits on a session killed at the timeout."""
     mode, wt = run.mode, run.wt
-    budget.gate_launch(a.task_dir, a.unit, a.role)  # parks the unit at a limit when params limits.enforce is on
+    budget.gate_launch(a.task_dir, a.unit, a.role)  # stops at a limit params limits.enforce lists
     runs = run_record(a.task_dir, a.unit, run.stem, {"role": a.role, "mode": mode, "tier": run.tier,
                                                      "model": run.model, "effort": role_effort(a.role), "round": run.rnd,
                                                      "prior_commit": run.prior, "started_at": run.started,
+                                                     "head": git_out(wt, "rev-parse", "HEAD")[1] or None,
                                                      "plugin": git_out(PLUGIN, "rev-parse", "HEAD")[1] or None,
-                                                     **({"rereview": run.rereview} if run.rereview else {})})
+                                                     **({"rereview": run.rereview} if run.rereview else {}),
+                                                     **({"description_fixes": []} if mode == "summary" else {})})
     print(f"{a.role}{' ' + mode if mode else ''} ({run.tier}) in {wt}")
-    run.before = worktree_snapshot(wt) if a.role == "pr-shepherd" or mode == "summary" else None
+    run.before = worktree_snapshot(wt) if a.role == "pr-shepherd" or mode in ("summary", "evidence") else None
     run.te_from = git_out(wt, "rev-parse", "HEAD")[1] if a.role == "test-engineer" else None
     t0 = time.time()
     try:
@@ -1493,8 +1713,17 @@ def launch_role(a, run, cmd, env):
             test_engineer_run(a.task_dir, a.unit, mode, run.te_from, git_out(wt, "rev-parse", "HEAD")[1])
         with open(os.path.join(runs, run.stem + ".err"), "w") as fh:
             fh.write((e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or ""))
+        done = finished_work(a, run, t0)
+        runlog.record_killed(os.path.join(runs, run.stem), sessions.TRANSCRIPTS, wt, t0, time.time(),
+                             **({"finished": True} if done else {}))
+        if done:
+            note = (f"killed after {sessions.ROLE_TIMEOUT // 60} minutes with its work finished: verdict.json is done at "
+                    "HEAD and the worktree is clean, so the gates decide")
+            print(f"{a.role}: {note}")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": note}), ""), t0
         sys.exit(f"{a.role}: killed after {sessions.ROLE_TIMEOUT // 60} minutes; read units/{a.unit}/verdict.json "
-                 "and the worktree to see what it finished, then rerun the role")
+                 "and the worktree to see what it finished, then rerun the role"
+                 + (": its brief will name the commits and uncommitted files left" if a.role == "implementer" else ""))
     if run.te_from:
         test_engineer_run(a.task_dir, a.unit, mode, run.te_from, git_out(wt, "rev-parse", "HEAD")[1])
     sessions.save(runs, run.stem, proc)
@@ -1527,7 +1756,46 @@ def summary_only(a, run):
         write_json(vpath, run.summary_before)
         sys.exit("implementer --mode summary left pr_summary.breaking_changes empty: write the unit's own "
                  "contract changes, or `None.`; verdict.json is restored, rerun")
+    # What the pr guard reads before the shepherd may answer a description fix (release.description_problems).
+    meta = os.path.join(unit_dir(a.task_dir, a.unit), "runs", run.stem + ".meta.json")
+    write_json(meta, dict(read_json(meta) or {}, description_fixes=[
+        o["finding"] for o in run.message.get("description_fixes") or []]))
     print("implementer summary: pr_summary rewritten; run the release engineer's metadata mode to update the PR")
+    return True
+
+
+def evidence_only(a, run):
+    """verdict.json is restored unless the session changed only evidence and assumption text; the rewrite is recorded
+    at HEAD, which opens merge -> polish for the acceptance re-check (routing.evidence_unchecked)."""
+    d = unit_dir(a.task_dir, a.unit)
+    vpath, before = os.path.join(d, "verdict.json"), run.summary_before
+
+    def rest(doc):
+        out = dict(doc or {})
+        for key, field in (("criteria", "evidence"), ("assumptions", "text")):
+            out[key] = [{k: v for k, v in row.items() if k != field} for row in out.get(key) or []]
+        return out
+    why = None
+    try:
+        with open(vpath) as fh:
+            after = json.load(fh)
+        errors = validate("verdict", after)[0]
+        if worktree_snapshot(run.wt) != run.before or rest(after) != rest(before):
+            why = "changed more than evidence and assumption text"
+        elif errors:
+            why = f"left verdict.json invalid ({errors[0]})"
+        elif after == before:
+            why = "changed nothing"
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        why = f"left verdict.json unreadable ({e})"
+    if why:
+        write_json(vpath, before)
+        sys.exit(f"implementer --mode evidence {why}: verdict.json is restored; discard any worktree change and rerun")
+    review = read_json(os.path.join(d, "review.json"))
+    write_json(os.path.join(d, EVIDENCE_REFRESH), {"commit": run.before[0], "round": review["round"], "at": run.started})
+    at_merge = unit(a.task_dir, a.unit)["status"] == "merge"
+    print("implementer evidence: the ledger's evidence is rewritten and unchecked. Next: "
+          + ("transition.py advance --to polish, " if at_merge else "") + "the reviewer (acceptance mode), advance --to merge, then the release engineer's metadata mode")
     return True
 
 
@@ -1553,8 +1821,83 @@ def pr_body_current(a, run):
         sys.exit(f"release-engineer: {stale}")
 
 
+def pushed(a, run):
+    """An open run that ends without the PR at the worktree's HEAD exits non-zero: ISS-19 U2's stopped at a refused
+    preflight and exited 0, and the shepherd and the watch were started with nothing pushed."""
+    pr = unit(a.task_dir, a.unit).get("pr")
+    if not pr:
+        sys.exit("release-engineer: no PR was opened or recorded: its report above says why. Start nothing else on it")
+    head = sh("git", "-C", run.wt, "rev-parse", "HEAD")
+    try:
+        live = github.gh_json(["pr", "view", str(pr), "--json", "headRefOid"], run.wt).get("headRefOid") or "unknown"
+    except github.GhError as e:
+        sys.exit(f"release-engineer: cannot read PR {pr} to confirm the push: {e}")
+    if live != head:
+        sys.exit(f"release-engineer: PR {pr} is at {live[:12]}, not at the worktree's {head[:12]}: nothing was pushed. Its "
+                 "report above says why. Start nothing else on it")
+
+
+def test_proof_owed(a, run):
+    """Say whether the PR still needs the repo's test proof, which only the orchestrator's session can run."""
+    try:
+        why = pr_proof.owed(a.task_dir, a.unit)
+    except github.GhError as e:
+        why = f"cannot tell ({e})"
+    if why:
+        print(f"TEST PROOF OWED: {why}. Start the watch now, not the proof: the proof runs last, and the watch returns "
+              "`act` with a `proof_due` item when nothing else is left on the PR")
+
+
 def rebase_finished(a, run):
     finish_rebase(a.task_dir, a.unit)
+
+
+def responses_answer_the_review(a, run):
+    """responses.json is valid and of the current review when the session ends. An accept needs no reason or evidence,
+    so one that leaves them out gets them empty; anything else wrong is set aside, so it is never archived as the
+    round's answers (ISS-33 U1: ten accepts without `evidence` failed triage, then blocked the next round)."""
+    d = unit_dir(a.task_dir, a.unit)
+    path = os.path.join(d, "responses.json")
+    try:
+        with open(path) as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        sys.exit(f"implementer --mode respond wrote no units/{a.unit}/responses.json: rerun it")
+    except ValueError as e:
+        sys.exit(f"implementer --mode respond: responses.json is not JSON ({e}); set aside as "
+                 f"{unit_records.reject(a.task_dir, a.unit, 'responses')}: rerun it")
+    items = doc.get("items") if isinstance(doc, dict) else None
+    bare = [i for i in items if isinstance(i, dict) and i.get("response") == "accept"
+            and any(i.get(k) is None for k in ("reason", "evidence"))] if isinstance(items, list) else []
+    for i in bare:
+        i.update({k: "" for k in ("reason", "evidence") if i.get(k) is None})
+    if bare:
+        write_json(path, doc)
+    errors = validate("responses", doc)[0]
+    if errors:
+        sys.exit(f"implementer --mode respond: responses.json is invalid ({'; '.join(errors[:3])}); set aside as "
+                 f"{unit_records.reject(a.task_dir, a.unit, 'responses')}: rerun it")
+    if not same_sha(doc["review_commit"], (run.current or {}).get("commit") or "-"):
+        sys.exit(f"implementer --mode respond: responses.json answers the review of {doc['review_commit'][:12]}, not "
+                 "the current one: rerun it")
+
+
+def ledger_corrected(a, run):
+    """A polish that corrected verdict.json and committed nothing: the fixes may have asked only for its words, so it is
+    recorded for an acceptance re-check, where the reviewer keeps any fix that needs code (ISS-17 U6: a commit would
+    have made the timings the text reports out of date, and no review could run without one)."""
+    d = unit_dir(a.task_dir, a.unit)
+    review, after = (read_json(os.path.join(d, n)) or {} for n in ("review.json", "verdict.json"))
+    head, status = worktree_snapshot(run.wt)
+
+    def words(doc):
+        return {k: v for k, v in (doc or {}).items() if k != "commit"}
+    if not run.owed or any(o.get("pr_thread") for o in run.owed) or status or \
+            not same_sha(review.get("commit") or "-", head) or words(after) == words(run.verdict_before):
+        return
+    write_json(os.path.join(d, EVIDENCE_REFRESH), {"commit": head, "round": review["round"], "at": run.started})
+    print("implementer polish: no commit, and verdict.json was corrected. Next: the reviewer (acceptance mode), which "
+          "keeps any fix that needs code")
 
 
 def questions_in_policy(a, run):
@@ -1566,15 +1909,47 @@ def questions_in_policy(a, run):
                  "to name the policy row each blocking question falls under")
 
 
+def over_cap(wt, base):
+    p = params()
+    try:
+        return patches.churn(wt, base, p.get("generated_paths") or [])[0] > p["budgets"]["pr_hard_lines"]
+    except RuntimeError:
+        return False
+
+
+def not_blocked(a, run):
+    """A blocked or partial implementer exits non-zero: ISS-17 U2's exited 0, and the next role was started on it."""
+    v = read_json(os.path.join(unit_dir(a.task_dir, a.unit), "verdict.json")) or {}
+    if v.get("status") == "blocked":
+        sys.exit(f"implementer: BLOCKED (units/{a.unit}/verdict.json): {str(v.get('summary') or 'no summary')[:600]}\n"
+                 "Clear what blocks it, then rerun the implementer; start no other role on this unit before that")
+    if v.get("status") == "partial" and over_cap(run.wt, unit(a.task_dir, a.unit)["base"]):
+        sys.exit(f"implementer: PARTIAL and over the size cap (units/{a.unit}/verdict.json): "
+                 f"{str(v.get('summary') or 'no summary')[:600]}\nIf only the size is left, do not rerun it: try the next "
+                 "transition, whose size-budget failure returns the unit to the planner to be cut (references/"
+                 "orchestrator.md, \"Back to the planner\"). If work is left too, rerun the implementer in the same mode "
+                 "first")
+    if v.get("status") == "partial":
+        sys.exit(f"implementer: PARTIAL (units/{a.unit}/verdict.json): {str(v.get('summary') or 'no summary')[:600]}\n"
+                 "It stopped before its time limit with work left. Rerun the implementer in the same mode: its brief will "
+                 "name what this session left. Start no other role on this unit before that")
+
+
 # (applies, check), in order. ON_EXIT reads what the session left on disk, whatever it printed; ON_RESULT runs
 # once the session returned a result.
 ON_EXIT = [(lambda a, run: bool(run.te_from), test_engineer_scope),
            (lambda a, run: run.mode == "summary", summary_only),
+           (lambda a, run: run.mode == "evidence", evidence_only),
            (lambda a, run: a.role == "pr-shepherd", shepherd_hands_off)]
 ON_RESULT = [(lambda a, run: run.mode == "contest", contest_ruled),
              (lambda a, run: a.role == "release-engineer", pr_body_current),
-             (lambda a, run: run.mode == "rebase" and run.unit["status"] == "merge", rebase_finished),
-             (lambda a, run: a.role == "implementer", questions_in_policy)]
+             (lambda a, run: a.role == "release-engineer" and run.mode == "open", pushed),
+             (lambda a, run: a.role == "release-engineer", test_proof_owed),
+             (lambda a, run: run.mode == "rebase" and mid_rebase(a.task_dir, run.unit), rebase_finished),
+             (lambda a, run: run.mode == "respond", responses_answer_the_review),
+             (lambda a, run: a.role == "implementer", questions_in_policy),
+             (lambda a, run: a.role == "implementer" and run.mode in ("build", "rework", "polish", "rebase"), not_blocked),
+             (lambda a, run: a.role == "implementer" and run.mode == "polish", ledger_corrected)]
 
 
 def after(checks, a, run):
@@ -1587,6 +1962,12 @@ def cmd_role(a):
     if run is None:
         return
     cmd, env = role_command(a, run)
+    if a.role == "release-engineer" and run.unit.get("pr"):
+        # Keeps a proof the PR already holds, whoever ran it: the regenerated body carries it over.
+        try:
+            pr_proof.owed(a.task_dir, a.unit)
+        except github.GhError as e:
+            sys.exit(f"release-engineer: cannot read the PR's test proof, which a new body would drop: {e}")
     proc, t0 = launch_role(a, run, cmd, env)
     if after(ON_EXIT, a, run):
         return
@@ -1655,6 +2036,7 @@ def cmd_brief(a):
         decided = record_decision(a.task_dir, slug)
         cons.append(f"{slug} ({note.group(1) if note else 'approved record'}): " + (decided or "follow it as written"))
     findings = read_json(os.path.join(a.task_dir, "critic", "findings.json")) or {}
+    named = list(pu["scope"])  # paths this unit was told to change
     for f in findings.get("findings", []):
         where = f.get("where", "")
         # A finding on this unit, or a plan-wide one (it names no unit): both are the implementer's to settle.
@@ -1662,6 +2044,13 @@ def cmd_brief(a):
                                                               or not re.search(r"\bU\d+\b", where)):
             cons.append(f"Plan critic {f['id']} ({f['grade']}; settle it in this unit: fix it, or dispute it in "
                         f"verdict.json with evidence): {f['text']}")
+            named += re.findall(r"[\w.@*/\[\]()-]*[\w*]", f["text"])
+    cons += split_constraints(st, uid)
+    ask = unapproved_machinery(st, uid, named)
+    if ask:
+        cons.append(f"Protected, and not approved for this unit: {', '.join(ask)}. Do not change them by any means, a "
+                    "script of your own included, whatever a finding above asks. When the work needs one, leave it "
+                    "and say so in verdict.json: the operator decides.")
     oos = fields.get("Out of scope", "")
     others = [f"Work of {k} ({goals[k]})" for k in sorted(goals) if k != uid]
     brief = {"task_id": st["task_id"], "unit_id": uid, "role": "implementer", "track": st["track"],
@@ -1683,6 +2072,50 @@ def cmd_brief(a):
         json.dump(brief, fh, indent=2)
     print(f"OK unit {uid} brief: plan v{brief['plan_version']}, base {u['base'][:12]}, "
           f"{len(brief['acceptance_criteria'])} criteria, {len(cons)} constraint(s)")
+    if ask:
+        print(f"ASK the operator before {uid} builds: its scope or a critic finding names protected path(s) "
+              f"{', '.join(ask)}. If the unit must change one, put it in the next digest; on a yes record "
+              f"`transition.py waive --gate machinery:<path> --unit {uid}` and rerun brief")
+
+
+def split_constraints(st, uid):
+    """What a split means for the unit's implementer: the built work it takes over, or the part it gives up."""
+    out = []
+    cut = next(u for u in st["units"] if u["id"] == uid).get("split_from")
+    if cut:
+        src, commit, base = cut["unit"], cut["commit"], cut["base"]
+        out.append(f"This unit was cut out of {src}, which already built its work at {commit} (over {base}). Do not write "
+                   f"it again. For each file this unit owns: when `git diff {base} HEAD -- <path>` is empty, or shows only "
+                   f"the part {src} kept, take it whole with `git restore --source={commit} -- <path>` (`git rm` one that "
+                   f"commit deleted); otherwise apply by hand what `git diff {base} {commit} -- <path>` shows. Then check "
+                   f"it against what {src} finally kept, and finish what it lacks. Tests come over with their "
+                   "assertions unchanged: a changed one is a test_edits row.")
+        carried = sorted(clearance.carried_machinery(st, uid, built=False))
+        if carried:
+            out.append(f"Protected, and approved for {src} exactly as built there: {', '.join(carried)}. Take each only "
+                       f"with `git restore --source={commit} -- <path>` (`git rm` one deleted there). Any other content "
+                       "needs a new approval: leave the file and say so in verdict.json.")
+    for u in st["units"]:
+        given = u.get("split_from") or {}
+        if given.get("unit") == uid:
+            out.append(f"This unit was cut: {u['id']} ({u['title']}) takes over part of what is built here, from "
+                       f"{given['commit']}, where all of it is kept. Take out of this branch, in new commits, everything "
+                       f"the plan now gives {u['id']}: `git restore --source={given['base']} -- <path>` for a file that "
+                       "existed at the base, `git rm` for one this unit added, an edit for one both units change. What "
+                       "stays must work and be tested without it. Do not redo what stays. In verdict.json keep only this "
+                       "brief's criteria and the widenings still used, and give each test file taken out or cut a "
+                       f"test_edits row: its criterion, and the reason 'moved to {u['id']}'.")
+    return out
+
+
+def unapproved_machinery(st, uid, paths):
+    """The params machinery_paths files among `paths` the human has not approved for the unit, each once. Asked when
+    the brief is written (ISS-19 U1: a critic finding asked for a lint rule edit, and the question came only after
+    the build had made it)."""
+    from patches import glob_re
+    pats = [glob_re(g) for g in params().get("machinery_paths") or []]
+    approved = clearance.approved_machinery(st, uid) | set(clearance.carried_machinery(st, uid, built=False))
+    return [p for p in dict.fromkeys(paths) if p not in approved and any(r.match(p) for r in pats)]
 
 
 def record_decision(task_dir, slug):
@@ -1714,6 +2147,7 @@ def main(argv=None):
     ap.add_argument("--events", help="pr-shepherd route: a file of poll.py event lines")
     ap.add_argument("--gate-failure", help="implementer polish: a refusal to fix (a gate's or the pre-push hook's "
                                            "output), quoted as the item")
+    ap.add_argument("--facts", help="implementer evidence: which ledger rows are out of date, and what shows each claim")
     ap.add_argument("--runs", type=int, help="local-failure: run up to this many times until one fails")
     argv = sys.argv[1:] if argv is None else argv
     command = argv[argv.index("--") + 1:] if "--" in argv else []

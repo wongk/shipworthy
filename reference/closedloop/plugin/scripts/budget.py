@@ -8,15 +8,17 @@ DIR is a task dir (state.json) or a workstream dir (workstream.json). Measured f
 (runlog.py): cumulative cost, turns and elapsed time of the unit, the task and its workstream, and how many times
 this role already ran on this unit (task-level planning counts as unit `-`). The limits are params.json `limits`.
 
-Exit 0: within every limit, or over one while `limits.enforce` is false (report-only: each limit that would park
-the work prints as `OVER (report-only)`). Exit 4: over a limit with enforcement on. With --park the work is parked
-for the digest first: a unit through `transition.py advance --unit U --to parked`; task-level or workstream work by
-refusing the launch. Either way an escalation goes to the task's inbox (subject `<U>:budget` or `task:budget`),
-unless one is already open, so the next digest asks the human whether to grant more or stop.
+`limits.enforce` lists the measures that stop work (cost, turns, elapsed, delegations); the others only warn. Exit 0:
+within every limit, or over one that only warns (printed as `OVER (report-only)`). Exit 4: over an enforced one. With
+--park the work is parked for the digest first: a unit over its own limit through `transition.py advance --unit U --to
+parked`; a task over its limit by refusing every launch, its units left where they are. Either way an escalation
+naming the scope that is over goes to the task's inbox (subject `<U>:budget` or `task:budget`), unless one is already
+open, so the next digest asks the human whether to grant more or stop.
 
 A grant is the human's yes to the digest question, recorded by the orchestrator (`transition.py waive --gate budget
 [--unit U] --by <who> --reason R`): each budget waiver on a scope adds one more
-allotment, so the effective limit is the limit times (1 + waivers on that scope). A workstream has no waivers yet.
+allotment, so the effective limit is the limit times (1 + waivers on that scope). A workstream has no waivers yet, so its
+limits only warn: nothing could lift them.
 
 The runners call this before every role session (unit-run.py role, plan-run.py and arch-run.py launches).
 """
@@ -97,16 +99,18 @@ def scaled(limit, units):
 
 
 def check(task_dir, uid, role, at=None):
-    """{'over': [...], 'lines': [...], 'enforce': bool}: every limit with what has been used against it."""
+    """{'over': [...], 'lines': [...], 'parks': {'unit'|'task': [...]}}: every limit with what has been used against
+    it, those over, and of these the enforced ones by the scope a grant must name."""
     lim = params().get("limits") or {}
     rec = runlog.record(task_dir)
     if rec is None:
         raise SystemExit(f"{task_dir}: no state.json or workstream.json")
     at = at or now()
     rs = [r for r in runlog.runs(task_dir) if not r["short_circuit"]]
-    lines, over = [], []
+    lines, over, parks = [], [], {}
+    enforced = lim.get("enforce") or []
 
-    def measure(scope, name, used, limit, unit_of_measure, grant):
+    def measure(level, scope, name, used, limit, unit_of_measure, grant):
         if limit is None:
             return
         eff = limit * (1 + grant)
@@ -115,7 +119,10 @@ def check(task_dir, uid, role, at=None):
         line = f"{scope} {name}: {shown}" + (f" ({grant} grant(s))" if grant else "")
         if used > eff:
             over.append(line)
-            line = ("OVER " if lim.get("enforce") else "OVER (report-only) ") + line
+            stops = level and name.split()[0] in enforced
+            if stops:
+                parks.setdefault(level, []).append(line)
+            line = ("OVER " if stops else "OVER (report-only) ") + line
         lines.append(line)
 
     is_ws = os.path.exists(os.path.join(task_dir, "workstream.json"))
@@ -125,20 +132,20 @@ def check(task_dir, uid, role, at=None):
         ul = lim.get("unit") or {}
         t = totals(u_rs)
         start = first_at(rec, uid)
-        measure(f"unit {uid}", "cost", t["cost"], ul.get("cost_usd"), "usd", g)
-        measure(f"unit {uid}", "turns", t["turns"], ul.get("turns"), "n", g)
+        measure("unit", f"unit {uid}", "cost", t["cost"], ul.get("cost_usd"), "usd", g)
+        measure("unit", f"unit {uid}", "turns", t["turns"], ul.get("turns"), "n", g)
         if start:
-            measure(f"unit {uid}", "elapsed", (at - start).total_seconds() / 3600, ul.get("elapsed_hours"), "h", g)
+            measure("unit", f"unit {uid}", "elapsed", (at - start).total_seconds() / 3600, ul.get("elapsed_hours"), "h", g)
     if not is_ws:
         tl = lim.get("task") or {}
         n_units = len(rec.get("units") or [])
         g = grants(rec, None)
         t = totals(rs)
         start = first_at(rec, all_events=True)
-        measure("task", "cost", t["cost"], scaled(tl.get("cost_usd"), n_units), "usd", g)
-        measure("task", "turns", t["turns"], scaled(tl.get("turns"), n_units), "n", g)
+        measure("task", "task", "cost", t["cost"], scaled(tl.get("cost_usd"), n_units), "usd", g)
+        measure("task", "task", "turns", t["turns"], scaled(tl.get("turns"), n_units), "n", g)
         if start:
-            measure("task", "elapsed", (at - start).total_seconds() / 3600,
+            measure("task", "task", "elapsed", (at - start).total_seconds() / 3600,
                     scaled(tl.get("elapsed_hours"), n_units), "h", g)
     ws_dir = workstream_of(task_dir, rec)
     if ws_dir:
@@ -148,18 +155,18 @@ def check(task_dir, uid, role, at=None):
         ws = runlog.record(ws_dir) or {}
         start = first_at(ws, all_events=True)
         name = f"workstream {ws.get('prd') or os.path.basename(ws_dir)}"
-        measure(name, "cost", t["cost"], wl.get("cost_usd"), "usd", 0)
-        measure(name, "turns", t["turns"], wl.get("turns"), "n", 0)
+        measure(None, name, "cost", t["cost"], wl.get("cost_usd"), "usd", 0)
+        measure(None, name, "turns", t["turns"], wl.get("turns"), "n", 0)
         if start:
-            measure(name, "elapsed", (at - start).total_seconds() / 3600, wl.get("elapsed_hours"), "h", 0)
+            measure(None, name, "elapsed", (at - start).total_seconds() / 3600, wl.get("elapsed_hours"), "h", 0)
     cap = lim.get("delegation_cap")
     if cap and role:
         caps = cap if isinstance(cap, dict) else {"default": cap}
         limit = caps.get(role, caps.get("default"))
         done = sum(1 for r in rs if r["unit"] == uid and r["role"] == role)
-        measure(f"{role} on {uid or 'the task'}", "delegations (this one included)", done + 1, limit, "n",
+        measure(None if is_ws else "unit" if uid else "task", f"{role} on {uid or 'the task'}", "delegations (this one included)", done + 1, limit, "n",
                 grants(rec, uid) if not is_ws else 0)
-    return {"over": over, "lines": lines, "enforce": bool(lim.get("enforce"))}
+    return {"over": over, "lines": lines, "parks": parks}
 
 
 def park(task_dir, uid, role, over):
@@ -185,6 +192,7 @@ def park(task_dir, uid, role, over):
                                 f"(on yes, the orchestrator records `transition.py waive --gate budget{' --unit ' + uid if uid else ''}`)",
                     "--option", f"Stop {scope} -- what it finished stays; the rest is abandoned or re-planned",
                     "--recommend", "Read what the runs so far produced before granting more",
+                    "--title", f"Grant {scope} more budget, or stop it?", "--blocks", scope,
                     "--default", f"{scope} stays parked"], capture_output=True, text=True)
     print(f"budget: inbox {subject}: {(out.stdout.strip() or out.stderr.strip())[-300:]}")
 
@@ -203,10 +211,10 @@ def main(argv=None):
     else:
         for line in res["lines"]:
             print(f"budget: {line}")
-    if res["over"] and res["enforce"]:
-        if a.park:
-            park(a.task_dir, a.unit, a.role, res["over"])
-        print(f"budget: PARKED: {len(res['over'])} limit(s) reached; the human decides in the digest")
+    if res["parks"]:
+        for level, over in res["parks"].items() if a.park else ():
+            park(a.task_dir, a.unit if level == "unit" else None, a.role, over)
+        print(f"budget: PARKED: {sum(map(len, res['parks'].values()))} limit(s) reached; the human decides in the digest")
         return EXIT_PARK
     return 0
 
@@ -215,8 +223,8 @@ def gate_launch(task_dir, uid, role):
     """For the runners: run the check before a delegation; exit the runner when the work is parked."""
     code = main(["--task-dir", task_dir, "--role", role, "--park"] + (["--unit", uid] if uid else []))
     if code == EXIT_PARK:
-        sys.exit(f"{role}: not launched: {'unit ' + uid if uid else 'the task'} is over budget and parked "
-                 "(budget-check); the digest asks the human")
+        sys.exit(f"{role}: not launched: {'unit ' + uid + ' or its task' if uid else 'the task'} is over budget and parked "
+                 "(budget-check, above); the digest asks the human")
 
 
 if __name__ == "__main__":

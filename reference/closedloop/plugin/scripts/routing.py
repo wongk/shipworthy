@@ -59,13 +59,16 @@ def triage_routes(review, triage, accepted, polishes):
                         else "the review requests changes")
 
 
-def polish_routes(review, triage):
+def polish_routes(review, triage, refresh=None):
     """(statuses a polished unit may move to, why)."""
+    if evidence_unchecked(review, refresh):
+        return [], "the ledger's evidence was rewritten and not re-checked: run the reviewer (acceptance mode)"
     if review.get("carried_from") and review["verdict"] == "approve":
         # The same change it was before the rebase: its findings were triaged then. Checked first: a triage run on
         # the carried review (ISS-6 U2) must not make it read as the review polish started from.
         return ["merge"], f"the review of {review['carried_from'][:12]} carries over the rebase unchanged"
-    if same_sha(review["commit"], triage["review_commit"]):
+    recheck = review["mode"] == "acceptance" and triage["round"] < review["round"]  # its commit never moves
+    if same_sha(review["commit"], triage["review_commit"]) and not recheck:
         return ["triage"], ("review.json is still the review polish started from: review the polish commit "
                             "(a delta review) before it merges")
     if review["verdict"] == "approve" and not review["findings"]:
@@ -74,11 +77,18 @@ def polish_routes(review, triage):
                         "finding(s): triage them")
 
 
-def merge_routes(review, head, triage, pr, refusal, local):
+def evidence_unchecked(review, refresh):
+    """True when the ledger's evidence was rewritten (unit-run.py role --mode evidence: evidence-refresh.json) at the
+    commit `review` covers and no acceptance re-check has followed."""
+    return bool(refresh) and same_sha(refresh.get("commit") or "", review["commit"]) and \
+        review["round"] <= refresh.get("round", 0)
+
+
+def merge_routes(review, head, triage, pr, refusal, local, refresh=None):
     """(statuses a unit at merge may move to, why). Commits made after the PR opened (PR review fixes) were
     never gated, so they go back through polish: build, hygiene and a delta review, then merge again.
     head: the worktree's HEAD, or None; triage: triage.json, or None when it cannot be read; pr: the unit's PR;
-    refusal, local: push-refusal.json and local-failure.json ({} when absent)."""
+    refusal, local, refresh: push-refusal.json, local-failure.json and evidence-refresh.json ({} when absent)."""
     if not head:
         # No worktree to compare against: leaving merge still runs review-coverage, which fails closed.
         return ["merged"], "the unit has no worktree HEAD to compare with the review"
@@ -98,6 +108,8 @@ def merge_routes(review, head, triage, pr, refusal, local):
         # test lane the PR's CI never runs deadlocked).
         if same_sha(local.get("commit") or "", head) and local.get("exit") != 0 and (local.get("output") or "").strip():
             return ["polish", "merged"], "a recorded local failure at the reviewed HEAD (units/<U>/local-failure.json)"
+        if evidence_unchecked(review, refresh):
+            return ["polish", "merged"], "the ledger's evidence was rewritten at the reviewed HEAD: re-check it in polish"
         return ["merged"], "the review covers HEAD"
     return ["polish"], (f"HEAD {head[:12]} is past the reviewed commit {str(review['commit'])[:12]}: commits made "
                         "after the PR opened go through polish (build, hygiene, a delta review) before merging")

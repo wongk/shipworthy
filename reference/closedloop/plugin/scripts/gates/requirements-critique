@@ -2,7 +2,7 @@
 """Requirements gate (Revision 5.1 chunk 4): the requirements critic checked this exact readiness, traced every
 numbered requirement to an issue and a criterion that exist, and left no blocking finding.
 
-Applies to a PRD set (a PRD among the sources) and to a task on a params requirements_critique track; anything else
+Applies to a document split into issues (a PRD or any other, the first source) and to a task on a params requirements_critique track; anything else
 passes. requirements/critic/expected.json, written blind from the sources, must number the requirements (R-n, each
 once), sweep every scenario dimension (a scenario, or a not_applicable reason), and still match the sources'
 snapshot. requirements/critic/findings.json must have judged the current readiness.json (readiness_sha256), carry
@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
+import support  # noqa: E402
 from schemas import SCENARIO_DIMENSIONS, validate  # noqa: E402
 
 REQ_ID, CRITERION = re.compile(r"^R-\d+$"), re.compile(r"^(\S+) (AC-\d+)$")
@@ -25,7 +26,7 @@ REQ_ID, CRITERION = re.compile(r"^R-\d+$"), re.compile(r"^(\S+) (AC-\d+)$")
 
 def applies(st):
     cfg = c.params().get("requirements_critique") or {}
-    return any(str(s).upper().startswith("PRD-") for s in st.get("source") or []) or \
+    return support.document_of(st) is not None or \
         st.get("track") in (cfg.get("tracks") or [])
 
 

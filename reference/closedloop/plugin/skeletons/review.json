@@ -10,7 +10,6 @@
   "mode": "<full|delta|acceptance>",
   "prior_commit": "<delta: the commit the archived full review covered; acceptance: HEAD, the commit it re-checks; full: null>",
   "prior_base": "<delta after a rebase: prior_base from the task message; otherwise leave this key out>",
-  "depends_on": ["<repo-relative file the change relies on that it neither touches nor imports by a relative path>"],
   "criteria": [{"id": "AC-1", "claim": "<met|not_met|not_applicable>", "evidence": "<what the reviewer checked>", "drops_requirement": false}],
   "assumptions": [{"id": "A-1", "claim": "<holds|false|unproven>", "evidence": "<the code or output that settles it>"}],
   "findings": [{"id": "F-1", "severity": "<blocking|high|medium|low>", "file": "<path>", "line": 0, "text": "<defect and its consequence>", "source": "<code-review finding id | acceptance | reviewer>"}],

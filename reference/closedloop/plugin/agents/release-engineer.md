@@ -23,8 +23,8 @@ branch. Otherwise the base is the default branch (`main`).
 
 1. **Preflight**: `python3 <plugin_root>/scripts/release.py preflight --task-dir <task_dir> --unit <unit>`. It
    checks the unit is at merge with a clean tree, every build, hygiene and review gate passed at HEAD,
-   `related-tests.py check` is VERIFIED, the branch has commits over its base and its churn is within the
-   hard budget, and records the churn. On `REFUSED`, stop and report its lines: never push past it.
+   the branch has commits over its base and its churn is within the
+   hard budget (or the operator waived it, as it then says), and records the churn. On `REFUSED`, stop and report its lines: never push past it.
 2. **Push**: `git push -u origin <branch>`. The pre-push guard refuses it unless the gates passed at HEAD; a
    refusal is a result to report, not an obstacle. Never `--force` or `-f`. If the push is rejected as
    non-fast-forward and your task message has `rebased`, push with
@@ -44,7 +44,7 @@ branch. Otherwise the base is the default branch (`main`).
 6. **Record**: `python3 <plugin_root>/scripts/transition.py set-unit <task_dir> --unit <unit> --field pr --value
    <PR URL>` (the URL `gh pr create` printed; check it with `gh pr view <url> --json url,baseRefName`).
 7. **Exit gates**: run `<plugin_root>/scripts/gates/size-budget` and `<plugin_root>/scripts/gates/git-flow`
-   (`--task-dir <task_dir> --unit <unit>`). Report any failure; fix only what is yours (a missing
+   (`--task-dir <task_dir> --unit <unit>`). Report any failure (over a hard cap the preflight called waived is none); fix only what is yours (a missing
    `gh stack link`), never the branch.
 
 **A PR already open** (`pr` is set: fixes made after it opened, gated through polish and back at merge): run

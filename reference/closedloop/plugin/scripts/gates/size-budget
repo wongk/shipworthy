@@ -4,7 +4,8 @@
 Churn is insertions plus deletions of `base...HEAD` per file, not counting deleted files or generated code (params
 `generated_paths`: lockfiles, generated clients, golden fixtures). Limits are `<PR size budget>`: params
 `budgets.pr_target_lines` (a range, reported: a unit above it passes with a note that it should have been cut
-smaller) and `budgets.pr_hard_lines` (over it, the unit fails: split it). Runs at Build exit and again at merge.
+smaller) and `budgets.pr_hard_lines` (over it, the unit fails: split it). Runs at Build exit and again at merge. A unit
+in work without a PR is returned to the planner, which cuts it (references/orchestrator.md, "Back to the planner").
 """
 import os
 import sys
@@ -12,10 +13,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
 import patches  # noqa: E402
+import unit_records  # noqa: E402
 
 
 def main():
-    _, _, wt, base = c.unit_ctx()
+    _, u, wt, base = c.unit_ctx()
     p = c.params()
     cap = p["budgets"]["pr_hard_lines"]
     low, high = p["budgets"]["pr_target_lines"]
@@ -25,7 +27,8 @@ def main():
     except RuntimeError as e:
         raise c.Uncomputable(str(e))
     if lines > cap:
-        problems.append(f"churn {lines} lines is over the hard cap of {cap}; split the unit")
+        where = f"{unit_records.TO_PLANNER}: " if unit_records.replannable(u) else ""
+        problems.append(f"{where}churn {lines} lines is over the hard cap of {cap}; split the unit")
     where = ("above the target" if lines > high else "within the target" if lines >= low else "below the target")
     c.finish(problems, f"size ok: {lines} lines, {where} of {low} to {high} (cap {cap})"
                        + (f"; {excluded} generated line(s) not counted" if excluded else ""))

@@ -385,6 +385,24 @@ class PlanRun(unittest.TestCase):
         self.assertEqual(open(brief["answers"]).read(), "Q-1: Link an artifact\n")
         self.assertEqual(self.fetched, [])
 
+    def test_an_existing_issue_joins_the_set_without_refetching_the_others(self):
+        self.set_state(stage="requirements")
+        answers = os.path.join(self.tmp.name, "a.md")
+        open(answers, "w").write("ISS-77 joins\n")
+        os.environ["FAKE_ACT"] = "1"
+        self.run_pr("requirements")
+        os.environ.pop("FAKE_ACT")
+        self.fetched.clear()
+        self.run_pr("requirements", "--answers", answers, "--add-issue", "iss-77")
+        brief = self.launch()[-1]
+        self.assertEqual(self.fetched, ["ISS-77"])
+        self.assertEqual(brief["added_issues"], ["ISS-77"])
+        self.assertEqual([s["slug"] for s in brief["sources"]], ["PRD-1", "ISS-2", "ISS-77"])
+        self.run_pr("requirements", "--answers", answers, "--add-issue", "ISS-77")
+        self.assertEqual(self.fetched, ["ISS-77"])  # already in the set
+        self.run_pr("requirements")
+        self.assertEqual(self.fetched[1:], ["PRD-1", "ISS-2", "ISS-77"])  # a full rerun keeps it
+
     # planner and critic
 
     def test_planner_plan_launch_and_outputs_where_the_plan_gates_read(self):
@@ -617,6 +635,42 @@ class PlanRun(unittest.TestCase):
         self.run_pr("planner", "--mode", "replan", "--merged-unit", "U1", "--answers", answers)
         self.assertIn("--resume", self.launch()[1], "answers to this replan's own questions resume it")
 
+    def test_a_unit_scope_check_returned_is_replanned_before_it_merges(self):
+        # ISS-18 U2: replan took only a merged unit, so "return to the planner" could not be followed.
+        self.merged_fixture()
+        st = self.st()
+        for u in st["units"]:  # nothing merged, and nothing left at planned
+            u.update(status="build", merge_commit=None, pr=None)
+        dump(os.path.join(self.task, "state.json"), st)
+        self.refused("scope-check did not return it to the planner", "planner", "--mode", "replan",
+                     "--widened-unit", "U1")
+        detail = "1 problem(s): return to the planner: 6 scope widenings are past the widening limit of 5"
+        st["units"][0]["gates"] = {"scope-check": {"result": "fail", "commit": "d" * 40,
+                                                   "at": "2026-12-24T17:01:37Z", "detail": detail}}
+        dump(os.path.join(self.task, "state.json"), st)
+        self.refused("one of them", "planner", "--mode", "replan", "--widened-unit", "U1", "--merged-unit", "U1")
+        self.run_pr("planner", "--mode", "replan", "--widened-unit", "U1")
+        brief = self.launch()[-1]
+        self.assertEqual((brief["mode"], brief["widened_unit"]["id"], brief["widened_unit"]["scope_check"]),
+                         ("replan", "U1", detail))
+        self.assertNotIn("merged_unit", brief)
+        self.assertNotIn("size_budget", brief["widened_unit"])
+        # ISS-39 U1: built and over the hard cap, "split the unit" had no command behind it either.
+        over = "1 problem(s): return to the planner: churn 5448 lines is over the hard cap of 4000; split the unit"
+        st["units"][0]["gates"] = {"size-budget": {"result": "fail", "commit": "d" * 40,
+                                                   "at": "2026-12-30T18:42:50Z", "detail": over}}
+        dump(os.path.join(self.task, "state.json"), st)
+        self.run_pr("planner", "--mode", "replan", "--widened-unit", "U1")
+        brief = self.launch()[-1]
+        self.assertEqual(brief["widened_unit"]["size_budget"], over)
+        self.assertIn("followups", brief["verdict"])
+        self.assertEqual([w["path"] for w in brief["verdict"]["scope_widenings"]], ["src/server.test.ts", "src/extra.ts"])
+        self.assertEqual(brief["plan"]["next_version"], 1)
+        answers = os.path.join(self.task, "answers-widened.md")
+        open(answers, "w").write("Q-1: yes\n")
+        self.run_pr("planner", "--mode", "replan", "--widened-unit", "U1", "--answers", answers)
+        self.assertIn("--resume", self.launch()[1], "answers to this replan's own questions resume it")
+
     def test_replan_brief_carries_the_findings_no_revise_answered(self):
         # ISS-13: a should_fix folded into a brief, not the plan, came back on the next critic round.
         self.merged_fixture()
@@ -749,12 +803,17 @@ class PlanRun(unittest.TestCase):
 
 class ApprovedArchitecture(unittest.TestCase):
     def test_the_analyst_gets_an_approved_architecture_and_waits_for_an_unapproved_one(self):
+        for doc in ("PRD-9", "DOC-9"):
+            with self.subTest(doc):
+                self.check(doc)
+
+    def check(self, doc):
         pr = load_plan_run()
         with tempfile.TemporaryDirectory() as root:
-            task, ws = os.path.join(root, "prd-9-issues"), os.path.join(root, "prd-9")
+            task, ws = os.path.join(root, f"{doc.lower()}-issues"), os.path.join(root, doc.lower())
             os.makedirs(task)
             os.makedirs(ws)
-            st = {"source": ["PRD-9", "ISS-1"]}
+            st = {"source": [doc, "ISS-1"]}
             self.assertEqual(pr.approved_architecture(task, st), [])  # no workstream: nothing to follow
             for name in ("architecture.md", "evidence.md"):
                 open(os.path.join(ws, name), "w").write("x")

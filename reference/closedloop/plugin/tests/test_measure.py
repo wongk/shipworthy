@@ -98,6 +98,17 @@ class Collect(unittest.TestCase):
                 "build_effort": "high"}
         self.assertEqual({k: r[k] for k in want}, want)
 
+    def test_a_row_counts_the_gates_test_runs_apart_from_the_prs(self):
+        runs = os.path.join(self.task, "units", "U1", "runs")
+        said = "**Targeted test proof** for commit `a`: 3 files, 2 passed, {} failed, 0 not run\nTotal test proof time: 90s\n"
+        since = "Tests since a: 2 files, {} failed, 0 not run\nTotal test proof time: 60s\n"
+        for name, text in (("gate-tests-1", since.format(1)), ("gate-tests-2", since.format(0)), ("gate-tests-3", "killed"),
+                           ("test-proof-4", said.format(2))):
+            with open(os.path.join(runs, name + ".log"), "w") as fh:
+                fh.write(text)
+        row = self.collect()[0]["iss-1/U1"]
+        self.assertEqual([row[k] for k in ("gate_test_minutes", "gate_test_failures", "pr_proof_failures")], [2.0, 1, 1])
+
     def test_a_measured_unit_keeps_its_row_after_its_records_are_gone(self):
         first = self.collect()[0]
         os.remove(os.path.join(self.task, "units", "U1", "review.json"))
@@ -136,6 +147,20 @@ class Trials(unittest.TestCase):
         rows = [row(1, "2026-12-21", "claude-sonnet-5-5"), row(2, "2026-12-23"), row(3, "2026-12-23", "claude-sonnet-5-6")]
         before, after = measure.groups(rows, self.TRIAL)
         self.assertEqual([r["unit"] for r in before + after], ["iss-1/U1", "iss-2/U1"])
+
+    def test_an_effort_trial_compares_with_the_units_since_the_last_change(self):
+        trial = {"since": "2026-12-28", "sample": {"kind": "merged_units", "by": "built", "before_since": "2026-12-22",
+                                                   "build_effort": "medium"}}
+        rows = [row(1, "2026-12-20"), row(2, "2026-12-23"), row(3, "2026-12-29", build_effort="high"),
+                row(4, "2026-12-29", build_effort="medium")]
+        before, after = measure.groups(rows, trial)
+        self.assertEqual([r["unit"] for r in before + after], ["iss-2/U1", "iss-4/U1"])
+
+    def test_a_wait_over_a_day_off_says_nothing_of_the_time_to_merge(self):
+        at = lambda day, wait: {"merged": f"2026-12-{day}T18:00:00Z", "pr_to_merge_hours": wait}
+        with mock.patch.object(support, "load", lambda path: {"days_off": ["2026-12-25"]}):
+            for r, want in ((at(25, 1), None), (at(27, 60), None), (at(27, 3), 3), (at(23, 3), 3)):
+                self.assertEqual(measure.value(r, "pr_to_merge_hours"), want, r)
 
     def test_a_difference_is_clear_only_when_enough_units_show_it(self):
         old = [row(n, "2026-12-20", fleet_findings=8 + n % 2) for n in range(6)]

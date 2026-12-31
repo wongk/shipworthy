@@ -6,6 +6,7 @@ Usage:
   watch.py wait     --task-dir DIR --unit U [--ceiling 480] [--poll 300] [--idle-limit 14400]
   watch.py baseline --task-dir DIR --unit U [--poll 300]
   watch.py label    --task-dir DIR --unit U [--remove]
+  watch.py hold     --task-dir DIR --unit U (--until-pr N --reason R | --clear)
 
 Every run prints one JSON object, `verdict` first, and exits 0; exit 2 is bad usage (no such unit, a unit with
 no PR, a role session running it). Verdicts:
@@ -15,8 +16,8 @@ no PR, a role session running it). Verdicts:
                      waiting for a human to queue it or for the merge queue (`labeled`, `in_queue`). Run it again.
             act      `items` holds something new; `events_file` is units/<U>/events-<ts>.jsonl (poll.py events,
                      the shepherd's `--events`), null when the only item is `unverified`
-            ready    ready to queue on two looks in a row at the same head commit, and the worktree's
-                     `related-tests.py check` says VERIFIED at that commit
+            ready    ready to queue on two looks in a row at the same head commit, with the worktree at that
+                     commit and its tests passed there (the `quality` gate, or a test proof)
             stuck    a required check failed again on a commit whose failure was already acted on
             stalled  not ready, and nothing on the PR changed for --idle-limit seconds (4 hours)
             queued   someone put the PR in the merge queue before it was labeled; said once, the watch goes on
@@ -25,6 +26,21 @@ no PR, a role session running it). Verdicts:
             error    gh failed on every attempt in this call, or the PR is too large to read whole
   baseline  baselined: the last act's items are handled; the next look is --poll seconds out
   label     labeled | unlabeled | error
+  hold      held | released | error
+
+The repo's test proof can take over an hour and counts for the PR until a rebase, so it runs once, last (28 proofs had
+run for 15 PRs, one after every push). While the PR lacks it, its failed metadata check is noise. Once nothing else is left on the PR for
+two looks in a row, with the worktree at its head and the head's tests passed as for ready, the verdict is `act` with one
+item of kind `proof_due`. When the human chose to leave tests of the head out (pr_proof.py), only their label is left: the
+watch then waits for it, and never stalls.
+
+`hold` is for a unit whose test proof waits on purpose: PR N merges first and this one is rebased after it, so a proof
+now would be run twice (ISS-18 U3: the loop ended `stuck` on the missing proof, and nobody watched for comments).
+While N is open, a failed PR metadata check is noise as long as the proof is what the PR lacks (pr_proof.py), and the
+watch never stalls; everything else acts as usual, and a held PR is never ready. A head that moved is no act either when
+it is the unit's own change rebased by GitHub, as it does to the PRs above a merged one of its stack (ISS-14 U13);
+any other head the worktree does not have still is. When N merges or closes the hold ends itself, as an `act` with one item of kind `proof_hold_over`. It is units/<U>/proof-hold.json,
+which outlives the watch's own state.
 
 `start` resets the watch: the first look is --delay after the PR was OPENED (not after now), so an older PR is
 looked at at once; it removes a stale `waiting-to-queue` label. `wait` returns within --ceiling seconds (at most
@@ -50,8 +66,9 @@ Ready to queue, all on two consecutive looks at one head: open, not a draft, not
 (UNKNOWN is GitHub still computing, not clean); every required check reported and passed (SKIPPED and NEUTRAL
 count) -- required means named by the base branch's rules or flagged isRequired by GitHub, and with neither
 every check must pass and a PR with no checks is not ready (as the ci-green gate holds it); no unresolved
-review thread; nothing new. Then the unit's worktree must be at that head and `related-tests.py check` must
-say VERIFIED; otherwise the verdict is `act` with one item of kind `unverified`.
+review thread; nothing new. Then the unit's worktree must be at that head, and its tests must have passed
+there: the `quality` gate passed or was waived at it, or a test proof is recorded for it (pr_proof.py). Otherwise the
+verdict is `act` with one item of kind `unverified`.
 
 `label` creates `waiting-to-queue` in the repo when missing, adds it, and confirms it stuck; it refuses unless
 `wait` reported ready at the PR's current head. `--remove` takes it off. These are the only PR writes this
@@ -72,7 +89,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import clearance  # noqa: E402
 import github  # noqa: E402
+import patches  # noqa: E402
 import poll  # noqa: E402
+import pr_proof  # noqa: E402
 import release  # noqa: E402
 import support  # noqa: E402
 
@@ -87,7 +106,7 @@ READY_LOOKS = 2
 RETRY = 60
 QUEUE_RECHECK = 10  # seconds before an ejection the timeline does not show is believed: it may be the merge itself
 TERMINAL = ("closed", "stuck", "stalled")
-RELATED_TESTS = os.path.join(HERE, "related-tests.py")
+LOCAL_KINDS = ("unverified", "proof_hold_over", "proof_due")  # items the orchestrator handles: no event for the shepherd
 EXIT_USAGE = 2
 
 
@@ -157,6 +176,31 @@ def drop(task_dir, uid):
         pass
 
 
+def hold_path(task_dir, uid):
+    return os.path.join(poll.unit_dir(task_dir, uid), "proof-hold.json")
+
+
+def end_hold(task_dir, uid):
+    try:
+        os.remove(hold_path(task_dir, uid))
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def pr_state(unit, number):
+    owner, name, _ = github.pr_ref(unit["pr"], cwd_of(unit))
+    return github.gh_json(["pr", "view", str(number), "--repo", f"{owner}/{name}", "--json", "state"],
+                          cwd_of(unit)).get("state")
+
+
+def lacks_proof(task_dir, uid, pull, *lists):
+    """Whether a metadata check failed, on the PR now or in the events `lists`, and the proof is what the PR lacks."""
+    names = [c["name"] for c in latest_checks(pull) if c["failed"]]
+    names += [e.get("name") for es in lists for e in es if e.get("kind") == "ci_failure"]
+    return any(release.is_metadata_check(n) for n in names) and bool(pr_proof.owed(task_dir, uid))
+
+
 def append_noise(task_dir, uid, noise):
     if not noise:
         return
@@ -218,8 +262,9 @@ def requirement(pull, names):
     return lambda c: every or c["required"] or c["context"] in names or c["name"] in names
 
 
-def blockers_of(pull, names):
-    checks = latest_checks(pull)
+def blockers_of(pull, names, but_metadata=False):
+    reported = latest_checks(pull)
+    checks = [c for c in reported if not (but_metadata and c["failed"] and release.is_metadata_check(c["name"]))]
     req = requirement(pull, names)
     required = [c for c in checks if req(c)]
     out = []
@@ -229,7 +274,7 @@ def blockers_of(pull, names):
         out.append(f"mergeable is {pull.get('mergeable')}")
     if not checks:
         out.append("no checks reported on the head commit")
-    missing = sorted(set(names) - {c["context"] for c in checks} - {c["name"] for c in checks})
+    missing = sorted(set(names) - {c["context"] for c in reported} - {c["name"] for c in reported})
     if missing:
         out.append("required checks not reported yet: " + ", ".join(missing))
     running = sorted(c["name"] for c in required if not c["done"])
@@ -371,9 +416,9 @@ def brief(e, again=False):
 
 def ready_gates(task_dir, unit, head=None):
     """Why the unit is not ready by the merge gates the watch runs before a ready verdict (config/gates.json `ready`,
-    each only when enabled and not shadow), or None. Revision 5.1: no stale review (base-drift) and no open blocking
-    finding (blocking-resolved) before the human is told to queue. A gate the human waived for the unit (at `head`,
-    when the waiver is bound to a commit) is not run, as transition.py would not run it."""
+    each only when enabled and not shadow), or None. No open blocking finding (blocking-resolved)
+    and no new use of what the unit removes (removed-callers) before the human is told to queue. A gate the human waived
+    for the unit (at `head`, when the waiver is bound to a commit) is not run, as transition.py would not run it."""
     cfg = support.gates()
     shadow = cfg.get("shadow") or []
     state = support.read_json_or_none(os.path.join(task_dir, "state.json")) or {}
@@ -394,9 +439,8 @@ def ready_gates(task_dir, unit, head=None):
     return None
 
 
-def verify(unit, head, task_dir=None):
-    """None when the unit's worktree is at `head`, related-tests.py check says VERIFIED and the `ready` gates pass;
-    else why not."""
+def verify(unit, head, task_dir):
+    """None when the unit's worktree is at `head`, its tests passed there and the `ready` gates pass; else why not."""
     wt = cwd_of(unit)
     if not wt:
         return f"no worktree on disk ({unit.get('worktree')}): no local test evidence for {head[:12]}"
@@ -404,15 +448,33 @@ def verify(unit, head, task_dir=None):
     local = p.stdout.strip()
     if p.returncode != 0 or local != head:
         return f"the worktree is at {local[:12] or '?'}, the PR at {head[:12]}: its tests say nothing of the PR head"
-    try:
-        p = subprocess.run([sys.executable, RELATED_TESTS, "check"], cwd=wt, capture_output=True, text=True,
-                           timeout=120)
-    except subprocess.TimeoutExpired:
-        return "related-tests.py check timed out"
-    if p.returncode == 0:
-        return ready_gates(task_dir, unit, head) if task_dir else None
-    said = (p.stdout or p.stderr).strip()
-    return said.splitlines()[0] if said else f"related-tests.py check: exit {p.returncode}"
+    quality = (unit.get("gates") or {}).get("quality") or {}
+    passed = quality.get("result") in ("pass", "waived") and support.same_sha(quality.get("commit") or "", head)
+    if not passed and not pr_proof.recorded(task_dir, unit["id"], head):
+        return f"no test run at {head[:12]}: the quality gate last passed at {(quality.get('commit') or 'no commit')[:12]}"
+    return ready_gates(task_dir, unit, head)
+
+
+def head_origin(unit, pull):
+    """Where the PR's head comes from: `ours` (the worktree is at it), `rebased` (GitHub moved the worktree's change to a
+    new base and nothing else), `outdated` (the same, but its base branch was pushed again since), `other`."""
+    wt, head = cwd_of(unit), pull["headRefOid"]
+    if not wt:
+        return "other"
+
+    def git(*argv):
+        return subprocess.run(["git", "-C", wt, *argv], capture_output=True, text=True)
+    if git("rev-parse", "HEAD").stdout.strip() == head:
+        return "ours"
+    if not unit.get("base"):
+        return "other"
+    target = pull["baseRefName"]
+    # By commit id: moving origin/<branch> here would hide from a later push that the branch changed.
+    if git("fetch", "-q", "origin", head).returncode or git("fetch", "-q", "origin", target).returncode:
+        return "other"
+    if not patches.moved_base(wt, unit["base"], "HEAD", head):
+        return "other"
+    return "rebased" if patches.moved_base(wt, unit["base"], "HEAD", head, f"origin/{target}") else "outdated"
 
 
 def read(task_dir, unit, recheck):
@@ -446,8 +508,24 @@ def look(task_dir, unit, st, idle_limit, bots, recheck=QUEUE_RECHECK):
     if not st["looks"]:
         items = merge_items(open_items(unit["id"], pull, poll.own_replies(task_dir, unit["id"])), items)
     pending = merge_items(st["pending"], items)
+    hold = github.read_json(hold_path(task_dir, unit["id"])) if pull["state"] == "OPEN" else None
+    if hold:
+        state = pr_state(unit, hold["until_pr"])
+        if state != "OPEN":
+            pending = merge_items(pending, [{"unit": unit["id"], "kind": "proof_hold_over", "id": str(hold["until_pr"]),
+                                             "state": state, "reason": hold["reason"]}])
+            hold = None
+        else:
+            detail["proof_held_until"] = hold["until_pr"]
+    unproven = pull["state"] == "OPEN" and lacks_proof(task_dir, unit["id"], pull, pending, repeats)
+    label_due = unproven and pr_proof.awaits_label(task_dir, unit["id"], head)
+    if unproven:
+        lack = lambda e: e.get("kind") == "ci_failure" and release.is_metadata_check(e.get("name"))
+        why = f"the test proof is held until PR {hold['until_pr']} merges" if hold else "the test proof runs last"
+        noise += [(e, why) for e in merge_items(pending, repeats) if lack(e)]
+        pending, repeats = ([e for e in es if not lack(e)] for es in (pending, repeats))
     if pull["state"] != "OPEN":
-        left = [brief(e) for e in pending if e["kind"] not in ("merged", "queue_ejected", "unverified")]
+        left = [brief(e) for e in pending if e["kind"] not in ("merged", "queue_ejected") + LOCAL_KINDS]
         return "closed", dict(detail, state=pull["state"], merge_commit=(pull.get("mergeCommit") or {}).get("oid"),
                               **({"unanswered": left} if left else {})), r, noise
     if pull.get("isInMergeQueue"):
@@ -471,7 +549,8 @@ def look(task_dir, unit, st, idle_limit, bots, recheck=QUEUE_RECHECK):
         st["ready_looks"] = 0
         st["act_at"] = iso(now)
         st["acts"] += 1
-        st["acted"] = sorted(set(st["acted"]) | {f"{head}|{c['name']}" for c in poll.checks(pull) if c["failed"]})
+        st["acted"] = sorted(set(st["acted"]) | {f"{head}|{c['name']}" for c in poll.checks(pull) if c["failed"]
+                                                 and not (unproven and release.is_metadata_check(c["name"]))})
         again = {(e["kind"], e["id"]) for e in repeats}
         return "act", dict(detail, items=[brief(e, (e["kind"], e["id"]) in again) for e in st["pending"]]), r, noise
 
@@ -486,19 +565,31 @@ def look(task_dir, unit, st, idle_limit, bots, recheck=QUEUE_RECHECK):
         if st["labeled"] == head and st["label_doubts"] < READY_LOOKS:
             return "waiting", detail, r, noise
         unlabel()
-    if not blockers:
+    if not blockers and hold and head_origin(unit, pull) != "other":
+        blockers = st["blockers"] = detail["blockers"] = [f"held until PR {hold['until_pr']} merges"]
+    if label_due and blockers:
+        blockers = st["blockers"] = detail["blockers"] = blockers + [
+            f"the human's label {pr_proof.UNTESTED_LABEL}: they chose to leave tests of this commit out"]
+    due = unproven and not hold and not label_due and not blockers_of(pull, st["required_names"], but_metadata=True)
+    if not blockers or due:
         st["ready_looks"] = st["ready_looks"] + 1 if st["ready_head"] == head else 1
         st["ready_head"] = head
         if st["ready_looks"] < READY_LOOKS:
             return "waiting", detail, r, noise
         why = verify(unit, head, task_dir)
+        if why and head_origin(unit, pull) == "rebased":
+            why += (". GitHub rebased the branch and changed nothing else: unit-run.py rebase brings the worktree to that "
+                    "head, with nothing to push")
         if why:
             return act([{"unit": unit["id"], "kind": "unverified", "id": head, "head": head, "said": why,
                          "worktree": unit.get("worktree")}])
+        if due:
+            return act([{"unit": unit["id"], "kind": "proof_due", "id": head, "head": head,
+                         "said": "nothing else is left on the PR: run its test proof now (pr_proof.py run, as a job)"}])
         st["ready_at"] = head
         return "ready", dict(detail, local_tests="VERIFIED at " + head[:12]), r, noise
     st["ready_looks"] = 0
-    if now - st["changed_at"] >= idle_limit:
+    if now - st["changed_at"] >= idle_limit and not hold and not label_due:
         return "stalled", dict(detail, unchanged_for_min=int((now - st["changed_at"]) // 60)), r, noise
     return "waiting", detail, r, noise
 
@@ -565,19 +656,23 @@ def cmd_wait(a, unit, bots):
         st["next_poll"] = time.time() + every
         if verdict == "act":
             detail["events_file"] = write_events(a.task_dir, unit["id"],
-                                                 [e for e in st["pending"] if e.get("kind") != "unverified"])
+                                                 [e for e in st["pending"] if e.get("kind") not in LOCAL_KINDS])
         # The act's items are on disk (events file, pending) before the cursor moves past them.
         if verdict in TERMINAL:
             drop(a.task_dir, unit["id"])
         else:
             save(a.task_dir, st)
+        if verdict == "closed" or any(e.get("kind") == "proof_hold_over" for e in st["pending"]):
+            end_hold(a.task_dir, unit["id"])  # after the save: the item that says it is over is on disk
         poll.commit(r)
         append_noise(a.task_dir, unit["id"], noise)
         if verdict != "waiting":
             return emit(verdict, **detail, acts=st["acts"])
     if failures and not looked:
         return emit("error", unit=unit["id"], pr=unit["pr"], error=last_error, failed_attempts=failures)
-    return emit("waiting", unit=unit["id"], pr=st["pr"], blockers=st["blockers"], pending=len(st["pending"]),
+    hold = github.read_json(hold_path(a.task_dir, unit["id"]))
+    held = {"proof_held_until": hold["until_pr"]} if hold else {}
+    return emit("waiting", unit=unit["id"], pr=st["pr"], blockers=st["blockers"], **held, pending=len(st["pending"]),
                 labeled=bool(st["labeled"]), in_queue=st["in_queue"],
                 next_look_in_s=max(0, int(max(st["next_poll"], st["not_before"]) - time.time())))
 
@@ -649,16 +744,34 @@ def cmd_label(a, unit, bots):
     return emit("unlabeled" if a.remove else "labeled", **detail)
 
 
+def cmd_hold(a, unit, bots):
+    detail = {"unit": unit["id"], "pr": unit["pr"]}
+    if a.clear:
+        return emit("released", **detail, was_held=end_hold(a.task_dir, unit["id"]))
+    number = github.pr_number(a.until_pr) if a.until_pr else None
+    if not number or not (a.reason or "").strip():
+        return emit("error", **detail, error="hold needs --until-pr <the PR that merges first> and --reason, or --clear")
+    if number == github.pr_ref(unit["pr"], cwd_of(unit))[2]:
+        return emit("error", **detail, error="the unit's own PR cannot be what it waits for")
+    state = pr_state(unit, number)
+    if state != "OPEN":
+        return emit("error", **detail, error=f"PR {number} is {state}: there is nothing to wait for, so run the proof")
+    os.makedirs(poll.unit_dir(a.task_dir, unit["id"]), exist_ok=True)
+    github.write_json(hold_path(a.task_dir, unit["id"]), {"until_pr": number, "reason": a.reason.strip(),
+                                                         "at": iso(time.time())})
+    return emit("held", **detail, until_pr=number)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0].startswith("--") and argv[0] not in ("-h", "--help"):
-        print("watch.py: the poll loop (`watch.py --task-dir D ...`) is replaced by start / wait / baseline / label; "
+        print("watch.py: the poll loop (`watch.py --task-dir D ...`) is replaced by start / wait / baseline / label / hold; "
               "see references/orchestrator.md section 6", file=sys.stderr)
         return EXIT_USAGE
     p = argparse.ArgumentParser(prog="watch.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    parsers = {n: sub.add_parser(n) for n in ("start", "wait", "baseline", "label")}
+    parsers = {n: sub.add_parser(n) for n in ("start", "wait", "baseline", "label", "hold")}
     for sp in parsers.values():
         sp.add_argument("--task-dir", required=True)
         sp.add_argument("--unit", required=True)
@@ -669,6 +782,9 @@ def main(argv=None):
     parsers["wait"].add_argument("--idle-limit", type=int, default=14400, help="seconds unchanged = stalled")
     parsers["baseline"].add_argument("--poll", type=int, default=300, help="seconds to the next look (300)")
     parsers["label"].add_argument("--remove", action="store_true")
+    parsers["hold"].add_argument("--until-pr", help="the PR (number or URL) that must merge first")
+    parsers["hold"].add_argument("--reason")
+    parsers["hold"].add_argument("--clear", action="store_true")
     a = p.parse_args(argv)
     role = os.environ.get("DELIVERY_ROLE")
     if role:
@@ -679,7 +795,8 @@ def main(argv=None):
     except Usage as e:
         print(f"watch.py: {e}", file=sys.stderr)
         return EXIT_USAGE
-    cmd = {"start": cmd_start, "wait": cmd_wait, "baseline": cmd_baseline, "label": cmd_label}[a.cmd]
+    cmd = {"start": cmd_start, "wait": cmd_wait, "baseline": cmd_baseline, "label": cmd_label,
+           "hold": cmd_hold}[a.cmd]
     try:
         return cmd(a, unit, release.bot_authors())
     except (github.GhError, ValueError, KeyError, TypeError) as e:

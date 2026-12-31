@@ -8,7 +8,9 @@ set's scope screen has reached the operator in a digest (question-digest.py, kin
 With --apply it creates NEW-n issues (status TRIAGE), appends a version to each updated issue
 (refusing when the issue moved past the version the analyst read), links the PRD to every issue
 by PRODUCES and each blocker to its issue by BLOCKS (a blocker outside the set, an ISS-n or a PRD-n whose work
-must land first, is linked too), skipping links that exist. Every write is
+must land first, is linked too), skipping links that exist. Every NEW-n in a published text is the issue's real
+slug: new issues are created first, and one that named an issue created after it gets one more version, made from
+the text ClosedLoop holds then, so a re-run finds nothing left to replace. Every write is
 recorded in requirements/published.json as it happens, so a re-run resumes instead of repeating.
 
 A session can stop between a write and its record. So each issue write first records its intent (published.json
@@ -21,24 +23,47 @@ import datetime
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPTS)
 import closedloop  # noqa: E402
+import tracker  # noqa: E402
 import veto_screens  # noqa: E402
 
 
 def body(path):
     """Issue text without its '# title' line: ClosedLoop holds the title separately."""
     with open(path, encoding="utf-8") as fh:
-        lines = fh.read().splitlines()
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    if lines and lines[0].startswith("# "):
-        lines.pop(0)
-    return "\n".join(lines).strip() + "\n"
+        return tracker.issue_body(fh.read())
+
+
+def named(text, pub):
+    """`text` with each draft key whose issue exists replaced by its slug."""
+    return re.sub(r"\bNEW-\d+\b", lambda m: pub["issues"].get(m[0], {}).get("slug", m[0]), text)
+
+
+def drafts_in(text, keys):
+    """The set's draft keys `text` still names."""
+    return sorted(set(re.findall(r"\bNEW-\d+\b", text)) & keys)
+
+
+def name_drafts(cl, pub, record):
+    """Every issue exists: give the ones created with a draft key in their text a version that names the slugs."""
+    for key, p in pub["issues"].items():
+        if not p.get("drafts"):
+            continue
+        text, version, _ = cl.content(p["slug"])
+        new = named(text, pub)
+        if new != text:
+            print(f"append v{version + 1} to {p['slug']}: {', '.join(p['drafts'])} by slug")
+            cl.call("create-document-version", documentId=p["slug"], content=new)
+            version += 1
+        p["version"] = version
+        del p["drafts"]
+        record()
 
 
 def now():
@@ -68,6 +93,8 @@ def recover_intents(cl, pub, read_version, record):
             slug = created_issue(cl, it["title"], set(read_version))
             if slug:
                 pub["issues"][key] = {"slug": slug, "version": 1}
+                if it.get("drafts"):
+                    pub["issues"][key]["drafts"] = it["drafts"]
             print(f"recovered {it['event']}: " + (f"{slug} exists; adopted" if slug else "nothing was created"))
         else:
             latest = cl.call("get-document", documentId=key)["latestVersion"]
@@ -97,7 +124,7 @@ def links_of(cl, slug):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--task-dir", required=True)
-    p.add_argument("--prd", required=True)
+    p.add_argument("--prd", "--document", dest="prd", required=True)
     p.add_argument("--project", help="project for new issues; default the PRD's project")
     p.add_argument("--apply", action="store_true")
     a = p.parse_args(argv)
@@ -138,21 +165,27 @@ def main(argv=None):
         else:
             recover_intents(cl, pub, read_version, record)
 
-    for i in r["issues"]:
+    def is_new(i):
+        return i["key"].startswith("NEW-") or i["action"] == "create"
+
+    new_keys = {i["key"] for i in r["issues"] if is_new(i)}
+    for i in sorted(r["issues"], key=lambda i: not is_new(i)):  # new ones first: an updated text can name their slugs
         key, path = i["key"], os.path.join(out, i["file"])
         if key in pub["issues"]:
             continue
         # A NEW-n issue does not exist yet whatever the review marked it: "update" and "unchanged" are
         # relative to the authored draft, not to ClosedLoop.
-        if key.startswith("NEW-") or i["action"] == "create":
+        if is_new(i):
             print(f"{act}create issue {key}: {i['title']!r} in {project}")
             if a.apply:
+                text = named(body(path), pub)
+                drafts = drafts_in(text, new_keys)
                 pub["intents"][key] = {"event": f"{task}:{key}:create", "action": "create", "title": i["title"],
-                                       "at": now()}
+                                       "drafts": drafts, "at": now()}
                 record()
-                d = cl.call("create-document", type="ISSUE", title=i["title"], content=body(path),
+                d = cl.call("create-document", type="ISSUE", title=i["title"], content=text,
                             projectId=project)
-                pub["issues"][key] = {"slug": d["slug"], "version": 1}
+                pub["issues"][key] = {"slug": d["slug"], "version": 1, **({"drafts": drafts} if drafts else {})}
                 del pub["intents"][key]
                 record()
         elif i["action"] == "unchanged":
@@ -166,10 +199,13 @@ def main(argv=None):
                 pub["intents"][key] = {"event": f"{task}:{key}:version", "action": "version", "from": latest,
                                        "at": now()}
                 record()
-                cl.call("create-document-version", documentId=key, content=body(path))
+                cl.call("create-document-version", documentId=key, content=named(body(path), pub))
                 pub["issues"][key] = {"slug": key, "version": latest + 1}
                 del pub["intents"][key]
                 record()
+
+    if a.apply:
+        name_drafts(cl, pub, record)
 
     def slug(key):
         return pub["issues"].get(key, {}).get("slug", key)

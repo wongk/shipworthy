@@ -5,19 +5,24 @@ Usage:
   question-digest.py --root DIR --wake-id ID (--task-dir DIR ... | --all-tasks)
   question-digest.py add    --task-dir DIR --subject S --question Q --fact F ... --option "LABEL -- COST" ...
                             --recommend R --default D [--kind escalation|pr_event]
+                            [--title T] [--blocks B]
+  question-digest.py add    --kind action --task-dir DIR --subject S --title T --question Q --default D [--blocks B]
   question-digest.py answer --task-dir DIR --subject S --answer A
 
 `add` puts an orchestrator question into the task's inbox, in any stage: a refused transition, a gate failure the
-loop cannot settle, a needed waiver. The next digest carries it, and `answer` closes it.
+loop cannot settle, a needed waiver. The next digest carries it, once, and `answer` closes it. Until then it stays on
+the session's list (needs_you.py), which --title (one plain sentence) and --blocks (what waits on it) write: an item
+is asked once and listed until answered, never asked again. `--kind action` is something only the operator can do (add
+an event to a GitHub App, put on a label): no options; `answer` it once it is done. `answer` also closes a decision record's question (subject `record:ADR-1`).
 
 Writes <root>/digest/<timestamp>.md (what the orchestrator asks, in one batched round) and .json (the items,
 schema kind `digest`, and the wake id), and prints the .md path.
-Exit 0 written; 10 nothing awaits the operator (nothing written); 1 refused, nothing written: a digest was
+Exit 0 written; 10 nothing new to ask (nothing written); 1 refused, nothing written: a digest was
 already written in this wake, or a source item lacks options, a recommendation or a default, or a question
 was raised outside the digest's sources (each named).
 
 --task-dir names each task this orchestrator owns (repeat it); --all-tasks takes every task under root. One of
-the two is required: a session started for one PRD must not ask about another task's work (PRD-2's first
+the two is required: a session started for one PRD must not ask about another task's work (PRD-3's first
 session was asked to sample ISS-5's triage declines).
 
 Sources, per task dir under root (a directory holding state.json; abandoned and closed tasks skipped):
@@ -26,6 +31,7 @@ Sources, per task dir under root (a directory holding state.json; abandoned and 
                resolve. The first two are also detected from state.json, and each detected one must have an
                inbox item, open or answered, whose subject names it (`U1:rework-limit`, `U1:gate:quality`,
                `task:gate:overlap-check`)
+  action       inbox/*.json items of kind action, as above
   requirement  requirements/readiness.json questions with no answer
   record       decision records (records/*.md beside the plan, or in the task dir) at **Status:** IN_REVIEW
   scope        a PRD set's scope screen while its task is in stage requirements, for veto (Revision 5.1 chunk 4):
@@ -38,7 +44,8 @@ Sources, per task dir under root (a directory holding state.json; abandoned and 
   outline      the plan's ## Outline while the task is in stage plan, for veto; asked once per plan text
   pr_event     inbox/*.json items of kind pr_event. The PR shepherd marks events for the operator in
                units/<U>/shepherd.json `escalations[]` (all but `merged`, which the orchestrator reconciles,
-               and a conflict or queue ejection a finished rebase has since answered); each must have an inbox item, open or answered, with subject `<U>:pr:<event>`
+               a conflict or queue ejection a finished rebase has answered, and every event of a unit that has
+               merged or ended); each must have an inbox item, open or answered, with subject `<U>:pr:<event>`
   sampling     triage declines, sampled at params.json sampling.triage_pushbacks_and_declines; asked once
 A question a role raised in a verdict (`questions[]` in units/<U>/verdict.json, or the planner's verdict
 beside the plan) reaches the operator only as an inbox item whose subject is `<U>:question:<id>` (or
@@ -86,6 +93,8 @@ def missing(it):
     out = []
     if not it["question"].strip():
         out.append("question")
+    if it["kind"] == "action":
+        return out + ([] if it["default"].strip() else ["default"])
     if not it["options"] or any(not o["label"].strip() for o in it["options"]):
         out.append("options")
     if not it["recommendation"].strip():
@@ -109,7 +118,8 @@ def requirement_items(task, task_dir):
         out.append(item(task, "requirement", f"requirements:{q.get('id')}",
                         f"{q.get('issue', '')}: {q.get('text', '')}".strip(": "), [q.get("why", "")],
                         [split_option(o) for o in q.get("options") or []], q.get("recommendation") or "",
-                        q.get("default") or ""))
+                        q.get("default") or "",  # a reworded question is a new one to ask
+                        key=f"requirements:{q.get('id')}:{hashlib.sha256(str(q.get('text')).encode()).hexdigest()[:8]}"))
     return out
 
 
@@ -144,8 +154,14 @@ def parse_record(text):
     return (status.group(1) if status else None), (title.group(1).strip() if title else ""), facts, options, rec
 
 
+def answered_ids(task_dir):
+    return {(read_json(p, "inbox") or {}).get("id") for p in glob.glob(os.path.join(task_dir, "inbox", "answered", "*.json"))}
+
+
 def record_items(task, task_dir, st):
-    out = []
+    """Records at IN_REVIEW whose current text the operator has not answered. The answer counts, not only the header:
+    ISS-17's stayed IN_REVIEW after the operator approved it, and was asked again six days later."""
+    out, answered = [], answered_ids(task_dir)
     for d in record_dirs(task_dir, st):
         for path in sorted(glob.glob(os.path.join(d, "*.md"))):
             with open(path, encoding="utf-8") as fh:
@@ -158,7 +174,7 @@ def record_items(task, task_dir, st):
             out.append(item(task, "record", f"record:{name}", f"Approve decision record {name}: {title}?", facts,
                             options, rec, "The plan waits: a plan rests only on approved records, so no unit starts "
                             "until this one is approved or replaced.", key=f"{name}:{sha}"))
-    return out
+    return [i for i in out if i["id"] not in answered]
 
 
 def inbox(task_dir):
@@ -190,11 +206,16 @@ def triage_routes(task_dir, uid):
         return None
 
 
-def rebased_since(udir, spath):
-    """Did unit-run.py rebase finish after the shepherd wrote `spath`?"""
+def rebase_answered(udir, spath, event):
+    """Did a finished unit-run.py rebase answer the event: it moved the very head that conflicted (a conflict's id), or
+    it is newer than the shepherd's record? The record's age alone is not enough: a later close run rewrites it with
+    the old escalation still in it (ISS-19 U1)."""
     path = os.path.join(udir, "rebase.json")
-    return (os.path.isfile(path) and os.path.getmtime(path) >= os.path.getmtime(spath)
-            and read_json(path, "rebase").get("finished") is True)
+    if not os.path.isfile(path):
+        return False
+    rebase = read_json(path, "rebase")
+    return rebase.get("finished") is True and (rebase.get("old_head") == event
+                                               or os.path.getmtime(path) >= os.path.getmtime(spath))
 
 
 def detected(task_dir, st):
@@ -212,13 +233,17 @@ def detected(task_dir, st):
     for name, g in sorted(st["stage_gates"].items()):
         if g["result"] == "uncomputable":
             out.append((f"task:gate:{name}", f"gate {name} is uncomputable for the task: {g['detail']}"))
+    over = {u["id"] for u in st["units"] if u["status"] in ("merged", *TERMINAL)}  # no PR left to decide about
     for spath in sorted(glob.glob(os.path.join(task_dir, "units", "*", "shepherd.json"))):
         uid = os.path.basename(os.path.dirname(spath))
+        if uid in over:
+            continue
         doc = read_json(spath, f"{uid} shepherd")
         for e in (doc.get("escalations") or []) if isinstance(doc, dict) else []:
             if e.get("kind") == "merged":  # the orchestrator's own reconcile path, not an operator question
                 continue
-            if e.get("kind") in ("conflict", "queue_ejected") and rebased_since(os.path.dirname(spath), spath):
+            if e.get("kind") in ("conflict", "queue_ejected") and rebase_answered(os.path.dirname(spath), spath,
+                                                                                       e.get("event")):
                 continue
             out.append((f"{uid}:pr:{e.get('event')}", f"the PR shepherd marked {e.get('kind')} event {e.get('event')} "
                         f"on {uid} for the operator ({e.get('text', '')[:80]})"))
@@ -300,11 +325,14 @@ def inbox_path(task_dir, subject, answered=False):
 
 def cmd_add(argv):
     p = argparse.ArgumentParser(prog="question-digest.py add")
-    for flag in ("--task-dir", "--subject", "--question", "--recommend", "--default"):
+    for flag in ("--task-dir", "--subject", "--question", "--default"):
         p.add_argument(flag, required=True)
-    p.add_argument("--fact", action="append", required=True)
-    p.add_argument("--option", action="append", required=True, help="'LABEL -- COST'; at least two")
-    p.add_argument("--kind", choices=("escalation", "pr_event"), default="escalation")
+    p.add_argument("--fact", action="append", default=[])
+    p.add_argument("--option", action="append", default=[], help="'LABEL -- COST'; at least two")
+    p.add_argument("--recommend", default="")
+    p.add_argument("--title", help="its line in the session's list: one plain sentence")
+    p.add_argument("--blocks", help="what waits on it, or `nothing`")
+    p.add_argument("--kind", choices=("escalation", "pr_event", "action"), default="escalation")
     a = p.parse_args(argv)
     ws = os.path.join(a.task_dir, "workstream.json")
     st = {"task_id": read_json(ws, "workstream")["prd"]} if os.path.isfile(ws) else \
@@ -313,9 +341,13 @@ def cmd_add(argv):
     path = inbox_path(a.task_dir, a.subject)
     it = item(st["task_id"], a.kind, a.subject, a.question, a.fact, options, a.recommend, a.default,
               key=f"{a.subject}:{int(time.time())}")
+    it.update({k: v for k, v in (("title", a.title), ("blocks", a.blocks)) if v})
     lacks = missing(it)
-    if len(options) < 2:
-        lacks.append("a second option")
+    if a.kind != "action":
+        lacks += [] if a.fact else ["a fact"]
+        lacks += [] if len(options) > 1 else ["a second option"]
+    elif not a.title:
+        lacks.append("a title")
     lacks += [f"the cost of option {o['label']!r}" for o in options if not o["cost"]]
     if lacks:
         raise Rejected(f"{a.subject} lacks: {', '.join(lacks)}")
@@ -336,9 +368,15 @@ def cmd_answer(argv):
     a = p.parse_args(argv)
     found = [f for f in glob.glob(os.path.join(a.task_dir, "inbox", "*.json"))
              if (read_json(f, "inbox") or {}).get("subject") == a.subject]
-    if len(found) != 1:
-        raise Rejected(f"{len(found)} open inbox items with subject {a.subject}")
-    doc = dict(read_json(found[0], "inbox"), answer=a.answer)
+    state = os.path.join(a.task_dir, "state.json")
+    if not found and a.subject.startswith("record:") and os.path.isfile(state):
+        st = read_json(state, "task state")
+        docs = [i for i in record_items(st["task_id"], a.task_dir, st) if i["subject"] == a.subject]
+    else:
+        docs = [read_json(f, "inbox") for f in found]
+    if len(docs) != 1:
+        raise Rejected(f"{len(docs)} open items with subject {a.subject}")
+    doc = dict(docs[0], answer=a.answer)
     dest, k = inbox_path(a.task_dir, a.subject, answered=True), 1
     stem = dest[:-len(".json")]
     while os.path.exists(dest):  # the same subject asked and answered before
@@ -348,7 +386,8 @@ def cmd_answer(argv):
     with open(dest, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
-    os.remove(found[0])
+    for f in found:
+        os.remove(f)
     print(dest)
     return 0
 
@@ -431,6 +470,8 @@ def collect(root, task_dirs, asked):
         open_items, _, bad = inbox(d)
         rejected += [f"{ws['prd']}: {b}" for b in bad]
         items += undelivered_items(d, ws) + open_items
+    # Asked once: an open item an earlier digest carried stays on the session's list (needs_you.py) instead.
+    items = [i for i in items if i["id"] not in asked]
     order = {k: rank for rank, k in enumerate(DIGEST_KINDS)}
     items.sort(key=lambda i: (order[i["kind"]], i["task_id"], i["subject"]))
     return items, rejected
@@ -445,9 +486,11 @@ def render(items, wake_id, at):
     for n, i in enumerate(items, 1):
         out += [f"## {n}. {i['question']}", "", f"_{i['task_id']} · {i['kind']} · {i['subject']}_", ""]
         out += [f"- {f}" for f in i["facts"]]
-        out += ["", "Options:"] + [f"{k}. **{o['label']}**" + (f" — {o['cost']}" if o["cost"] else "")
-                                   for k, o in enumerate(i["options"], 1)]
-        out += ["", f"Recommended: {i['recommendation']}", f"If unanswered: {i['default']}", ""]
+        if i["options"]:
+            out += ["", "Options:"] + [f"{k}. **{o['label']}**" + (f" — {o['cost']}" if o["cost"] else "")
+                                       for k, o in enumerate(i["options"], 1)]
+        out += [""] + ([f"Recommended: {i['recommendation']}"] if i["recommendation"] else [])
+        out += [f"If unanswered: {i['default']}", ""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -488,7 +531,7 @@ def main(argv=None):
         print(f"REFUSED {len(rejected)} source item(s) cannot reach the operator as they are; nothing written")
         return 1
     if not items:
-        print("nothing awaits the operator")
+        print("nothing new to ask the operator; what is still open is on the session's list: needs_you.py --task-dir ...")
         return 10
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     os.makedirs(digest_dir, exist_ok=True)

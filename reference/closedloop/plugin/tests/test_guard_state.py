@@ -60,6 +60,9 @@ class GuardState(unittest.TestCase):
         cmd = "python3 scripts/transition.py waive d --gate g --by kris --reason r"
         self.assertEqual(run("Bash", command=cmd), 2)
         self.assertEqual(run("Bash", role=None, command=cmd), 0)
+        cmd = "python3 scripts/transition.py amend-requirement d --issue ISS-7 --old a --new b --by kris --ruling r"
+        self.assertEqual(run("Bash", command=cmd), 2)
+        self.assertEqual(run("Bash", role=None, command=cmd), 0)
 
     def test_lc_shell_is_guarded_too(self):
         self.assertEqual(run("mcp__lc__bash", command=f"echo {{}} > {STATE}"), 2)

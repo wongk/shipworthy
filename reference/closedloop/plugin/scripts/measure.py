@@ -3,6 +3,8 @@
 
 Usage:
   measure.py collect [--root DIR] [--refresh]    measure every merged unit not yet in the ledger
+  measure.py killed  [--root DIR] [--apply]      runs killed at their time limit before kills were recorded: what each used,
+                                                 by its transcript; --apply keeps it in the ledger and corrects its costs
   measure.py status  [--root DIR] [--json]       each trial in config/trials.json: its sample so far, and whether to judge it
   measure.py compare TRIAL [--root DIR] [--json] the trial's metrics before and after; --early to see them before the sample is full
 
@@ -17,7 +19,9 @@ not counted as made under it. `before` is every unit whose run came before the c
 Per row: hours and lines from git, GitHub and the record's history; costs from the run results. `acted` counts findings of
 medium or higher from reviews after the first that were accepted or ruled fix, and `unruled` such findings with no outcome
 on record. `pr_fixes` counts PR threads triage ruled fix: what every review missed. `fleet_findings` leaves out findings
-the reviewer added itself or from the acceptance criteria, which gen-1's reviews did not have.
+the reviewer added itself or from the acceptance criteria, which gen-1's reviews did not have. `gate_test_minutes`
+is what the quality gate's test runs took, `gate_test_failures` the runs with a failing test; `pr_proof_failures` counts
+proof runs on the open PR with one: what the gate missed.
 """
 import argparse
 import datetime
@@ -25,11 +29,14 @@ import glob
 import json
 import os
 import random
+import re
 import statistics
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import github  # noqa: E402
+import runlog  # noqa: E402
+import sessions  # noqa: E402
 import support  # noqa: E402
 import unit_records  # noqa: E402
 from branch_facts import git  # noqa: E402
@@ -133,13 +140,83 @@ def hours(a, b):
 
 def role_runs(unit_dir):
     """The unit's role sessions, oldest first: (record, result or {})."""
-    out = []
+    out, task_dir = [], os.path.dirname(os.path.dirname(unit_dir))
+    past = runlog.past_kills(task_dir)
     for path in glob.glob(os.path.join(unit_dir, "runs", "*.meta.json")):
         meta = read_json(path)
         if isinstance(meta, dict) and meta.get("role"):
+            if past and "killed" not in meta:
+                meta["killed"] = past.get(runlog.run_name(task_dir, path))
             result = read_json(path[:-len(".meta.json")] + ".json")
             out.append((meta, result if isinstance(result, dict) else {}))
     return sorted(out, key=lambda r: r[0].get("started_at") or "")
+
+
+def costs(runs):
+    """{role: dollars} of a unit's runs, the killed ones included."""
+    out = {}
+    for meta, result in runs:
+        out[meta["role"]] = round(out.get(meta["role"], 0) + runlog.spent(meta, result)["cost"], 2)
+    return out
+
+
+def killed_runs(root):
+    """{run: its `killed` record} of the unit runs killed at their time limit before kills were recorded: no result, and
+    a stderr file written as the limit passed."""
+    out = {}
+    for task_dir, state in states(root).items():
+        trees = {u["id"]: u.get("worktree") for u in state["units"]}
+        for path in glob.glob(os.path.join(task_dir, "units", "*", "runs", "*.meta.json")):
+            stem, meta = path[:-len(".meta.json")], read_json(path) or {}
+            start, wt = runlog.parse_time(meta.get("started_at")), trees.get(path.split(os.sep)[-3])
+            if meta.get("killed") or os.path.exists(stem + ".json") or not (start and wt and os.path.exists(stem + ".err")):
+                continue
+            begun, end = start.timestamp(), os.path.getmtime(stem + ".err")
+            if end - begun >= sessions.ROLE_TIMEOUT - 5:
+                out[runlog.run_name(task_dir, path)] = runlog.killed_record(sessions.TRANSCRIPTS, wt, meta.get("role"), begun, end)
+    return dict(sorted(out.items()))
+
+
+def record_kills(root, apply):
+    """Print what each past killed run used; with `apply`, keep it in the ledger and correct the costs of their units.
+    The runs' own records belong to their tasks and are not touched."""
+    found = killed_runs(root)
+    for name, used in found.items():
+        print(f"{name}: " + (f"${used['cost']:.2f}, {used['turns']} turns" if used["turns"] else "no transcript"))
+    if not (apply and found):
+        return
+    path = os.path.join(root, LEDGER)
+    with support.FileLock(path + ".lock"):
+        doc = support.read_json(path) or {}
+        # A transcript is deleted in time: a run it no longer covers keeps what was read before.
+        kept = {k: v for k, v in (doc.get("killed") or {}).items() if v["turns"]}
+        write_json(path, dict(doc, killed={**found, **kept}))
+        rows = ledger(root)
+        for row in rows.values():
+            task, unit = row["unit"].split("/")
+            runs = role_runs(os.path.join(root, task, "units", unit))
+            if any(m.get("killed") for m, _ in runs):
+                row["cost"] = costs(runs)
+        write_ledger(root, rows)
+
+
+def write_ledger(root, rows):
+    """Replace the ledger's rows, keeping what else it holds. The caller has its lock."""
+    path = os.path.join(root, LEDGER)
+    write_json(path, dict(support.read_json(path) or {}, units=[rows[k] for k in sorted(rows)]))
+
+
+def test_runs(unit_dir, kind):
+    """(runs that reported, their minutes, those with a failing test) of the unit's `<kind>-<ts>.log` test runs."""
+    minutes, failed, n = 0, 0, 0
+    for path in glob.glob(os.path.join(unit_dir, "runs", f"{kind}-*.log")):
+        with open(path, errors="replace") as fh:
+            text = fh.read()
+        result = re.search(r"^(?:\*\*Targeted test proof\*\*|Tests since) .* (\d+) failed,", text, re.M)
+        if result:
+            took = re.search(r"^Total test proof time: (\d+)s", text, re.M)
+            n, minutes, failed = n + 1, minutes + (int(took.group(1)) / 60 if took else 0), failed + (result.group(1) != "0")
+    return n, round(minutes, 1), failed
 
 
 def measure(task_dir, state, unit):
@@ -151,9 +228,6 @@ def measure(task_dir, state, unit):
         return None
     runs = role_runs(unit_dir)
     builds = [m for m, _ in runs if m["role"] == "implementer" and m.get("mode") in (None, "build")]
-    cost = {}
-    for meta, result in runs:
-        cost[meta["role"]] = round(cost.get(meta["role"], 0) + (result.get("total_cost_usd") or 0), 2)
     started = next((h["at"] for h in state.get("history") or []
                     if h.get("unit") == unit["id"] and h.get("to") == "build"), None)
     lines, fleet = review_scope(unit_dir, repo)
@@ -161,13 +235,19 @@ def measure(task_dir, state, unit):
     row = {"unit": f"{os.path.basename(task_dir)}/{unit['id']}", "track": state.get("track"), "pr": unit["pr"],
            "built": built.get("started_at") or started, "build_model": built.get("model"),
            "build_effort": built.get("effort"), "plugin": built.get("plugin"),
-           "review_lines": lines, "fleet_findings": fleet, "cost": cost,
+           "review_lines": lines, "fleet_findings": fleet, "cost": costs(runs),
            "rework_rounds": unit.get("rework_rounds") or 0,
            "first_pass_merged": not any(m["role"] == "implementer" and m.get("mode") in ("rework", "polish")
                                         for m, _ in runs),
            "build_to_pr_hours": hours(started, pr["opened"]), "pr_to_merge_hours": hours(pr["opened"], pr["merged"]),
            "last_commit_to_merge_hours": hours(pr["last_commit"], pr["merged"]),
+           "proof_runs": len(glob.glob(os.path.join(unit_dir, "runs", "test-proof-*.log"))),
            "merged": pr["merged"], "pr_lines": pr["pr_lines"], "pr_threads": pr["pr_threads"]}
+    gate, proofs = test_runs(unit_dir, "gate-tests"), test_runs(unit_dir, "test-proof")
+    if gate[0]:
+        row.update(gate_test_minutes=gate[1], gate_test_failures=gate[2])
+    if gate[0] or proofs[0]:
+        row["pr_proof_failures"] = proofs[2]
     review = review_row(unit_dir)
     if review:
         row.update(reviewed=review["started"], first_findings=review["first_findings"], pr_fixes=review["pr_fixes"],
@@ -214,22 +294,32 @@ def collect(root, refresh=False):
         path = os.path.join(root, LEDGER)
         with support.FileLock(path + ".lock"):  # another session may have added its own unit meanwhile
             have = {**ledger(root), **new}
-            write_json(path, {"units": [have[k] for k in sorted(have)]})
+            write_ledger(root, have)
     return have, sorted(new), left
 
 
 # Trials
 
 def of_model(row, trial):
-    want = trial["sample"].get("build_model")
-    return not want or str(row.get("build_model") or "").startswith(want)
+    want, effort = trial["sample"].get("build_model"), trial["sample"].get("build_effort")
+    return (not want or str(row.get("build_model") or "").startswith(want)) \
+        and (not effort or row.get("build_effort") == effort)
+
+
+def waited_on_day_off(row, waited):
+    """Whether any of the `waited` hours before the row's merge fell on a day the operator did not work (trials.json
+    `days_off`, local dates): the operator merges, so such a wait says nothing about the plugin."""
+    merged = datetime.datetime.fromisoformat(row["merged"].replace("Z", "+00:00")).astimezone()
+    day, last = (merged - datetime.timedelta(hours=waited)).date(), merged.date()
+    off = set(support.load(TRIALS).get("days_off") or [])
+    return any((day + datetime.timedelta(days=n)).isoformat() in off for n in range((last - day).days + 1))
 
 
 def groups(rows, trial):
-    """(before, after) rows of a merged_units or tasks trial. A unit made after the change on another model than the
-    trial's is in neither."""
+    """(before, after) rows of a merged_units or tasks trial. A unit made after the change on another model or effort
+    than the trial's is in neither, nor is one older than `before_since`."""
     key = "reviewed" if trial["sample"].get("by") == "reviewed" else "built"
-    before = [r for r in rows if r.get(key) and r[key] < trial["since"]]
+    before = [r for r in rows if r.get(key) and trial["sample"].get("before_since", "") <= r[key] < trial["since"]]
     after = [r for r in rows if r.get(key) and r[key] >= trial["since"] and of_model(r, trial)]
     return before, after
 
@@ -306,6 +396,9 @@ def value(row, name):
         return sum(row["cost"].values())
     if name.endswith("_cost") and name[:-5] in ("implementer", "reviewer"):
         return row["cost"].get(name[:-5], 0)
+    if name.endswith("_to_merge_hours") and row.get(name) is not None and row.get("merged") \
+            and waited_on_day_off(row, row[name]):
+        return None
     return row.get(name)
 
 
@@ -390,11 +483,13 @@ def show_status(root, rows, as_json):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("collect", "status", "compare"):
+    for name in ("collect", "killed", "status", "compare"):
         s = sub.add_parser(name)
         s.add_argument("--root", default=support.tasks_root())
         if name == "collect":
             s.add_argument("--refresh", action="store_true")
+        elif name == "killed":
+            s.add_argument("--apply", action="store_true")
         else:
             s.add_argument("--json", action="store_true")
         if name == "compare":
@@ -403,6 +498,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "collect":
         collect_reporting(a.root, a.refresh)
+        return 0
+    if a.cmd == "killed":
+        record_kills(a.root, a.apply)
         return 0
     rows = list(ledger(a.root).values())
     if a.cmd == "status":
@@ -414,7 +512,7 @@ def main(argv=None):
         return 1
     task_states = states(a.root)
     s = sample(a.root, trial, rows, task_states)
-    if not s["ready"] and not a.early:
+    if not s["ready"] and trial["status"] != "judged" and not a.early:
         print(f"REFUSED {a.trial} has {s['have']} of {s['need']}: too few to judge (--early shows them anyway)")
         return 1
     result = compare(rows, trial, task_states)

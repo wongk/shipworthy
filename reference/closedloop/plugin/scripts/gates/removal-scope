@@ -15,7 +15,8 @@ commits, this gate passes when:
 
 Tests first (`mode: first`). The tests the test engineer wrote before the build stand for the criteria
 independently of the implementer: after their span, no assertion line they added may be removed from its file
-unless verdict.json `test_edits` lists the file with the criterion that requires the change.
+unless verdict.json `test_edits` lists the file with the criterion that requires the change. A renamed file is judged
+under its new name, and may be listed under either; a rename to a name that is not a test file's must be listed.
 
 No test-engineer-runs.json: no session recorded, nothing to check. A span whose commits are gone (a rebase rewrote
 them) is reported and skipped: the rebased unit is re-reviewed whole.
@@ -44,8 +45,12 @@ def first_problems(wt, run, head, edits):
     """Assertions a tests-first span added that a later commit removed."""
     problems = []
     for path, (added, _) in tc.file_diffs(wt, run["from"], run["to"]).items():
-        if not is_test_file(path) or path in edits:
+        if not is_test_file(path) or not any(ASSERTION.search(ln) for ln in added):
             continue
+        names = tc.tests_first_names(wt, run["to"], path, edits, head)
+        if names is None:
+            continue
+        path = names[-1]
         p = subprocess.run(["git", "-C", wt, "show", f"{head}:{path}"], capture_output=True)
         now = set(p.stdout.decode("utf-8", "replace").split("\n")) if p.returncode == 0 else set()
         gone = [ln for ln in added if ASSERTION.search(ln) and ln not in now]

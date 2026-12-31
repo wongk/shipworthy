@@ -78,6 +78,22 @@ class Jobs(unittest.TestCase):
         out = self.jobs("await", "--task-dir", self.task, "--ceiling", "20")
         self.assertIn("DIED", out.stdout)
 
+    def test_a_pid_given_to_another_process_is_not_the_job(self):
+        self.jobs("launch", "--task-dir", self.task, "--label", "slow", "--", "sleep 60")
+        (path,) = [os.path.join(self.env["DELIVERY_JOBS_DIR"], f) for f in os.listdir(self.env["DELIVERY_JOBS_DIR"])]
+        with open(path) as fh:
+            job = json.load(fh)
+        self.addCleanup(os.killpg, job["pid"], 9)
+        self.assertTrue(job["process_start"])
+        self.assertIn("running", self.jobs("status").stdout)
+        for change, said in (({"process_start": "Mon Jan 1 00:00:00 2024"}, "died UNREPORTED"),
+                             ({"process_start": None}, "running UNREPORTED"),  # recorded before the start time was kept
+                             ({"process_start": None, "reported": True, "ended": "died", "exit": None}, "")):
+            with open(path, "w") as fh:
+                json.dump(dict(job, **change), fh)
+            out = self.jobs("status").stdout
+            self.assertTrue(out.startswith(said) if said else out == "", out)
+
     def test_the_stop_hook_blocks_an_unwatched_job_and_allows_a_watched_one(self):
         transcript = self.transcript()
         self.assertIsNone(self.hook(transcript))  # nothing launched yet

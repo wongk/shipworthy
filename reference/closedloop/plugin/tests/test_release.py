@@ -1,6 +1,8 @@
 """Tests for the release engineer: scripts/release.py (preflight, PR body) and its unit-run.py role.
 Run: python3 -m unittest discover -s tests"""
 import argparse
+import contextlib
+import hashlib
 import io
 import json
 import os
@@ -32,7 +34,8 @@ a = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as fh:
     fh.write(json.dumps({"tool": "gh", "argv": a}) + "\n")
 if a[:2] == ["pr", "view"]:
-    print(json.dumps({"body": os.environ["FAKE_PR_BODY"], "headRefOid": os.environ["FAKE_PR_HEAD"]}))
+    print(json.dumps({"body": os.environ["FAKE_PR_BODY"], "headRefOid": os.environ["FAKE_PR_HEAD"],
+                      "baseRefName": os.environ.get("FAKE_PR_BASE", "main"), "state": "OPEN"}))
     sys.exit(0)
 sys.exit(4)
 '''
@@ -41,6 +44,16 @@ sys.exit(4)
 def git(cwd, *argv):
     return subprocess.run(["git", "-C", cwd, *argv], check=True, capture_output=True, text=True,
                           env=GIT_ENV).stdout.strip()
+
+
+def proof_block(commit, failed=0):
+    files = "[apps/api]<br>passed apps/api/a.test.ts"
+    return ("<!-- targeted-test-proof:start -->\n"
+            f"**Targeted test proof** for commit `{commit}`: 1 files, {1 - failed} passed, {failed} failed, 0 not run, 0 absent, "
+            f"0 without a config. Fingerprint `{hashlib.sha256(files.encode()).hexdigest()}`.\n"
+            "Results per config: apps/api: 1 passed.\n"
+            f"<details><summary>Test files</summary><code>{files}</code></details>\n"
+            "<!-- targeted-test-proof:end -->")
 
 
 class Release(unittest.TestCase):
@@ -129,6 +142,15 @@ class Release(unittest.TestCase):
         self.assertIn("Nothing: no later unit depends on this one.", text)
         self.assertFalse(text.startswith("Stacked"))
 
+    def test_body_lists_the_requirements_the_operator_changed(self):
+        self.assertNotIn("operator changed", release.body(self.task, "U1"))
+        os.makedirs(os.path.join(self.task, "requirements"), exist_ok=True)
+        with open(os.path.join(self.task, "requirements", "rulings.json"), "w") as fh:
+            json.dump({"rulings": [{"issue": "ISS-7", "edits": [{"old": "300 ms", "new": "500 ms"}]}]}, fh)
+        text = release.body(self.task, "U1")
+        self.assertIn('- ISS-7: "300 ms" is now "500 ms"', text)
+        self.assertEqual(release.body_problems(text), [])
+
     def test_findings_from_different_rounds_that_share_an_id_are_both_listed(self):
         # Finding ids restart each review round: round 1's F-1 and round 2's F-1 are different findings.
         first = "f" * 40
@@ -191,12 +213,12 @@ class Release(unittest.TestCase):
         self.assertIn("- A-2: no other writer Review: not checked", text)
 
     def test_body_carries_the_repo_template_and_the_title_fits(self):
-        # ISS-11 PR #14: the repo's PR Metadata Gates want its template headings and a short prefixed title.
+        # ISS-11 PR #20: the repo's PR Metadata Gates want its template headings and a short prefixed title.
         text = release.body(self.task, "U1")
         for section in ("## Summary", "## Breaking changes", "## UI Feature Flag", "## Test plan"):
             self.assertIn("\n" + section + "\n", "\n" + text)
         self.assertTrue(text.startswith("## Summary"))
-        # ISS-13 PR #15: moved code carrying flag references needs the section answered on its own line.
+        # ISS-13 PR #21: moved code carrying flag references needs the section answered on its own line.
         self.assertRegex(text, r"## UI Feature Flag\n\n\[ui-flag:N/A\] \S.*\n")
         code, out = self.release_cmd("title")
         self.assertEqual((code, out.strip()), (0, "T1 U1: unit U1"))
@@ -206,7 +228,7 @@ class Release(unittest.TestCase):
         self.assertIn("over the repo's 63", out)
 
     def test_breaking_changes_are_the_units_own_not_the_tasks(self):
-        # ISS-6 #13: a reviewer found U5's contract changes listed in U1's PR, copied from the plan.
+        # ISS-6 #17: a reviewer found U5's contract changes listed in U1's PR, copied from the plan.
         def section(text):
             return text.split("## Breaking changes\n\n", 1)[1].split("\n\n", 1)[0]
         with open(os.path.join(self.dir, "verdict.json")) as fh:
@@ -254,7 +276,7 @@ class Release(unittest.TestCase):
         self.assertIn(f"was not run locally (Electron build) (since run: 3 passed (1.2m) at {self.head[:12]})", text)
 
     def test_the_test_plan_fits_the_repos_twenty_lines(self):
-        # ISS-6 #13: 9 gate rows and 9 e2e lines made the Test plan 26 lines, and a required check failed.
+        # ISS-6 #17: 9 gate rows and 9 e2e lines made the Test plan 26 lines, and a required check failed.
         runs = [{"spec": f"e2e/s{i}.spec.ts", "command": "pw", "commit": self.head, "passed": 2, "failed": 0,
                  "line": "2 passed (3s)", "at": f"2026-12-18T10:{i:02d}:00Z"} for i in range(25)]
         runs.append({"spec": "e2e/grid.spec.ts", "command": None, "commit": self.head, "passed": 0, "failed": 0,
@@ -274,7 +296,7 @@ class Release(unittest.TestCase):
     def test_body_names_an_acceptance_recheck(self):
         self.put("review.json", dict(review_doc("U1", commit=self.head), mode="acceptance", prior_commit=self.head,
                                      round=2))
-        self.assertIn(f"(acceptance re-check of {self.head[:12]}, unchanged since its full review, round 2)",
+        self.assertIn(f"(acceptance re-check of {self.head[:12]}, unchanged since the review it returns from, round 2)",
                       release.body(self.task, "U1"))
 
     def test_body_refuses_without_the_records(self):
@@ -285,22 +307,38 @@ class Release(unittest.TestCase):
 
     # ---- preflight ---------------------------------------------------------------------------------
 
-    def mark(self):
-        subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "related-tests.py"), "mark"], cwd=self.wt,
-                       check=True, capture_output=True, env=GIT_ENV)
-
     def test_preflight_clean_records_churn(self):
-        self.mark()
         code, out = self.release_cmd("preflight")
         self.assertEqual(code, 0, out)
         self.assertIn("churn 2 of", out)
         with open(os.path.join(self.task, "state.json")) as fh:
             self.assertEqual(json.load(fh)["units"][0]["churn"], 2)
 
+    def test_preflight_takes_the_operators_waiver_of_the_size_cap(self):
+        # ISS-19 U2: size-budget was waived at HEAD, and the preflight still refused the push.
+        with open(os.path.join(self.wt, "a.ts"), "w") as fh:
+            fh.write("x\n" * 5000)
+        git(self.wt, "commit", "-qam", "large")
+        self.head = git(self.wt, "rev-parse", "HEAD")
+        self.set_state()
+        code, out = self.release_cmd("preflight")
+        self.assertEqual(code, 1)
+        self.assertIn("over the hard cap", out)
+        for commit, want in (("f" * 40, 1), (None, 0)):  # a waiver bound to another commit does not hold here
+            with open(os.path.join(self.task, "state.json")) as fh:
+                st = json.load(fh)
+            st["waivers"] = [dict({"gate": "size-budget", "unit": "U1", "by": "kris", "reason": "r",
+                                   "at": "2026-12-28T19:46:15Z"},
+                                  **({"commit": commit} if commit else {}))]
+            with open(os.path.join(self.task, "state.json"), "w") as fh:
+                json.dump(st, fh)
+            code, out = self.release_cmd("preflight")
+            self.assertEqual(code, want, out)
+        self.assertIn("which kris waived", out)
+
     def test_preflight_records_churn_as_the_wake_that_holds_the_lease(self):
         # The release engineer inherits the wake's DELIVERY_LEASE_HOLDER from unit-run.py; without it the churn
         # write is refused under the wake's own lease.
-        self.mark()
         took = subprocess.run([sys.executable, os.path.join(os.path.dirname(RELEASE), "transition.py"), "lease",
                                self.task, "--holder", "wake-1"], capture_output=True, text=True,
                               env=dict(GIT_ENV, DELIVERY_GATES_CONFIG=self.config))
@@ -312,7 +350,6 @@ class Release(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
     def test_preflight_refuses_a_gate_not_passed_at_head(self):
-        self.mark()
         self.set_state(self.unit(gates={"a": {"result": "pass", "commit": self.base, "at": "2026-12-10T00:00:00Z",
                                               "detail": ""},
                                         "b": {"result": "fail", "commit": self.head, "at": "2026-12-10T00:00:00Z",
@@ -323,11 +360,7 @@ class Release(unittest.TestCase):
                      "gate c has no recorded result", "REFUSED"):
             self.assertIn(line, out)
 
-    def test_preflight_refuses_unverified_tests_an_empty_branch_and_a_unit_not_at_merge(self):
-        code, out = self.release_cmd("preflight")
-        self.assertEqual(code, 1)
-        self.assertIn("related-tests.py check: NOT VERIFIED", out)
-        self.mark()
+    def test_preflight_refuses_an_empty_branch_and_a_unit_not_at_merge(self):
         self.set_state(self.unit(base=self.head, status="triage"))
         code, out = self.release_cmd("preflight")
         self.assertEqual(code, 1)
@@ -351,6 +384,8 @@ class ReleaseRole(unittest.TestCase):
         os.makedirs(self.dir)
         self.wt = os.path.join(self.tmp.name, "wt")
         os.makedirs(os.path.join(self.wt, "packages", "database"))
+        subprocess.run(["git", "init", "-q", "-b", "feature", self.wt], check=True, env=GIT_ENV)
+        git(self.wt, "commit", "-q", "--allow-empty", "-m", "change")
         bin_dir = os.path.join(self.tmp.name, "bin")
         self.log = os.path.join(self.tmp.name, "log", "calls.jsonl")
         os.makedirs(os.path.dirname(self.log))
@@ -378,8 +413,9 @@ class ReleaseRole(unittest.TestCase):
     def test_release_engineer_launch(self):
         a = argparse.Namespace(task_dir=self.task, unit="U1", role="release-engineer", mode=None, round=None,
                                model=None, events=None)
-        with redirect_stdout(io.StringIO()):
+        with self.assertRaises(SystemExit) as e, redirect_stdout(io.StringIO()):
             self.ur.cmd_role(a)
+        self.assertIn("no PR was opened or recorded", str(e.exception))
         with open(self.log) as fh:
             (call,) = [c for c in map(json.loads, fh) if c["tool"] == "launcher"]
         argv = call["argv"]
@@ -402,7 +438,7 @@ class ReleaseRole(unittest.TestCase):
     def launch(self, mode):
         a = argparse.Namespace(task_dir=self.task, unit="U1", role="release-engineer", mode=mode, round=None,
                                model=None, events=None)
-        with redirect_stdout(io.StringIO()):
+        with contextlib.suppress(*([] if mode else [SystemExit])), redirect_stdout(io.StringIO()):  # it opens nothing
             self.ur.cmd_role(a)
         with open(self.log) as fh:
             (call,) = [c for c in map(json.loads, fh) if c["tool"] == "launcher"]
@@ -417,7 +453,7 @@ class ReleaseRole(unittest.TestCase):
         self.assertFalse([r for r in allow if r.startswith("Bash(gh pr edit")])
 
     def test_metadata_mode_may_only_edit_the_title_and_body(self):
-        # ISS-11 PR #14: a PR Metadata Gates failure had no role that could edit the PR's title and body.
+        # ISS-11 PR #20: a PR Metadata Gates failure had no role that could edit the PR's title and body.
         with open(os.path.join(self.task, "state.json")) as fh:
             st = json.load(fh)
         st["units"][1]["pr"] = "https://github.com/acme/app/pull/7"
@@ -449,6 +485,19 @@ class ReleaseRole(unittest.TestCase):
                      "Bash(gh pr merge*)", "Bash(git push -f*)"):
             self.assertIn(rule, deny)
 
+    def test_a_run_that_pushed_nothing_to_an_open_pr_fails(self):
+        # ISS-19 U2: a refused preflight exited 0, and the shepherd and the watch ran with nothing pushed.
+        self.open_pr()
+        a = argparse.Namespace(task_dir=self.task, unit="U1", role="release-engineer", mode=None, round=None,
+                               model=None, events=None)
+        with self.assertRaises(SystemExit) as e, redirect_stdout(io.StringIO()):
+            self.ur.cmd_role(a)
+        self.assertIn(f"is at {'d' * 12}, not at the worktree's", str(e.exception))
+        head = git(self.wt, "rev-parse", "HEAD")
+        os.environ.update(FAKE_PR_HEAD=head, FAKE_PR_BODY=f"Describes head `{head}`.\n")
+        with redirect_stdout(io.StringIO()):
+            self.ur.cmd_role(a)
+
     def test_a_push_that_leaves_the_pr_body_stale_fails_the_run(self):
         # ISS-12 attempt 3: a fix pushed at merge left the open PR's body describing the older head; the
         # operator refreshed it by hand with --mode metadata. The session here pushes and edits nothing.
@@ -461,12 +510,32 @@ class ReleaseRole(unittest.TestCase):
         self.assertIn(f"body describes head {'d' * 12}, but the PR's head is {'e' * 12}", str(e.exception))
         self.assertIn("--mode metadata", str(e.exception))
         with open(self.log) as fh:
-            (call,) = [c for c in map(json.loads, fh) if c["tool"] == "gh"]
-        self.assertEqual(call["argv"], ["pr", "view", "https://github.com/acme/app/pull/7", "--json", "body,headRefOid"])
+            calls = [c["argv"] for c in map(json.loads, fh) if c["tool"] == "gh"]
+        self.assertEqual(calls[-1], ["pr", "view", "https://github.com/acme/app/pull/7", "--json", "body,headRefOid"])
         os.environ.update(FAKE_PR_BODY="## Summary\n\nno head line\n")
         with self.assertRaises(SystemExit) as e, redirect_stdout(io.StringIO()):
             self.ur.cmd_role(a)
         self.assertIn("body describes head none", str(e.exception))
+
+    def test_a_run_keeps_the_proof_the_pr_holds_and_says_when_one_is_needed(self):
+        # product-repo #22: the metadata check needs a proof per commit; regenerating the body dropped it.
+        self.open_pr()
+        a = argparse.Namespace(task_dir=self.task, unit="U1", role="release-engineer", mode="metadata", round=None,
+                               model=None, events=None)
+        head = "d" * 40
+        os.environ.update(FAKE_PR_HEAD=head, FAKE_PR_BODY=f"Describes head `{head}`.\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.ur.cmd_role(a)
+        self.assertIn("TEST PROOF OWED", out.getvalue())
+        block = proof_block(head)
+        os.environ.update(FAKE_PR_BODY=f"## Test plan\n\n{block}\n\nDescribes head `{head}`.\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.ur.cmd_role(a)
+        self.assertNotIn("TEST PROOF", out.getvalue())
+        with open(os.path.join(self.dir, "test-proof.json")) as fh:
+            self.assertEqual(json.load(fh), {"commit": head, "block": block})
 
     def test_metadata_mode_needs_an_open_pr(self):
         a = argparse.Namespace(task_dir=self.task, unit="U1", role="release-engineer", mode="metadata", round=None,

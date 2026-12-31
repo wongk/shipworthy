@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
 import reconcile  # noqa: E402
+import support  # noqa: E402
 from schemas import validate  # noqa: E402
 
 
@@ -31,7 +32,7 @@ def main():
     a = c.args()
     st = c.state(a.task_dir)
     cfg = c.params().get("requirements_critique") or {}
-    if any(str(s).upper().startswith("PRD-") for s in st.get("source") or []):
+    if support.document_of(st):
         c.finish([], "requirements-reconcile ok: a PRD set reconciles when the PRD closes (prd-close.py)")
     if st.get("track") not in (cfg.get("tracks") or []):
         c.finish([], f"requirements-reconcile ok: track {st['track']}: no requirements critique")

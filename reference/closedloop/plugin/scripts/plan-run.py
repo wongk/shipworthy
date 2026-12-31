@@ -2,12 +2,15 @@
 """Drive a task's planning roles: the requirements analyst, the planner and the plan critic.
 
 Usage:
-  plan-run.py requirements --task-dir DIR [--answers FILE] [--model TIER]
+  plan-run.py requirements --task-dir DIR [--answers FILE [--add-issue ISS-n ...]] [--model TIER]
       Stage requirements. Fetches every state.json `source` slug from ClosedLoop into requirements/sources/
       (index: requirements/sources.json), then runs the analyst in review mode over them. It writes
       requirements/readiness.json and requirements/issues/, which spec-valid and questions-clear read.
       --answers: the operator's answers, applied to the finished output (focus `answers`); no refetch.
-  plan-run.py planner --task-dir DIR [--mode plan|revise|replan] [--merged-unit U] [--answers FILE] [--model TIER]
+      --add-issue: an existing issue that joins the set now; only it is fetched, and the others stay at the version
+      the analyst read. Goes with --answers or --critique.
+  plan-run.py planner --task-dir DIR [--mode plan|revise|replan] [--merged-unit U | --widened-unit U]
+                       [--answers FILE] [--model TIER]
       plan    stage plan: writes plan.md, records/ and verdict.json in the task dir; its gates run set-plan,
               validate-plan, outline-length and overlap-check
       revise  resumes the last planner session against critic/findings.json, archived first as
@@ -16,6 +19,8 @@ Usage:
               origin/<default> tip (which must contain U's merge commit), keeps the recorded plan as
               plan.v<N>.md, and passes U's merge commit, verdict deviations, scope widenings and fixed review
               findings. Then: the critic, and `transition.py plan-revised --version N+1`
+              With --widened-unit U instead: U is in work and scope-check or size-budget returned it to the planner; its
+              verdict's widenings and the gate's reason are the input, and its own section is re-planned
       --answers (plan, replan): the operator's planning rulings; resumes the last planner session if any
   plan-run.py critic    --task-dir DIR [--model TIER]   writes critic/findings.json, which critic-clear reads
   plan-run.py req-critic --task-dir DIR --phase derive|compare|reconcile [--model TIER]
@@ -52,6 +57,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import sessions  # noqa: E402
+import support  # noqa: E402
 import unit_records  # noqa: E402
 from support import plugin_params as params, read_json_or_exit as read_json, same_sha, write_json  # noqa: E402
 from schemas import validate  # noqa: E402
@@ -126,20 +132,44 @@ def fetch(slug):
     return closedloop.Client().content(slug)
 
 
+def added_issues(task_dir):
+    """The issues that joined the set after its sources were first fetched (--add-issue)."""
+    doc = read_json(os.path.join(task_dir, "requirements", "sources.json")) or {"sources": []}
+    return [s["slug"] for s in doc["sources"] if s.get("added")]
+
+
+def add_issues(task_dir, st, slugs):
+    """Fetch each issue in `slugs` that the snapshot lacks and add it; the other sources keep their version."""
+    path = os.path.join(task_dir, "requirements", "sources.json")
+    doc = read_json(path)
+    need(doc is not None, "requirements/sources.json does not exist: run requirements first")
+    for slug in slugs:
+        if slug in {s["slug"] for s in doc["sources"]}:
+            print(f"{slug} is already in the set's sources")
+            continue
+        doc["sources"].append(dict(fetch_source(task_dir, slug), added=True))
+        write_json(path, doc)
+        print(f"fetched {slug} v{doc['sources'][-1]['version']} into requirements/sources/")
+
+
+def fetch_source(task_dir, slug):
+    try:
+        text, version, sha = fetch(slug)
+    except (RuntimeError, OSError, ValueError) as e:
+        sys.exit(f"fetching {slug} from ClosedLoop: {e}")
+    path = os.path.join(task_dir, "requirements", "sources", f"{slug}.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return {"slug": slug, "version": version, "sha256": sha, "file": os.path.abspath(path)}
+
+
 def fetch_sources(task_dir, st):
     """Snapshot every source slug into requirements/sources/; return the analyst's `sources`."""
     d = os.path.join(task_dir, "requirements", "sources")
     os.makedirs(d, exist_ok=True)
-    snap = []
-    for slug in st["source"]:
-        try:
-            text, version, sha = fetch(slug)
-        except (RuntimeError, OSError, ValueError) as e:
-            sys.exit(f"fetching {slug} from ClosedLoop: {e}")
-        path = os.path.join(d, f"{slug}.md")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        snap.append({"slug": slug, "version": version, "sha256": sha, "file": os.path.abspath(path)})
+    snap = [fetch_source(task_dir, slug) for slug in st["source"]]
+    snap += [dict(fetch_source(task_dir, slug), added=True) for slug in added_issues(task_dir)
+             if slug not in st["source"]]
     write_json(os.path.join(task_dir, "requirements", "sources.json"), {"fetched_at": now(), "sources": snap})
     print("fetched " + ", ".join(f"{s['slug']} v{s['version']}" for s in snap) + " into requirements/sources/")
     return [{k: s[k] for k in ("slug", "version", "file")} for s in snap]
@@ -151,7 +181,8 @@ def snapshot(task_dir, st):
     missing = [s for s in st["source"] if s not in have]
     need(not missing, f"requirements/sources.json has no snapshot of {', '.join(missing)}: run requirements without "
                       "--answers first")
-    return [{k: have[s][k] for k in ("slug", "version", "file")} for s in st["source"]]
+    return [{k: have[s][k] for k in ("slug", "version", "file")}
+            for s in st["source"] + [x for x in added_issues(task_dir) if x not in st["source"]]]
 
 
 def requirement_files(task_dir, st):
@@ -185,25 +216,25 @@ def plan_checks(task_dir, record):
 
 
 def last_replan_of(task_dir):
-    """The merged unit the latest planner run re-planned for (a replan, or answers resuming one), else None."""
+    """(merged unit, widened unit) of the latest planner run when it was a replan (or answers resuming one), else
+    None."""
     for meta in sorted(glob.glob(os.path.join(runs_dir(task_dir), "*.meta.json")), reverse=True):
         m = read_json(meta) or {}
         if m.get("role") == "planner":
-            return m.get("merged_unit") if str(m.get("mode", "")).startswith("replan") else None
+            return (m.get("merged_unit"), m.get("widened_unit")) if str(m.get("mode", "")).startswith("replan") \
+                else None
     return None
 
 
 # Subcommands
 
 def approved_architecture(task_dir, st):
-    """[architecture.md, evidence.md?] of each source PRD's approved workstream (arch-run.py), beside the task dir in
-    the delivery root. A PRD whose workstream exists but is not approved stops the analyst: issues are split along
+    """[architecture.md, evidence.md?] of each source document's approved workstream (arch-run.py), beside the task dir in
+    the delivery root. A document (a PRD or any other) whose workstream exists but is not approved stops the analyst: issues are split along
     the approved architecture, never ahead of it."""
     root = os.path.dirname(os.path.abspath(task_dir))
     files = []
     for slug in st["source"]:
-        if not slug.upper().startswith("PRD-"):
-            continue
         d = os.path.join(root, slug.lower())
         ws = read_json(os.path.join(d, "workstream.json"))
         if ws is None:
@@ -226,11 +257,13 @@ def cmd_requirements(a):
         need(os.path.exists(os.path.join(out, "readiness.json")), "--critique revises a finished output, and "
              "requirements/readiness.json does not exist: run requirements first")
         critique = critique_round_allowed(a.task_dir, a.extra_rounds or 0)
+        add_issues(a.task_dir, st, a.add_issue)
         sources = snapshot(a.task_dir, st)
     elif a.answers:
         need(os.path.exists(os.path.join(out, "readiness.json")),
              "--answers applies to a finished output, and requirements/readiness.json does not exist: run "
              "requirements first")
+        add_issues(a.task_dir, st, a.add_issue)
         sources = snapshot(a.task_dir, st)
         answers = keep_answers(a.task_dir, "requirements", a.answers)
     else:
@@ -252,6 +285,8 @@ def cmd_requirements(a):
             brief["answers"] = answers
         if critique:
             brief["critique"] = critique
+        if a.add_issue:
+            brief["added_issues"] = a.add_issue
         if architecture:
             brief["architecture"] = architecture
         launch(a.task_dir, st, rec, "requirements-analyst",
@@ -322,6 +357,38 @@ def fixed_findings(task_dir, uid):
     return out
 
 
+def verdict_evidence(task_dir, st, uid):
+    """The re-planned unit's deviations and scope widenings, from its verdict and the task record."""
+    rel = f"units/{uid}/verdict.json"
+    verdict = read_json(os.path.join(task_dir, rel))
+    need(verdict is not None, f"no {rel}: the unit's deviations and widenings are the re-plan's input")
+    errors, _ = validate("verdict", verdict)
+    need(not errors, f"{rel} is invalid ({errors[0] if errors else ''})")
+    widenings = list(verdict["scope_widenings"])
+    for w in st["scope_widenings"]:
+        if w["unit"] == uid and w["path"] not in {x["path"] for x in widenings}:
+            widenings.append({"path": w["path"], "reason": w["reason"]})
+    return {"path": os.path.abspath(os.path.join(task_dir, rel)), "status": verdict["status"],
+            "deviations": verdict["deviations"], "scope_widenings": widenings}
+
+
+def widened_evidence(task_dir, st, uid):
+    """The replan brief's `widened_unit` and `verdict` for a unit scope-check or size-budget returned to the planner."""
+    u = next((x for x in st["units"] if x["id"] == uid), None)
+    need(u, f"no unit {uid} in state.json")
+    back = unit_records.returned_to_planner(u)
+    need(back, f"unit {uid} is {u['status']} and scope-check did not return it to the planner, nor did size-budget: "
+         "--widened-unit re-plans only a unit in work, without a PR, whose recorded gate says so (retry its advance to "
+         "record it)")
+    verdict = verdict_evidence(task_dir, st, uid)
+    if "size-budget" in back:
+        verdict["followups"] = read_json(verdict["path"]).get("followups") or []  # where the implementer would cut it
+    return {"widened_unit": dict({"id": uid, "title": u["title"], "status": u["status"], "base": u.get("base"),
+                                  "branch": u.get("branch"), "head": u.get("head"), "worktree": u.get("worktree")},
+                                 **{g.replace("-", "_"): detail for g, detail in back.items()}),
+            "verdict": verdict}
+
+
 def merged_evidence(task_dir, st, uid):
     """The replan brief's `merged_unit`, `verdict` and `triage` for a merged unit."""
     u = next((x for x in st["units"] if x["id"] == uid), None)
@@ -329,21 +396,11 @@ def merged_evidence(task_dir, st, uid):
     need(u["status"] in ("merged", "reconciled"), f"unit {uid} is {u['status']}: a re-plan follows a merge")
     need(u.get("merge_commit"), f"unit {uid} has no merge_commit: record it (transition.py set-unit --field "
                                 "merge_commit) before re-planning")
-    rel = f"units/{uid}/verdict.json"
-    verdict = read_json(os.path.join(task_dir, rel))
-    need(verdict is not None, f"no {rel}: the merged unit's deviations and widenings are the re-plan's input")
-    errors, _ = validate("verdict", verdict)
-    need(not errors, f"{rel} is invalid ({errors[0] if errors else ''})")
-    widenings = list(verdict["scope_widenings"])
-    for w in st["scope_widenings"]:
-        if w["unit"] == uid and w["path"] not in {x["path"] for x in widenings}:
-            widenings.append({"path": w["path"], "reason": w["reason"]})
     d = os.path.join(task_dir, "units", uid)
     triage_files = unit_records.archives(d, "triage") + glob.glob(unit_records.current(d, "triage"))
     return {"merged_unit": {"id": uid, "title": u["title"], "merge_commit": u["merge_commit"], "base": u.get("base"),
                             "branch": u.get("branch"), "pr": u.get("pr"), "churn": u.get("churn")},
-            "verdict": {"path": os.path.abspath(os.path.join(task_dir, rel)), "status": verdict["status"],
-                        "deviations": verdict["deviations"], "scope_widenings": widenings},
+            "verdict": verdict_evidence(task_dir, st, uid),
             "triage": {"paths": [os.path.abspath(p) for p in triage_files],
                        "fixed": fixed_findings(task_dir, uid)}}
 
@@ -440,7 +497,8 @@ def cmd_planner(a):
                        "previous revision added unchecked (ISS-6: 10 rounds). "
                        f"Run the gates again ({check}) and rewrite the verdict.")
     elif a.answers and last_session(a.task_dir, "planner") and (a.mode != "replan" or
-                                                               last_replan_of(a.task_dir) == a.merged_unit):
+                                                               last_replan_of(a.task_dir) ==
+                                                               (a.merged_unit, a.widened_unit)):
         # Answers to the questions the last session asked. A replan for a newly merged unit is a new session (with
         # the answers in its brief): resuming U1's replan for U2 skipped the new tip, U2's evidence and the archive
         # of the recorded plan (ISS-10).
@@ -449,17 +507,21 @@ def cmd_planner(a):
                   f"The human answered your questions in {answers}. Treat the answers as requirements, finish the "
                   f"plan, run the gates again ({check}), and write the verdict again.")
     elif a.mode == "replan":
-        need(a.merged_unit, "planner --mode replan needs --merged-unit U: the unit whose merge prompts it")
+        need(bool(a.merged_unit) != bool(a.widened_unit),
+             "planner --mode replan needs --merged-unit U (the unit whose merge prompts it) or --widened-unit U (the "
+             "unit scope-check or size-budget returned to the planner), one of them")
         plan = local_plan(a.task_dir, st)
         planned = [u["id"] for u in st["units"] if u["status"] == "planned"]
-        need(planned, "no unit is at planned: nothing to re-plan")
-        extra = merged_evidence(a.task_dir, st, a.merged_unit)
+        need(planned or a.widened_unit, "no unit is at planned: nothing to re-plan")
+        extra = (widened_evidence(a.task_dir, st, a.widened_unit) if a.widened_unit
+                 else merged_evidence(a.task_dir, st, a.merged_unit))
         tip = planning().origin_tip()
-        merge = extra["merged_unit"]["merge_commit"]
-        repo = os.path.expanduser(params()["repo"]["root"])
-        anc = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", merge, tip], capture_output=True)
-        need(anc.returncode == 0, f"origin/{params()['repo']['default_branch']} at {tip[:12]} does not contain "
-                                  f"{a.merged_unit}'s merge commit {merge[:12]}: re-plan once the merge has landed")
+        if a.merged_unit:
+            merge = extra["merged_unit"]["merge_commit"]
+            repo = os.path.expanduser(params()["repo"]["root"])
+            anc = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", merge, tip], capture_output=True)
+            need(anc.returncode == 0, f"origin/{params()['repo']['default_branch']} at {tip[:12]} does not contain "
+                                      f"{a.merged_unit}'s merge commit {merge[:12]}: re-plan once the merge has landed")
         version, arch = keep_recorded_plan(a.task_dir, st, plan)
         extra.update(plan={"path": plan, "version": version, "sha256": st["plan"]["sha256"], "archived": arch,
                            "next_version": version + 1},
@@ -467,18 +529,19 @@ def cmd_planner(a):
                      units=[{"id": u["id"], "title": u["title"], "status": u["status"], "depends_on": u["depends_on"]}
                             for u in st["units"]])
     reqs = None if resume else requirement_files(a.task_dir, st)
+    meta = {k: v for k, v in (("merged_unit", a.merged_unit), ("widened_unit", a.widened_unit)) if v} or None
     with plan_lock(a.task_dir, st):
         rec = prepare(a.task_dir, st, tip)
         if resume:
             launch(a.task_dir, st, rec, "planner", a.mode if a.mode == "revise" else f"{a.mode}-answers",
                    writes=writes, check=check, model=a.model, resume=resume, rnd=rnd,
-                   meta={"merged_unit": a.merged_unit} if a.merged_unit else None)
+                   meta=meta)
         else:
             brief = dict(planner_brief(a.task_dir, st, rec, a.mode, check, reqs), **extra)
             if a.answers:
                 brief["answers"] = keep_answers(a.task_dir, "planner", a.answers)
             launch(a.task_dir, st, rec, "planner", a.mode, writes=writes, check=check, model=a.model, brief=brief,
-                   meta={"merged_unit": a.merged_unit} if a.merged_unit else None)
+                   meta=meta)
     outputs(a.task_dir, "plan.md", "verdict.json")
     if a.mode == "replan" or (a.mode == "revise" and st["stage"] == "units"):
         v = (st["plan"]["version"] or 0) + 1
@@ -519,9 +582,9 @@ def cmd_critic(a):
 
 
 def critique_applies(st):
-    """True for a PRD set (a PRD among the sources) and for a task on a params requirements_critique track."""
+    """True for a document split into issues (support.document_of) and for a task on a params requirements_critique track."""
     cfg = params().get("requirements_critique") or {}
-    return any(str(s).upper().startswith("PRD-") for s in st.get("source") or []) or \
+    return support.document_of(st) is not None or \
         st.get("track") in (cfg.get("tracks") or [])
 
 
@@ -650,22 +713,29 @@ def main(argv=None):
     ap.add_argument("--task-dir", required=True)
     ap.add_argument("--mode", choices=("plan", "revise", "replan"), help="planner only; default plan")
     ap.add_argument("--answers", help="requirements, planner plan|replan: a file of the operator's answers")
+    ap.add_argument("--add-issue", nargs="+", default=[], metavar="ISS-n", type=str.upper,
+                    help="requirements --answers|--critique: existing issues that join the set now")
     ap.add_argument("--extra-rounds", type=int, help="planner revise, requirements --critique: critic rounds past the "
                                                      "budget, granted by the operator")
     ap.add_argument("--merged-unit", help="planner --mode replan: the unit that merged")
+    ap.add_argument("--widened-unit", help="planner --mode replan: the unit in work that scope-check or size-budget returned")
     ap.add_argument("--model", choices=("haiku", "sonnet", "opus", "fable"))
     a = ap.parse_args(argv)
     if a.mode and a.cmd != "planner":
         ap.error("--mode is the planner's")
     a.mode = a.mode or "plan"
-    if a.merged_unit and not (a.cmd == "planner" and a.mode == "replan"):
-        ap.error("--merged-unit goes with planner --mode replan")
+    if (a.merged_unit or a.widened_unit) and not (a.cmd == "planner" and a.mode == "replan"):
+        ap.error("--merged-unit and --widened-unit go with planner --mode replan")
     if a.answers and not (a.cmd == "requirements" or (a.cmd == "planner" and a.mode != "revise")):
         ap.error("--answers goes with requirements, or planner --mode plan|replan")
     if (a.cmd == "req-critic") != bool(a.phase):
         ap.error("--phase goes with req-critic, and req-critic needs it")
     if a.critique and (a.cmd != "requirements" or a.answers):
         ap.error("--critique goes with requirements, without --answers")
+    if a.add_issue and not (a.cmd == "requirements" and (a.answers or a.critique)):
+        ap.error("--add-issue goes with requirements --answers or --critique")
+    if any(not support.ISSUE_SLUG.match(s) for s in a.add_issue):
+        ap.error("--add-issue takes issue slugs (ISS-n)")
     if a.model and a.cmd == "teardown":
         ap.error("--model does not apply to teardown")
     {"requirements": cmd_requirements, "planner": cmd_planner, "critic": cmd_critic, "req-critic": cmd_req_critic,

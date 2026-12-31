@@ -383,6 +383,56 @@ class Resumability(TaskBase):
         self.assertEqual((pub["issues"]["NEW-1"]["slug"], pub["intents"], pub["complete"]), ("ISS-41", {}, True))
         self.assertIn(("PRODUCES", "PRD-9", "ISS-41"), fake.links)
 
+    def test_published_texts_name_each_issue_by_its_slug_wherever_the_run_stops(self):
+        texts = {"NEW-1": "after NEW-2, not NEW-12\n", "NEW-2": "after NEW-1\n", "NEW-3": "alone\n",
+                 "ISS-7": "before NEW-1\n"}
+        for stop_at in (None, "create-document", "create-document-version"):
+            with self.subTest(stop_at=stop_at):
+                pi = load("publish_issues", "publish-issues.py")
+                d = os.path.join(self.root, f"named-{stop_at}")
+                out = os.path.join(d, "requirements")
+                os.makedirs(out)
+                for k, text in texts.items():
+                    with open(os.path.join(out, f"{k}.md"), "w") as fh:
+                        fh.write(f"# Title {k}\n\n{text}")
+                with open(os.path.join(d, "state.json"), "w") as fh:
+                    json.dump({"task_id": "PRD-9-issues", "stage": "requirements", "source": ["PRD-9"]}, fh)
+                with open(os.path.join(out, "readiness.json"), "w") as fh:
+                    json.dump({"task_id": "PRD-9-issues",
+                               "sources": [{"slug": "PRD-9", "version": 1}, {"slug": "ISS-7", "version": 1}],
+                               "issues": [{"key": k, "title": f"Title {k}", "file": f"{k}.md", "blocked_by": [],
+                                           "action": "update" if k == "ISS-7" else "create"}
+                                          for k in ("ISS-7", "NEW-1", "NEW-2", "NEW-3")]}, fh)
+                fake = FakeClosedLoop({"PRD-9": {"type": "PRD"}, "ISS-7": {"content": "old", "type": "ISSUE"}})
+                fake.stop_after = stop_at
+                pi.closedloop = fake_closedloop_module(fake)
+                ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+                argv = ["--task-dir", d, "--prd", "PRD-9", "--project", "PRO-1", "--apply"]
+                with mock.patch.object(pi.subprocess, "run", return_value=ok), redirect_stdout(io.StringIO()):
+                    if stop_at:
+                        with self.assertRaises(KeyboardInterrupt):
+                            pi.main(argv)
+                    pi.main(argv)
+                    pi.main(argv)  # a finished set: nothing more is written
+                self.assertEqual({k: (v["content"], v["version"]) for k, v in fake.docs.items() if k != "PRD-9"},
+                                 {"ISS-41": ("after ISS-42, not NEW-12\n", 2), "ISS-42": ("after ISS-41\n", 1),
+                                  "ISS-43": ("alone\n", 1), "ISS-7": ("before ISS-41\n", 2)})
+                pub = read_json(os.path.join(out, "published.json"))
+                self.assertEqual((pub["issues"]["NEW-1"], pub["complete"]), ({"slug": "ISS-41", "version": 2}, True))
+
+    def test_stopping_after_the_naming_version_is_written_does_not_repeat_it(self):
+        pi = load("publish_issues", "publish-issues.py")
+        fake = FakeClosedLoop({"ISS-41": {"content": "after NEW-2; edited by a human", "version": 2}})
+        pub = {"issues": {"NEW-1": {"slug": "ISS-41", "version": 1, "drafts": ["NEW-2"]}, "NEW-2": {"slug": "ISS-42"}}}
+        fake.stop_after = "create-document-version"
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                pi.name_drafts(fake, pub, lambda: None)
+            pi.name_drafts(fake, pub, lambda: None)
+        self.assertEqual(len(fake.writes), 1)
+        self.assertEqual(fake.docs["ISS-41"]["content"], "after ISS-42; edited by a human")
+        self.assertEqual(pub["issues"]["NEW-1"], {"slug": "ISS-41", "version": 3})
+
 
 class ArchResumability(unittest.TestCase):
     def setUp(self):
@@ -621,6 +671,19 @@ class GuardMachinery(unittest.TestCase):
             self.assertEqual(self.hook("Bash", cwd="/tmp", command=cmd)[0], 2, cmd)
         for cmd in (f"git --no-pager -C {PLUGIN} log -1", f"bash -c 'cat {gate}'", f"eval 'cat {gate}'"):
             self.assertEqual(self.hook("Bash", cwd="/tmp", command=cmd), (0, ""), cmd)
+
+    def test_an_in_place_edits_script_is_not_a_target_and_every_file_is(self):
+        # ISS-18: `sed -i '' 's/a/b/' <task file>` run from scripts/ was refused as a write to scripts/s/a/b/.
+        ours, gate, cwd = "/tmp/iss-1/ADR-1.md", "scripts/gates/scope-check", PLUGIN
+        for cmd in (f"sed -i '' 's/^A: B/A: C/' {ours}", f"sed -i 's/a/b/' {ours}", f"sed -i '' -e s/a/b/ -e s/c/d/ {ours}",
+                    f"sed -E -i.bak 's/a/b/' {ours}", f"perl -pi -e 's/a/b/' {ours}", "sed -n 's/a/b/p' " + gate,
+                    f"perl -ne 'print' {gate}"):
+            self.assertEqual(self.hook("Bash", cwd=cwd, command=cmd), (0, ""), cmd)
+        for cmd in (f"sed -i '' 's/a/b/' {gate}", f"sed -i s/a/b/ {gate}", f"sed -i -e s/a/b/ {gate}",
+                    f"sed -i '' -e s/a/b/ {ours} {gate}", f"sed -i.bak --expression=s/a/b/ {gate}",
+                    f"sed --in-place s/a/b/ {gate}", f"sed -Ei '' s/a/b/ {gate}", f"sed -i '' -f /tmp/x.sed {gate}",
+                    f"perl -pi -e 's/a/b/' {gate}", f"perl -i.bak -pe 's/a/b/' {gate}"):
+            self.assertEqual(self.hook("Bash", cwd=cwd, command=cmd)[0], 2, cmd)
 
     def test_a_target_through_a_shell_variable_is_where_the_variable_points(self):
         # ISS-10: `T=<task dir> && cat >> $T/answers.md` was read as a file under the plugin root.

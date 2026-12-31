@@ -4,11 +4,14 @@ blocking finding is open at merge.
 
 Confirmation (Revision 5.1, Rework exit: "the reviewer confirms each accepted blocking finding is resolved"). When
 review.json is round n > 1, the previous round is the archived review-r<k>.json with the largest k < n. Each of its
-`blocking` findings that went to fix (the implementer accepted it in responses-r<k>.json, or triage-r<k>.json
-ruled it `fix`) needs a row in review.json `resolutions` named `r<k>:<finding id>`: `resolved: true` with evidence
+`blocking` findings that went to fix (the implementer accepted it in round k's responses, or round k's triage
+ruled it `fix`; archived or still current) needs a row in review.json `resolutions` named `r<k>:<finding id>`: `resolved: true` with evidence
 (the code or test at HEAD that shows it), or `resolved: false` with a `blocking` finding of this review that names
 it (by `r<k>:<id>` or its id). A blocking finding the previous round pushed back on, declined or marked a duplicate
 needs no row.
+
+An `acceptance` re-check read no new code, so it cannot drop a fix that was never made: each finding of the previous
+round below `blocking` that went to fix is still in its `findings` (same id), or has a `resolved: true` row with evidence.
 
 Nothing open at merge (the unit's status is `merge`). Every `blocking` finding of review.json, the review of HEAD,
 was pushed back on by triage and then withdrawn by the reviewer (rebuttals.json) or, upheld, settled for the
@@ -34,16 +37,35 @@ def unit_of(st, uid):
     raise c.Uncomputable(f"no unit {uid!r} in state.json")
 
 
+def answers(d, kind, k, prior):
+    """{finding id: item} of round k's triage or responses, the newest record first. The records may be archived or
+    still be the current ones, and a rerun leaves the one it replaced beside them; a record that does not match its
+    schema was rejected when it was written, so it counts only when the round has no valid one (ISS-33 U1: the
+    rejected answers held the plain archive's name). Uncomputable then."""
+    out, valid, bad = {}, False, None
+    for path in unit_records.newest_first(d, kind):
+        try:
+            doc = c.load_doc(path, kind, missing_ok=True)
+        except c.Uncomputable as e:
+            if os.path.basename(path) == unit_records.archive_name(kind, k):
+                bad = e
+            continue
+        if doc and doc["round"] == k and same_sha(doc["review_commit"], prior["commit"]):
+            valid = True
+            for i in doc["items"]:
+                out.setdefault(i["finding"], i)
+    if bad and not valid:
+        raise bad
+    return out
+
+
 def sent_to_fix(d, k, prior):
-    """Ids of round k's blocking findings that went to fix."""
+    """(ids of round k's blocking findings that went to fix, ids of its other findings that did)."""
     blocking = {f["id"] for f in prior["findings"] if f["severity"] == "blocking"}
-    triage = (c.load_doc(os.path.join(d, unit_records.archive_name("triage", k)), "triage", missing_ok=True)
-              or {"items": []})
-    responses = c.load_doc(os.path.join(d, unit_records.archive_name("responses", k)), "responses", missing_ok=True)
-    fixed = {i["finding"] for i in triage["items"] if i["disposition"] == "fix"}
-    if responses and same_sha(responses["review_commit"], prior["commit"]):
-        fixed |= {i["finding"] for i in responses["items"] if i["response"] == "accept"}
-    return sorted(blocking & fixed)
+    other = {f["id"] for f in prior["findings"]} - blocking
+    fixed = {f for f, i in answers(d, "triage", k, prior).items() if i["disposition"] == "fix"}
+    fixed |= {f for f, i in answers(d, "responses", k, prior).items() if i["response"] == "accept"}
+    return sorted(blocking & fixed), sorted(other & fixed)
 
 
 def confirmation_problems(d, review):
@@ -56,7 +78,12 @@ def confirmation_problems(d, review):
     rows = {}
     for r in review.get("resolutions") or []:
         rows.setdefault(r["finding"], []).append(r)
-    problems, ids = [], sent_to_fix(d, k, prior)
+    problems, (ids, other) = [], sent_to_fix(d, k, prior)
+    carried = {f["id"] for f in review["findings"]}
+    for fid in other if review["mode"] == "acceptance" else []:
+        if fid not in carried and not any(r["resolved"] and r["evidence"].strip() for r in rows.get(f"r{k}:{fid}", [])):
+            problems.append(f"r{k}:{fid}: sent to fix in round {k}, and no code changed since: carry it forward in "
+                            "findings, or show in a resolved row the evidence that settles it")
     for fid in ids:
         key = f"r{k}:{fid}"
         got = rows.get(key, [])

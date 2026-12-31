@@ -101,7 +101,7 @@ def file_lines(repo, rev, path):
 
 
 def landed_first(repo, task_dir, uid, mc, merged_diff):
-    """A note when the merge makes the reviewed edit less only edits main already made (ISS-10 U2: #11
+    """A note when the merge makes the reviewed edit less only edits main already made (ISS-10 U2: #14
     landed one of the unit's import changes first, so the squash lacked that line); None otherwise.
 
     The merged change lines must be a subset of the reviewed ones (nothing merged that was not reviewed), and each

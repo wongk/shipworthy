@@ -12,6 +12,7 @@ copy); plugin_params() and plugin_gates() read the plugin's own config/ files wh
 import fcntl
 import json
 import os
+import re
 import sys
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,7 @@ PLUGIN = os.path.dirname(SCRIPTS)
 PARAMS = os.path.join(PLUGIN, "config", "params.json")
 GATES = os.path.join(PLUGIN, "config", "gates.json")
 SHA_MIN = 7
+ISSUE_SLUG = re.compile(r"(ISS|FEA)-\d+$", re.I)
 
 
 def same_sha(a, b):
@@ -26,6 +28,20 @@ def same_sha(a, b):
     characters long."""
     a, b = (a or "").lower(), (b or "").lower()
     return min(len(a), len(b)) >= SHA_MIN and (a.startswith(b) or b.startswith(a))
+
+
+def document_of(state):
+    """The document a task splits into issues: its first source, when that is not an issue. A PRD-n, a DOC-n or any
+    other ClosedLoop document counts alike (operator, December 29, 2026: DOC-4 was to be copied into a PRD only because
+    its slug skipped the document checks). None for an issue's own task, whose later sources are background."""
+    first = str(next(iter((state or {}).get("source") or []), "")).upper()
+    return first if first and not ISSUE_SLUG.match(first) else None
+
+
+def delivers(state):
+    """The sources a task delivers: its issues and the document it splits, not the documents it only cites."""
+    sources = [str(s).upper() for s in (state or {}).get("source") or []]
+    return {s for s in sources if ISSUE_SLUG.match(s) or s == document_of(state)}
 
 
 def read_json(path):
@@ -93,6 +109,16 @@ def tasks_root():
         return os.environ["DELIVERY_TASKS_ROOT"]
     repo = plugin_params()["repo"]
     return os.path.join(os.path.expanduser(repo["root"]), os.path.dirname(repo["work_dir"].split("<")[0].rstrip("/") + "/x"))
+
+
+def test_env(kind, env=None):
+    """`env` (this process's by default) with the cores a local test run of `kind` may use (params `local_tests.cores`):
+    the repo's lanes otherwise take every core each. A value already set wins."""
+    env = dict(os.environ if env is None else env)
+    cfg = plugin_params().get("local_tests") or {}
+    if cfg.get("cores", {}).get(kind):
+        env.setdefault(cfg["cores_env"], str(cfg["cores"][kind]))
+    return env
 
 
 class FileLock:

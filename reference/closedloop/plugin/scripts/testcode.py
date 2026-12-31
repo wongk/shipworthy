@@ -59,6 +59,35 @@ def file_diffs(wt, a, b):
     return files
 
 
+def names_since(wt, commit, path, head="HEAD"):
+    """`path` at `commit`, then each name later commits renamed it to, oldest first; the last is its name at `head`
+    unless it was deleted (then the last name it had)."""
+    names = [path]
+    git = lambda *argv: subprocess.run(["git", "-C", wt, "-c", "core.quotePath=false", *argv], capture_output=True,
+                                       text=True).stdout
+    while subprocess.run(["git", "-C", wt, "cat-file", "-e", f"{head}:{names[-1]}"], capture_output=True).returncode:
+        gone = git("log", "-1", "--no-renames", "--diff-filter=D", "--format=%H", f"{commit}..{head}", "--",
+                   f":(literal){names[-1]}").strip()
+        parts = git("show", "-M", "--diff-filter=R", "--name-status", "-z", "--format=", gone).split("\0") if gone else []
+        new = next((parts[i + 2] for i in range(0, len(parts) - 2, 3) if parts[i + 1] == names[-1]), None)
+        if not new or new in names:
+            break
+        names.append(new)
+    return names
+
+
+def tests_first_names(wt, commit, path, edits, head="HEAD"):
+    """The names a tests-first file has had since `commit`, or None when verdict.json test_edits (`edits`, paths)
+    lists it under any of them. A rename needs no entry while the file stays a test file; one to a name no test run
+    collects does, so without it the names stop at the last that was a test file."""
+    names = names_since(wt, commit, path, head)
+    if set(names) & edits:
+        return None
+    while len(names) > 1 and not is_test_file(names[-1]):
+        names.pop()
+    return names
+
+
 def lines_at(wt, commit, path):
     p = subprocess.run(["git", "-C", wt, "show", f"{commit}:{path}"], capture_output=True)
     return Counter(p.stdout.decode("utf-8", "replace").split("\n")) if p.returncode == 0 else Counter()

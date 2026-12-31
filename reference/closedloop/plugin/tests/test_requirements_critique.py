@@ -148,8 +148,11 @@ class Gates(unittest.TestCase):
             self.assertIn(want, out)
         self.state(track="fix")
         self.assertEqual(self.gate("requirements-critique")[0], 0, "never on Fix")
-        self.state(source=["PRD-1", "ISS-2"])
-        self.assertEqual(self.gate("requirements-critique")[0], 1, "a PRD set, whatever its track")
+        for doc in ("PRD-1", "DOC-1"):
+            self.state(source=[doc, "ISS-2"])
+            self.assertEqual(self.gate("requirements-critique")[0], 1, "a document's set, whatever its track")
+        self.state(source=["ISS-2", "DOC-1"], track="fix")
+        self.assertEqual(self.gate("requirements-critique")[0], 0, "DOC-1 is only background")
 
     def test_close_reconciles_every_requirement_met_out_of_scope_or_dropped_with_approval(self):
         self.state(stage="close", history=[{"from": "requirements", "to": "plan", "gates": {"spec-valid": "pass"}}])
@@ -186,8 +189,9 @@ class Gates(unittest.TestCase):
         self.state(waivers=[{"gate": "drop-requirement:R-2", "unit": None, "by": "kris", "reason": "r",
                              "at": "2026-12-21T00:00:00Z"}])
         self.assertEqual(rec(met, dict(oos, status="dropped"))[0], 0)
-        self.state(source=["PRD-1"])
-        self.assertIn("reconciles when the PRD closes", rec()[1])
+        for doc in ("PRD-1", "DOC-1"):
+            self.state(source=[doc])
+            self.assertIn("reconciles when the PRD closes", rec()[1])
 
     def test_a_prd_sets_scope_screen_reaches_the_digest_before_its_issues_are_published(self):
         qd = load_digest()
@@ -195,6 +199,7 @@ class Gates(unittest.TestCase):
         st = json.load(open(os.path.join(self.task, "state.json")))
         self.assertEqual(qd.scope_items("T1", self.task, st), [], "nothing to screen before the critic compares")
         self.write()
+        self.assertEqual(len(qd.scope_items("T1", self.task, dict(st, source=["DOC-1"]))), 1)
         (it,) = qd.scope_items("T1", self.task, st)
         self.assertEqual(it["kind"], "scope")
         self.assertIn("Will build: Users add links inline (R-1)", it["facts"])

@@ -5,8 +5,8 @@ The floor (scripts/triggers.py track-floor, params track_floor): at intake from 
 name, after planning from every unit's files_in_scope, at a unit's build exit from its diff (new packages or
 apps raise to Capability; migrations, new dependencies, infrastructure configuration, exported interfaces under
 packages/ and churn raise to Change; each rule's track is the params list that names it). Below the floor
-fails: the orchestrator raises the track (transition.py set-track) and returns to the earliest stage it requires,
-or the human waives track-floor. An Operate task passes: its fixes re-enter as their own tasks.
+fails: the orchestrator raises the track (transition.py set-track) and goes on under it (from intake, through
+requirements and planning; no stage is reopened), or the human waives track-floor. An Operate task passes: its fixes re-enter as their own tasks.
 """
 import os
 import sys
@@ -29,8 +29,8 @@ def main():
     if triggers.RANK[res["floor"]] > triggers.RANK[st["track"]]:
         problems.append(f"track {st['track']} is below the floor {res['floor']} from {res['from']}: "
                         + "; ".join(r for r in res["reasons"])[:900])
-        problems.append(f"raise it (transition.py set-track --track {res['floor']}) and return to the earliest stage "
-                        "it requires, or the human waives track-floor")
+        problems.append(f"raise it (transition.py set-track --track {res['floor']}) and advance again: the "
+                        "task goes on under the heavier track, or the human waives track-floor")
     unchecked = f"; unchecked: {', '.join(res['unchecked'])}" if res["unchecked"] else ""
     c.finish(problems, f"track-floor ok: {st['track']} at or above floor {res['floor']} from {res['from']}"
              f" ({len(res['reasons'])} signal(s){unchecked})")

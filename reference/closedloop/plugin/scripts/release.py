@@ -5,9 +5,9 @@ Usage:
   release.py preflight --task-dir DIR --unit U       before the push. Refuses (exit 1, one line per problem)
                                                      unless the unit is at merge with its worktree clean;
                                                      every enabled build, hygiene and review gate last passed
-                                                     (or was waived) at HEAD; `related-tests.py check` says
-                                                     VERIFIED; the branch has commits over its base; churn is
-                                                     within budgets.pr_hard_lines. Records the churn through
+                                                     (or was waived) at HEAD; the branch has commits over
+                                                     its base; churn is within budgets.pr_hard_lines.
+                                                     Records the churn through
                                                      `transition.py set-unit --field churn`.
   release.py body --task-dir DIR --unit U [--out F]  the PR body, from brief.json, verdict.json (the acceptance
                                                      ledger and deviations), review.json, the triage (fixed,
@@ -36,7 +36,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import amend  # noqa: E402
 import clearance  # noqa: E402
+import pr_proof  # noqa: E402
 import stacking  # noqa: E402
 import support  # noqa: E402
 from clearance import PASSING  # noqa: E402,F401  what counts as passed is clearance's
@@ -163,11 +165,6 @@ def cmd_preflight(a):
     for g in deferred:
         print(f"gate {g}: enabled after this unit passed its steps at HEAD; it runs on the next commit")
     problems += gate_problems
-    p = subprocess.run([sys.executable, os.path.join(HERE, "related-tests.py"), "check"], cwd=wt,
-                       capture_output=True, text=True)
-    if p.returncode != 0:
-        said = (p.stdout or p.stderr).strip()
-        problems.append(f"related-tests.py check: {said.splitlines()[0] if said else f'exit {p.returncode}'}")
     gap = prepush_lint_gap(wt, base, unit.get("branch"))
     if gap:
         problems.append(gap)
@@ -176,7 +173,10 @@ def cmd_preflight(a):
         problems.append(f"branch has no commits over its base {base[:12]}: nothing to open a PR for")
     lines = churn(wt, base)
     hard = support.plugin_params()["budgets"]["pr_hard_lines"]
-    if lines > hard:
+    allowed = clearance.waiver_for(st, "size-budget", a.unit, head)
+    if lines > hard and allowed:  # ISS-19 U2: approved, and still refused here
+        print(f"churn {lines} lines is over the hard cap of {hard}, which {allowed.get('by')} waived")
+    elif lines > hard:
         problems.append(f"churn {lines} lines is over the hard cap of {hard}: split the unit, no PR")
     rec = subprocess.run([sys.executable, os.path.join(HERE, "transition.py"), "set-unit", a.task_dir, "--unit",
                           a.unit, "--field", "churn", "--value", str(lines)], capture_output=True, text=True)
@@ -188,12 +188,45 @@ def cmd_preflight(a):
         print(f"REFUSED {len(problems)} problem(s): do not push or open the PR")
         return 1
     print(f"OK {a.unit} at {head[:12]}: {len(commits)} commit(s), churn {lines} of {hard} lines (recorded), "
-          "gates passed at HEAD, related tests VERIFIED")
+          "gates passed at HEAD")
     return 0
 
 
 def cell(text):
     return re.sub(r"\s+", " ", str(text or "")).replace("|", "\\|").strip()
+
+
+DESCRIPTION_FIX = re.compile(r"\s*pr_summary\.(why|highlights|review_focus|breaking_changes)\b")
+
+
+def description_field(item):
+    """The pr_summary field a triage item's `fix` rewrites in the PR's description, no commit; None for any other."""
+    m = DESCRIPTION_FIX.match(str(item.get("evidence") or "")) if item.get("disposition") == "fix" else None
+    return m.group(1) if m else None
+
+
+def description_problems(d, item, live, reply=None):
+    """Why a description fix is not made, or not shown. d: the unit's record dir; live: the PR's body on GitHub;
+    reply: the answer's text, None for a resolution. An implementer summary run took the ruling, the live body holds
+    all the field now says, and the reply quotes an entry of it, so the reader sees what changed."""
+    def flat(text):
+        return " ".join(str(text or "").split())
+    field, fid = description_field(item), item["finding"]
+    runs = [load(p, os.path.basename(p)) for p in glob.glob(os.path.join(d, "runs", "implementer-summary-*.meta.json"))]
+    # A run recorded before `description_fixes` was kept names no findings.
+    if not any(fid in r.get("description_fixes", [fid]) for r in runs):
+        return [f"{fid} is a fix to the PR's description, and no implementer summary run has made it"]
+    value = (load(os.path.join(d, "verdict.json"), "verdict.json").get("pr_summary") or {}).get(field)
+    entries = [flat(e) for e in (value if isinstance(value, list) else [value]) if flat(e)]
+    if not entries:
+        return [f"{fid}: verdict.json pr_summary.{field} is empty"]
+    if any(e not in flat(live) for e in entries):
+        return [f"{fid}: the PR's body on GitHub does not hold verdict.json's pr_summary.{field}: run the release "
+                "engineer's metadata mode first"]
+    if reply is not None and not any(e in flat(reply) for e in entries):
+        return [f"the reply on {fid} quotes nothing the description now says: quote the new pr_summary.{field} entry "
+                "verbatim"]
+    return []
 
 
 def body(task_dir, uid):
@@ -257,6 +290,11 @@ def body(task_dir, uid):
             "", "| Criterion | Claim | Evidence |", "|---|---|---|"]
     out += [f"| {c['id']}: {cell(texts.get(c['id'], ''))} | {c['claim']} | {cell(c['evidence'])} |" for c in crit]
     out.append("")
+    amended = amend.rulings(task_dir)
+    if amended:
+        out += ["Requirements the operator changed after planning (the criteria above may quote the older text):", ""]
+        out += [f"- {r['issue']}: \"{cell(e['old'])}\" is now \"{cell(e['new'])}\"" for r in amended for e in r["edits"]]
+        out.append("")
 
     out += ["## Deviations", ""]
     devs = verdict.get("deviations") or []
@@ -277,7 +315,7 @@ def body(task_dir, uid):
            for s in ("blocking", "high", "medium", "low")}
     kind = {"delta": f"delta review of {str(review.get('commit'))[:12]} over the full review of "
                      f"{str(review.get('prior_commit'))[:12]}",
-            "acceptance": f"acceptance re-check of {str(review.get('commit'))[:12]}, unchanged since its full review",
+            "acceptance": f"acceptance re-check of {str(review.get('commit'))[:12]}, unchanged since the review it returns from",
             }.get(review.get("mode"), f"full review of {str(review.get('commit'))[:12]}")
     out += ["## Review", "", f"Verdict: **{review.get('verdict')}** ({kind}, round {review.get('round')}).",
             "Findings at HEAD: " + ", ".join(f"{n} {s}" for s, n in sev.items()) + ".", ""]
@@ -302,7 +340,9 @@ def body(task_dir, uid):
     out.append("")
 
     e2e = e2e_evidence(task_dir, uid)
-    out += ["## Test plan", ""] + test_plan(unit.get("gates") or {}, e2e, head) + [""]
+    # The repo's test proof ends the section; its lines do not count toward the cap test_plan fits.
+    proof = pr_proof.carried(task_dir, uid, unit["worktree"], head)
+    out += ["## Test plan", ""] + test_plan(unit.get("gates") or {}, e2e, head) + ([""] + [proof] if proof else []) + [""]
 
     later = [u for u in st["units"] if uid in (u.get("depends_on") or []) and u["status"] not in MERGED]
     out += ["## Still owed by later units", ""]
@@ -314,7 +354,7 @@ def body(task_dir, uid):
     return "\n".join(out).rstrip() + "\n"
 
 
-# The repo's PR Metadata Gates cap "## Test plan" at 20 lines, blank edges trimmed (ISS-6 #13: 26).
+# The repo's PR Metadata Gates cap "## Test plan" at 20 lines, blank edges trimmed (ISS-6 #17: 26).
 TEST_PLAN_MAX_LINES = 20
 
 
@@ -324,7 +364,7 @@ def test_plan(gates, e2e, head):
     other = sorted((g, r) for g, r in gates.items() if r.get("result") != "pass")
     commits = sorted({str(r.get("commit"))[:12] for r in gates.values() if r.get("commit")})
     at = f" at `{commits[0]}`" if len(commits) == 1 else ""
-    lines = ["The loop's gates (related tests, typecheck and lint run inside `quality`); the acceptance ledger above "
+    lines = ["The loop's gates (tests, typecheck and lint run inside `quality`); the acceptance ledger above "
              "records each criterion's evidence.", ""]
     if passing:
         lines.append(f"Gates{at}: {'all ' if not other else ''}{len(passing)} pass ({', '.join(passing)}).")

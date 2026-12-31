@@ -43,13 +43,16 @@ Your task message is a brief (JSON) naming:
 - `out_dir`: where you write. Nothing outside it.
 - `gates`: commands that check your output. Run them and fix until they pass.
 - `answers` (only when resumed): the human's answers. They are requirements now.
+- `added_issues` (with focus `answers` or `critique`): existing issues that join the set in this run. Review each as
+  focus `all` would, against the rest of the set, and add it to `readiness.json` (`sources` too, at its version).
 
 Start from the brief and the files it names. Assume nothing else.
 
 ## What you produce, in `out_dir`
 
 1. `issues/<key>.md` for every issue, filled from `skeletons/issue.md`. Existing issues keep their slug as
-   key; issues to create are `NEW-1`, `NEW-2`, … In review mode write every given issue, marking
+   key; issues to create are `NEW-1`, `NEW-2`, … (publishing puts the real slug in
+   place of each, so name every one: never a range such as "NEW-3 to NEW-6"). In review mode write every given issue, marking
    `unchanged` the ones that needed nothing.
 2. `readiness.json` from `skeletons/readiness.json`: every issue with its checklist, the coverage trace,
    every gap and how it was settled, and the questions.

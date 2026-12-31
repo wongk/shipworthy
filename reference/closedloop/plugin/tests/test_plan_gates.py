@@ -135,13 +135,13 @@ class PlanGates(unittest.TestCase):
 
     def test_a_role_session_without_the_closedloop_key_leaves_records_to_the_orchestrator(self):
         # ISS-10: the planner ran this gate in its session, which never holds the key, and it failed on it.
-        self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** DOC-2"))
+        self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** DOC-3"))
         env = {k: v for k, v in os.environ.items() if k != "CLOSEDLOOP_API_KEY"}
         p = subprocess.run([os.path.join(GATES, "validate-plan"), "--task-dir", self.task], capture_output=True,
                            text=True, env=env)
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
-        self.assertIn("DOC-2: no ClosedLoop key here", p.stdout + p.stderr)
-        self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** DOC-2")
+        self.assertIn("DOC-3: no ClosedLoop key here", p.stdout + p.stderr)
+        self.use(PLAN.replace("**Records relied on:** none", "**Records relied on:** DOC-3")
                  .replace("- **Criteria:** AC-002", "- **Criteria:** AC-001"))
         p = subprocess.run([os.path.join(GATES, "validate-plan"), "--task-dir", self.task], capture_output=True,
                            text=True, env=env)
@@ -192,8 +192,8 @@ class PlanGates(unittest.TestCase):
             fh.write(draft)
         json.dump({"task_id": "T", "plan": "plan.md", "plan_sha256": sha, "summary": "s", "findings": []},
                   open(os.path.join(self.task, "critic", "findings.json"), "w"))
-        self.use(draft.replace("ADR-1 (draft: ledger)", "DOC-2 (ADR-1, approved: ledger)")
-                 .replace("Per ADR-1 (draft)", "Per DOC-2 (approved)"))
+        self.use(draft.replace("ADR-1 (draft: ledger)", "DOC-3 (ADR-1, approved: ledger)")
+                 .replace("Per ADR-1 (draft)", "Per DOC-3 (approved)"))
         code, out = self.gate("critic-clear")
         self.assertEqual(code, 0, out)
         self.assertIn("only in record bookkeeping", out)
@@ -251,6 +251,11 @@ class PlanGates(unittest.TestCase):
         self.assertIn("A-1: ruled false, and no blocking finding names it", out)
         code, out = run([{"id": "A-1", "claim": "unproven", "evidence": "no writer list for x was found"}, holds2])
         self.assertIn("A-1: material and ruled unproven", out)
+        # ISS-17: a finding on three assumptions named them in `where`, not in its text.
+        note = {"id": "F-3", "grade": "note", "kind": "other", "where": "A-1, A-3", "evidence": ["plan.md Assumptions"],
+                "text": "These cannot be proven from the repository; the outline lists them for veto."}
+        self.assertEqual(run([{"id": "A-1", "claim": "unproven", "evidence": "F-3: it needs production data"}, holds2],
+                             [note])[0], 0)
         code, out = run([{"id": "A-1", "claim": "unproven", "evidence": "T-1.1 tests it against Postgres"}, holds2])
         self.assertEqual(code, 0, out)
         self.assertIn("2 assumption(s) ruled on", out)

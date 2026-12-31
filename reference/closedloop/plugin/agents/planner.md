@@ -65,6 +65,23 @@ landed, not what the plan expected.
 4. Run every command in `gates`, including `overlap-check`. The verdict's `deviations` list nothing; its
    `summary` gives the counts (units changed, units re-briefed, deviations with no effect).
 
+**A widened unit.** When the brief names `widened_unit` instead of `merged_unit`, that unit is still in work and
+`scope-check` returned it: its `verdict` widenings show what its section missed, and `scope_check` says why. Here
+its own section is the one to change, with any planned unit that change reaches. For each widening, decide from the
+code whether the file belongs in the unit (add it to the scope, with every other caller or file of the same kind
+that you trace) or in another unit (say which; the implementer takes it out). When the unit is wrong in shape, not
+only in its list, cut it again. Work it already did inside the scope stays valid: do not reword what did not
+change. In `## Re-plan`, give the widened path as the reason, and name the unit in `**Re-brief:**`.
+
+**A unit over the size cap.** When `widened_unit` has `size_budget`, the unit is built and too large for one PR: cut it.
+Its work stands at `head` in `worktree` (`git diff --numstat <base>...<head>` gives real sizes; count as the cap does),
+and the verdict's `followups` say where the implementer would cut. Narrow the unit, and give the rest to one or more new
+units (the next free ids) that depend on it, each under the cap with room for review fixes and safe to merge alone, in
+order. Move each criterion, task, scope path (protected files too), `Introduces` and caller note to the unit that now
+delivers it; none is lost or listed twice, and a task done in part by both is written as two. Say in each new unit's
+section that its work is already built and is taken over, not rewritten, with `**Tests first:** none` for tests that
+exist. A planned unit that relied on the moved part now depends on the new unit. In `## Re-plan`, the reason is the size.
+
 A change to what the user gets is still a question (`needs_decision`), never a silent re-plan.
 
 Decide, record, continue: return `needs_decision` only when the requirements leave a choice that changes what the user gets. Everything else you decide; what you decide without checking goes in `## Assumptions`.

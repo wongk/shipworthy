@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 3 proof: replay PRD-4's requirements as they stood before delivery, through the analyst.
+"""Step 3 proof: replay PRD-5's requirements as they stood before delivery, through the analyst.
 
 Usage:
   readiness-proof.py setup
@@ -7,7 +7,7 @@ Usage:
   readiness-proof.py score --run r1|r2|r3 --label LABEL
   readiness-proof.py clean
 
-Everything lives under ~/.cache/delivery/proof/prd-4/: the base-commit worktree, the requirement
+Everything lives under ~/.cache/delivery/proof/prd-5/: the base-commit worktree, the requirement
 snapshots, one task dir per run, briefs and run records. `score` copies a run's output into
 evals/results/step-3/<run>/<label>/. Judging against the answer key in step-3-requirements.md is manual.
 """
@@ -29,14 +29,14 @@ _spec = importlib.util.spec_from_file_location("replan", os.path.join(HERE, "rep
 R = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(R)
 
-NAME = "prd-4"
-CUTOFF = "2026-10-21T17:30:00Z"  # creation of iss-15-20261021, the first PRD-4 campaign
-PRD = "PRD-4"
-ISSUES = ["ISS-15", "ISS-16", "ISS-17", "ISS-18", "ISS-19", "ISS-20", "ISS-21", "ISS-22",
-          "ISS-23"]
+NAME = "prd-5"
+CUTOFF = "2026-10-21T17:30:00Z"  # creation of iss-21-20261021, the first PRD-5 campaign
+PRD = "PRD-5"
+ISSUES = ["ISS-21", "ISS-22", "ISS-23", "ISS-24", "ISS-25", "ISS-26", "ISS-27", "ISS-28",
+          "ISS-29"]
 RUNS = {
     "r1": {"mode": "review", "sources": [PRD] + ISSUES},
-    "r2": {"mode": "review", "sources": [PRD, "ISS-20"]},
+    "r2": {"mode": "review", "sources": [PRD, "ISS-26"]},
     "r3": {"mode": "author", "sources": [PRD]},
 }
 H = os.path.join(R.PROOF, NAME)

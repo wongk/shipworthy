@@ -45,7 +45,7 @@ Account for every event in `events`, once, in `shepherd.json` `events` (`kind`, 
 - **ci_failure of a PR metadata check** (the event carries `metadata: true`: a check in params
   `repo.pr.metadata_checks`, such as `PR Metadata Gates / pr-metadata-gates`, which judges the PR's title and
   body, not its code): `route: metadata`, with `note` naming what the check's log says is wrong (`gh run view
-  <run_id> --log-failed`: a missing template heading, a title over the limit). It is not a finding and goes to
+  <run_id> --log-failed`: a missing template heading, a title over the limit, no targeted test proof for the head). It is not a finding and goes to
   no triage and no CI classification: the orchestrator hands it to the release engineer's metadata path, which
   regenerates the title and body and applies them to the PR. `shepherd.py check` refuses any other route for it.
 - **ci_failure**: classify it (`route: ci`), and a `regression` also becomes a finding (`kind: ci_failure`,
@@ -89,14 +89,20 @@ For each finding with a thread (or a review or comment) that triage disposed of,
 newest archived `triage-r<n>.json` that has it):
 
 1. Check the fix is pushed: `gh pr view <pr> --json headRefOid` equals the worktree HEAD, and for a `fix`,
-   `git log <at>..HEAD` holds the commit that fixed it.
+   `git log <at>..HEAD` holds the commit that fixed it. After a rebase `<at>` is no longer on the branch: start from
+   the branch's own commit of the same subject. A **description fix** (triage's `evidence` starts
+   `pr_summary.<field>`) has no commit: check instead that `gh pr view <pr> --json body` holds the text
+   `verdict.json` `pr_summary.<field>` now has.
 2. Reply on the thread itself, to its first comment:
    `gh api repos/<owner>/<repo>/pulls/<n>/comments/<comment>/replies -f body="..."`. A fix cites the fixing
-   commit's SHA; a decline or duplicate quotes triage's `reason` verbatim. End every reply with its event
+   commit's SHA; a description fix says the PR description was updated and quotes the new `pr_summary.<field>`
+   entry verbatim (`cites`: `pr_summary.<field>`); a decline or duplicate quotes triage's `reason` verbatim, less a leading
+   `late:` (the loop's own mark). End every reply with its event
    marker on a line of its own, `<!-- delivery-event:<task>/<unit>/<finding id> -->` (GitHub does not show
    it). Check the answer's `in_reply_to_id` equals `comment`. When the pr guard says the finding is already
    answered on GitHub, a stopped session posted it: record that comment's id as the reply's `reply_id` and do
-   not post again.
+   not post again. A finding you answered as a decline, duplicate or push-back that triage has since ruled `fix` takes
+   one more reply: say that it replaces the earlier answer. Add it to `replies` and keep the old entry.
 3. Then resolve it: `gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<thread>"}) {
    thread { isResolved } } }'`. Leave a thread open only when it is still a question to the reviewer; say so.
 
@@ -107,15 +113,16 @@ it with `thread` null, `in_reply_to` the review's or comment's id, `reply_id` th
 `verified_in_reply_to` null (GitHub links a PR comment to nothing), `resolved` false.
 
 Record each in `replies` (`finding`, `thread`, `in_reply_to`, `reply_id` and `verified_in_reply_to` from the
-API's answer, `disposition`, `cites`: the SHA, or `triage`, `body`, `resolved`), keeping earlier replies.
+API's answer, `disposition`, `cites`: the SHA, `pr_summary.<field>` or `triage`, `body`, `resolved`), keeping earlier replies.
 Every posted reply has its `reply_id`: `poll.py` and `watch.py` know your comments only by it (you post as
 the operator's GitHub account, so the author tells them nothing), and one without it wakes the watch as a
 new comment, which then gets answered twice. `shepherd.py check` refuses a reply with no `reply_id`. The pr guard refuses a reply or a
-resolution before triage, before the fix is pushed, or without the SHA; do not work around it.
+resolution before triage, before the fix is pushed or on the PR, or without the SHA or the quote; do not work around it.
 
 ## Output
 
 `units/<unit>/shepherd.json` from `skeletons/shepherd.json` (`mode`, and `events_file` = the task message's
-`events`, or null in close mode). Then run
+`events`, or null in close mode). Keep an earlier escalation only while it still waits on someone: drop one, and its
+entry in `events`, once the branch was rebased or the problem no longer shows. Then run
 `python3 <plugin_root>/scripts/shepherd.py check --task-dir <task_dir> --unit <unit>` until it passes. Your
 final message is one line: findings routed, CI verdicts, escalations, replies posted and threads resolved.

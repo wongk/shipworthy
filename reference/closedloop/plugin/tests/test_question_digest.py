@@ -180,6 +180,19 @@ class Digest(unittest.TestCase):
         self.rejected("marked conflict event ev-7 on U1")
         self.put("units/U1/rebase.json", {"finished": True})
         self.assertEqual(self.run_d("w2")[0], 10)
+        # A later close run rewrote the shepherd's record, the old escalation still in it (ISS-19 U1).
+        os.utime(os.path.join(self.task, "units/U1/rebase.json"), (1, 1))
+        self.rejected("marked conflict event ev-7 on U1")
+        self.put("units/U1/rebase.json", {"finished": True, "old_head": "ev-7"})
+        os.utime(os.path.join(self.task, "units/U1/rebase.json"), (1, 1))
+        self.assertEqual(self.run_d("w4")[0], 10)
+
+    def test_a_merged_units_pr_events_need_no_operator(self):
+        self.put("units/U1/shepherd.json", {"escalations": [{"event": "ev-9", "kind": "other", "text": "a note"}]})
+        self.rejected("marked other event ev-9 on U1")
+        for n, status in enumerate(("merged", "reconciled")):
+            self.edit_state(lambda st: st["units"][0].update(status=status))
+            self.assertEqual(self.run_d(f"m{n}")[0], 10, status)
 
     def test_triage_declines_are_sampled_and_asked_once(self):
         items = [{"finding": f"F-{n}", "disposition": "decline", "reason": "out of scope", "evidence": "a"}
@@ -194,7 +207,7 @@ class Digest(unittest.TestCase):
         self.assertEqual(self.run_d("w2")[0], 10)
 
     def test_a_digest_asks_only_about_the_tasks_it_names_and_not_about_merged_units(self):
-        # PRD-2's first session was asked to sample ISS-5's declines on two merged units.
+        # PRD-3's first session was asked to sample ISS-5's declines on two merged units.
         other = os.path.join(self.root, "T2")
         with redirect_stdout(io.StringIO()):
             transition.main(["init", other, "--task-id", "T2", "--track", "change", "--repo-root", self.tmp.name])
@@ -254,7 +267,33 @@ class Digest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("already written in wake w1", out)
         self.assertEqual(len(os.listdir(os.path.join(self.root, "digest"))), 2)
-        self.written("w2")
+        self.assertEqual(self.run_d("w2")[0], 10, "asked once: an open item is listed, not asked again")
+
+    def test_a_reworded_question_is_asked_again(self):
+        self.put("requirements/readiness.json", {"questions": [question("Q-1")]})
+        self.written("w1")
+        self.put("requirements/readiness.json", {"questions": [question("Q-1", text="Which banner?")]})
+        self.assertEqual(self.written("w2")[0]["items"][0]["question"], "ISS-1: Which banner?")
+
+    def test_an_action_needs_no_options_and_is_asked_once(self):
+        add = ["add", "--kind", "action", "--subject", "U1:app-events", "--question", "Add the issues event to both Apps.",
+               "--default", "The load test waits."]
+        code, out = self.sub(*add)
+        self.assertEqual(code, 1)
+        self.assertIn("a title", out)
+        code, out = self.sub(*add, "--title", "Add the issues event to both GitHub Apps.", "--blocks", "U1")
+        self.assertEqual(code, 0, out)
+        doc, md = self.written("w1")
+        self.assertEqual(doc["items"][0]["blocks"], "U1")
+        self.assertNotIn("Options:", md)
+        self.assertEqual(self.run_d("w2")[0], 10)
+
+    def test_an_answered_record_is_closed_though_its_header_says_in_review(self):
+        self.put("records/ADR-1.md", RECORD.format(status="IN_REVIEW", recommendation="Seed at push: one writer."))
+        self.assertEqual(self.sub("answer", "--subject", "record:ADR-1", "--answer", "yes")[0], 0)
+        self.assertEqual(self.run_d("w1")[0], 10)
+        self.put("records/ADR-1.md", RECORD.format(status="IN_REVIEW", recommendation="Seed in every writer."))
+        self.assertEqual(self.written("w2")[0]["items"][0]["subject"], "record:ADR-1", "a changed record is a new question")
 
     def test_question_without_options_recommendation_or_default_is_rejected(self):
         for field, value in (("options", []), ("recommendation", ""), ("default", None)):

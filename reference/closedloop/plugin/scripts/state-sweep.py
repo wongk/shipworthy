@@ -14,7 +14,8 @@ What it reports, one line per finding (kind, record, what):
   stuck          an active task with no transition for params state.stuck_after_hours
   missed_event   GitHub and the record disagree: a PR merged or closed that the unit does not show, a unit recorded
                  merged whose PR is open, or a PR head past the head the unit recorded at merge
-  tracker        a source issue's ClosedLoop status behind where the task is, or DONE/CANCELED under an active task
+  tracker        a source issue's ClosedLoop status behind where the task is, or DONE/CANCELED under an active task;
+                 or its text not the one the requirements step wrote
 
 Exit 0 with nothing to report, 1 with findings, 2 when a check could not run (each such check is reported as
 `unchecked`). Scheduling is not bound (params state.sweep_schedule): run it on demand, or from a scheduler once one
@@ -114,6 +115,17 @@ def tracker_findings(d, st, cl):
         elif want and tracker.behind(cur, want):
             out.append(("tracker", d, f"{slug} is {cur} in ClosedLoop; the task is where {want} belongs "
                         "(`transition.py sync-status`)"))
+    try:
+        texts = tracker.issue_texts(d, st, lambda: cl)
+    except Exception as e:  # noqa: BLE001
+        return out + [("unchecked", d, f"the issue text could not be compared with ClosedLoop: {e}")]
+    for slug, what, version, _ in texts:
+        if what == "append":
+            out.append(("tracker", d, f"{slug} v{version} in ClosedLoop is not the text being built "
+                        "(`transition.py sync-status` publishes it)"))
+        elif what == "conflict":
+            out.append(("tracker", d, f"{slug} is at v{version} in ClosedLoop, changed since the requirements step read "
+                        "it: the text being built is not published"))
     return out
 
 

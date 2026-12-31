@@ -15,8 +15,8 @@ Usage:
       at; every CI verdict rests on recorded runs of that file, at the failing commit and on base, that
       agree with it (regression: fails on HEAD, passes on base; flake: passes on rerun; pre-existing: fails
       on base; infra: both runs, and the evidence names the cause); every reply answers its finding's first
-      comment (in_reply_to verified from the API's answer) with the disposition triage gave it, citing the
-      fix commit or quoting triage's reason. A reply to a review or PR comment (no thread to answer in) is a
+      comment (in_reply_to verified from the API's answer) with a disposition triage gave it, citing the
+      fix commit or quoting that ruling's reason (the newest ruling when it is a fix not yet answered as one). A reply to a review or PR comment (no thread to answer in) is a
       PR comment: in_reply_to is that review's or comment's id, named in the body, and verified_in_reply_to is
       null, since GitHub records nothing to verify. Every reply has its reply_id (the posted comment's id):
       poll.py and watch.py know the loop's own comments by it, so one without it wakes the watch as someone
@@ -222,7 +222,7 @@ def cmd_check(a):
     for entry in doc["ci"]:
         problems += ci_problems(entry, runs, unit.get("worktree"))
 
-    items = unit_records.triage_items(d)
+    rulings_of = unit_records.triage_rulings(d)
     for r in doc["replies"]:
         where = f"reply on {r['finding']}"
         f = findings.get(r["finding"])
@@ -241,19 +241,34 @@ def cmd_check(a):
             if r["reply_id"] is not None and r["verified_in_reply_to"] != r["in_reply_to"]:
                 problems.append(f"{where}: GitHub's answer has in_reply_to_id {r['verified_in_reply_to']}, "
                                 f"not {r['in_reply_to']}: the reply is not on the thread")
-        it = items.get(r["finding"])
-        if it is None:
+        rulings = rulings_of.get(r["finding"])
+        if not rulings:
             problems.append(f"{where}: triage has no disposition for it; nothing is answered before triage")
             continue
-        if it["disposition"] != r["disposition"]:
-            problems.append(f"{where}: says {r['disposition']}, triage said {it['disposition']}")
-        if r["disposition"] == "fix":
-            if not SHA.fullmatch(r["cites"] or "") or r["cites"] not in r["body"]:
-                problems.append(f"{where}: a fixed thread's reply cites the fix commit's SHA (in `cites` and the body)")
-        elif it["reason"].strip() not in r["body"]:
-            problems.append(f"{where}: a {r['disposition']} reply quotes triage's reason")
+        # A posted reply stands on the ruling it was written from, which a later triage may word anew or call already
+        # fixed (ISS-17 U2). A finding now ruled fix still needs a reply that says so.
+        fixed = any(x["finding"] == r["finding"] and x["disposition"] == "fix" for x in doc["replies"])
+        fit = rulings[:1] if rulings[0]["disposition"] == "fix" and not fixed else rulings
+        wrong = [ruling_problem(it, r) for it in fit]
+        if all(wrong):
+            problems.append(f"{where}: {wrong[0]}")
     return report(problems, f"shepherd.json: {len(doc['events'])} event(s) routed, {len(doc['ci'])} CI verdict(s), "
                             f"{len(doc['replies'])} reply(ies)")
+
+
+def ruling_problem(it, r):
+    """Why reply `r` does not carry out triage item `it`, or None."""
+    if it["disposition"] != r["disposition"]:
+        return f"says {r['disposition']}, triage said {it['disposition']}"
+    if r["disposition"] != "fix":
+        return None if it["reason"].strip() in r["body"] else f"a {r['disposition']} reply quotes triage's reason"
+    field = release.description_field(it)
+    if field and r["cites"] == f"pr_summary.{field}":
+        return None  # the pr guard held the reply to the live description when it was posted
+    if not SHA.fullmatch(r["cites"] or "") or r["cites"] not in r["body"]:
+        return ("a fixed thread's reply cites the fix commit's SHA (in `cites` and the body)"
+                + (f", or, for this description fix, `cites` is pr_summary.{field}" if field else ""))
+    return None
 
 
 def pr_level_reply_problems(where, f, r):

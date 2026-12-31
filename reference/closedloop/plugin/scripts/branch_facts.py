@@ -13,6 +13,20 @@ def git(wt, *argv):
     return p.returncode, p.stdout.strip()
 
 
+RULE_FILES = (":(glob)**/AGENTS.md", ":(glob)**/CLAUDE.md")
+
+
+def rules_changed(wt, branch):
+    """(origin/<branch>'s commit, the AGENTS.md and CLAUDE.md files it changed since HEAD forked from it), after a
+    fetch that may fail (the last one fetched then answers). (None, []) when git cannot tell."""
+    git(wt, "fetch", "-q", "origin", branch)
+    code, tip = git(wt, "rev-parse", "-q", "--verify", f"origin/{branch}^{{commit}}")
+    if code:
+        return None, []
+    code, names = git(wt, "diff", "--name-only", f"HEAD...{tip}", "--", *RULE_FILES)
+    return (None, []) if code else (tip, names.splitlines())
+
+
 # After unit-run.py rebase
 
 def rebase_in_progress(wt):

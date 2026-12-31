@@ -54,6 +54,11 @@
             "type": "command",
             "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/jobs-stop.py\"",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/needs-you-stop.py\"",
+            "timeout": 15
           }
         ]
       }

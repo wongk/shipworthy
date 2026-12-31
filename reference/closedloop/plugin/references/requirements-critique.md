@@ -47,6 +47,10 @@ The same session resumes with the analyst's output open: `readiness.json` and `i
     contract) that nothing covers: no criterion, no question (`missing_scenario`, `missing_requirement`).
   - `should_fix`: a scenario on a decided row (a cheap detail, anything else) that nothing covers: the analyst
     adds an assumption. A criterion no test or person could check (`untestable`).
+  - A speed or resource limit is `untestable` unless the issue says how it is judged: the data size, the conditions (the
+    environment, a quiet or a busy computer, the percentile and number of runs) and what a miss means. Limits without
+    them came back to the operator during the build on three of 14 tasks (ISS-30, ISS-18, ISS-19). Name what is
+    missing for each limit.
   - `note`: everything else worth saying.
 - **Evidence.** Every finding cites the source section, the issue line (`Req n`, `AC-n`, `A-n`) or the code.
   A finding you cannot evidence is a note at most.

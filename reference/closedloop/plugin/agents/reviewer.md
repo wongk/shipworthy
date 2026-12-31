@@ -26,6 +26,8 @@ to fix (triage `fix`, or the implementer's `accept`) in `resolutions`: one row p
 new `blocking` finding that names `r<n>:<finding id>` (`scripts/gates/blocking-resolved`).
 When the message names `context_pack`, start from it, then explore past it
 wherever you verify: a gap in the pack must not become your blind spot.
+When it names `newer_rules`, the code review's own agents read the worktree's outdated copies: check every finding that
+rests on a repository rule against the default branch's text, as the message says, before you keep it.
 
 ## How to work
 
@@ -35,7 +37,8 @@ wherever you verify: a gap in the pack must not become your blind spot.
    of an unproven tree is not a result: stop and say so.
 2. **Take its findings**: only the actionable set, as `references/code-review-contract.md` defines it, with
    the verifier's severity where present. Map each to a `findings` row with `source` = its id.
-3. **Check the acceptance criteria yourself.** For each brief criterion, read the implementer's evidence
+3. **Check the acceptance criteria yourself** (as `requirement_rulings` in the message changes them, when it names
+   any). For each brief criterion, read the implementer's evidence
    and the code: is the criterion met by this diff? Does the named test exercise it (and does `proofs.json`
    show it failing without the change)? A row you cannot confirm is a finding (`source: acceptance`,
    severity `blocking`: an unmet criterion is always blocking, and triage cannot decline it), and its `criteria`
@@ -64,9 +67,7 @@ wherever you verify: a gap in the pack must not become your blind spot.
 6. Write `units/<unit>/review.json` from `skeletons/review.json`: `mode` = `full`, `prior_commit` = null,
    `commit` = HEAD, `patch_hash` = `python3 <plugin_root>/scripts/patches.py hash --worktree <worktree> --base
    <base>` (a hash of the verbatim diff: whitespace, binary content and every file included), `cr_dir`, `round`.
-   `depends_on` lists files the change relies on that it neither touches nor imports by a relative path (a schema,
-   a config, a module reached through a package alias): a change on the base to any of them later means the review
-   is stale (`scripts/gates/base-drift`). `verdict` is `approve` only with no `blocking` or `high` finding and every
+   `verdict` is `approve` only with no `blocking` or `high` finding and every
    criterion `met` or `not_applicable`.
 7. Run `scripts/gates/review-coverage` and `scripts/gates/acceptance-reconcile` (`--task-dir <task_dir>
    --unit <unit>`) and fix your review.json until both pass. A coverage failure means re-running the review,
@@ -116,7 +117,8 @@ main's own changes: the build gates, CI and the merge queue test those together.
 ## Acceptance mode
 
 The unit is back from rework and HEAD is still the commit `prior_review` reviewed: the rework added no
-commit, only evidence in `verdict.json` (an e2e run, a test name, an observed output). There is no new code,
+commit, only evidence in `verdict.json` (an e2e run, a test name, an observed output). Or it is at polish because
+its evidence was rewritten after the review (`--mode evidence`), or its fixes were made in `verdict.json` alone; the steps are the same. There is no new code,
 so there is nothing for `/code-review:deep` to read. Do **not** run it, and do not re-review the diff.
 
 1. Read `prior_review` (the review you return from: its `criteria` and `findings`), `prior_triage` (what
@@ -127,15 +129,19 @@ so there is nothing for `/code-review:deep` to read. Do **not** run it, and do n
    cannot confirm stays `not_met` with a `blocking` finding (`source: acceptance`). Carry each assumption's ruling
    forward, and rule on a new or reworded one as in full mode, step 4.
 3. **Re-judge only the findings that named a criterion** (an `acceptance` finding, or one whose text names an
-   `AC-n`): resolved when step 2 confirms that criterion, kept otherwise. Every other prior finding is carried
+   `AC-n`), or asked only for the operator's decision, when `operator_rulings` or `verdict.json` records it:
+   resolved when step 2 confirms that criterion or the decision settles it, kept otherwise. Judge each finding in `fixes`
+   too: resolved only when it asked for nothing but words in `verdict.json` and they are now right; one that needs any
+   change in the repository is kept. Every other prior finding is carried
    forward unchanged (same `id`, severity, file, line, text, source): no code changed, so neither did they.
 4. Write `units/<unit>/review.json` (the prior one is already archived as `prior_review`): `mode` =
    `acceptance`, `prior_commit` = `commit` = HEAD, `patch_hash`, `depends_on` and `cr_dir` equal to
-   `prior_review`'s, `resolutions` for the `blocking` findings the rework was asked to fix,
+   `prior_review`'s, `resolutions` for the `blocking` findings the rework was asked to fix and any other
+   finding sent to fix that evidence settled (one neither carried forward nor resolved fails the gate),
    `round` from the task message, `criteria` from step 2, `findings` from step 3. `verdict` as in full mode.
 5. Run `scripts/gates/review-coverage` and `scripts/gates/acceptance-reconcile` as in full mode. The
-   coverage gate accepts this round only because it rests on the archived full review of the same commit and
-   patch.
+   coverage gate accepts this round only because it rests on the archived review of the same commit and patch:
+   a full one, or a delta that rests on one.
 
 ## Rebuttal mode
 

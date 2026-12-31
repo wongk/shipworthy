@@ -24,7 +24,7 @@ def rebase_target(parent, default_branch):
 
 
 def stacked_target(st, unit, default_branch):
-    """The branch the unit's change is judged against (base-drift, removed-callers): its stacked_on parent's branch
+    """The branch the unit's change is judged against (removed-callers): its stacked_on parent's branch
     while that parent is open and has one, else the default branch."""
     pid = unit.get("stacked_on")
     parent = next((u for u in st["units"] if u["id"] == pid), None) if pid else None

@@ -269,6 +269,16 @@ class OverlapCheck(unittest.TestCase):
         self.other_task(["lib/**"], source="ISS-1")
         self.fails("task T2 also delivers ISS-1: duplicate work")
 
+    def test_a_document_two_tasks_cite_is_duplicate_work_only_when_both_split_it(self):
+        self.other_task(["lib/**"], source="DOC-1")
+        path = os.path.join(self.task, "state.json")
+        with open(path) as fh:
+            st = json.load(fh)
+        for source, code in ((["ISS-1", "DOC-1"], 0), (["PRD-2", "DOC-1"], 0), (["DOC-1", "ISS-1"], 1)):
+            with open(path, "w") as fh:
+                json.dump(dict(st, source=source), fh)
+            self.assertEqual(self.gate()[0], code, source)
+
     # uncomputable
 
     def test_unreadable_github_is_uncomputable(self):

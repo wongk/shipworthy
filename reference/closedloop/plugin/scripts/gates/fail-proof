@@ -16,7 +16,7 @@ crashes the import or the code under test (a syntax error, a missing export, a T
 failing) proves nothing about what the test checks.
 
 A proof that passed is not re-run while its proof, its test file and its mutated file are unchanged
-(units/<U>/proof-cache.json); the quality gate re-runs the related tests on every commit.
+(units/<U>/proof-cache.json); the quality gate re-runs the change's tests on every commit.
 
 A proof's mutation is located by content, never by line number: `mutation.original` is one or more whole
 lines that must occur exactly once in `mutation.file` at HEAD. Code that moved keeps its proof valid; code
@@ -24,7 +24,7 @@ that is gone (0 occurrences) or ambiguous (more than 1) fails it.
 
 An end-to-end (Playwright) proof is not re-run here: one run boots the whole stack in Docker, past this gate's
 time. `scripts/e2e-proof.py` runs it unmutated and mutated once and records both outcomes with the git blobs
-of the spec and the mutated file; the gate accepts the record while both blobs are still HEAD's (ISS-26's
+of the spec and the mutated file; the gate accepts the record while both blobs are still HEAD's (ISS-34's
 first Playwright spec could not pass this gate at all). A spec the local lane cannot run at all (no sign-in
 outside CI) may instead name, in `covered_by`, a vitest proof that breaks the same code, with `not_run_because`;
 the gate then proves that vitest test and reports the spec as never run here. A vitest test that reads state no
@@ -106,6 +106,9 @@ def execute(argv, wt):
         os.killpg(p.pid, signal.SIGKILL)
         out, _ = p.communicate()
         code = None
+    except BaseException:  # the gate is being stopped
+        os.killpg(p.pid, signal.SIGKILL)
+        raise
     return code, out.decode("utf-8", "replace")
 
 

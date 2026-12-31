@@ -17,7 +17,7 @@ starts from at <base commit>, naming only files, components, routes and strings 
 
 ## Dependencies
 
-- **Parent:** <PRD-n>
+- **Parent:** <the document, PRD-n or DOC-n>
 - **Blocked by:** <ISS-n, NEW-n or PRD-n (outside work that must land first), each with the reason; or none>
 
 ## Out of scope

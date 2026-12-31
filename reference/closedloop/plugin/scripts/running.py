@@ -7,7 +7,8 @@ them; this reads the process table instead.
 
   running.py           a table: task, unit, what (role sessions, gates, setup steps, PR watches, e2e runs),
                        running for, idle for, last tool call
-  running.py --line    one status-line segment (empty when nothing runs)
+  running.py --line    one status-line segment (empty when nothing runs); with --transcript it starts with how many
+                       items that session needs from the operator (needs_you.py)
   --transcript PATH    only tasks this session owns: its own tool calls launched a role on the task or moved its
                        state, and no other session has since (claims in ~/.cache/delivery/claims/)
 """
@@ -171,7 +172,7 @@ CLAIM_TTL = 3 * 86400
 # show every session's work.
 # The task is the launcher's own --task-dir/--dir argument, or transition.py's task_dir: a path merely mentioned in
 # the same call (an ls, a cat, a --help) is not acting on it.
-ACTS = re.compile(rb"(?:unit-run|plan-run|arch-run|prd-close|jobs|e2e-proof)\.py\s+[a-z-]+\b[^;&|\n]*?--(?:task-)?dir[ =]([^\s;&|]+)"
+ACTS = re.compile(rb"(?:unit-run|plan-run|arch-run|prd-close|jobs|e2e-proof|question-digest)\.py\s+[a-z-]+\b[^;&|\n]*?--(?:task-)?dir[ =]([^\s;&|]+)"
                   rb"|transition\.py\s+(?:advance|plan-revised|set-plan|set-unit|add-unit|init|rebased)\s+([^\s;&|]+)"
                   rb"|watch-loop\.sh\s+([^\s;&|]+)")
 ASSIGN = re.compile(rb"(?<![\w$])([A-Za-z_]\w*)=([^\s;&|]+)")
@@ -284,11 +285,11 @@ def label(r):
         (f" r{r['round']}" if r["round"] and r["round"] != "1" else "")
 
 
-def line(rows):
-    if not rows:
+def line(rows, needs=0):
+    if not rows and not needs:
         return ""
     dim, yellow, red, cyan, reset = "\033[2m", "\033[33m", "\033[31m", "\033[36m", "\033[0m"
-    out, task = [], None
+    out, task = [f"{yellow}● {needs} need{'s' if needs == 1 else ''} you{reset}"] if needs else [], None
     for r in rows:
         text = (f"{cyan}{r['task']}{reset} " if r["task"] != task else "") + f"{r['unit']} {label(r)} {span(r['secs'])}"
         task = r["task"]
@@ -315,7 +316,14 @@ def main():
     ap.add_argument("--transcript", help="only the work of tasks this session transcript names")
     a = ap.parse_args()
     rows = collect(tools=not a.line, transcript_path=a.transcript)
-    out = line(rows) if a.line else table(rows)
+    needs = 0
+    if a.line and a.transcript:
+        try:
+            import needs_you  # it imports this module
+            needs = len(needs_you.of_tasks(needs_you.owned_dirs(a.transcript)))
+        except Exception:  # noqa: BLE001 - the line still says what runs
+            pass
+    out = line(rows, needs) if a.line else table(rows)
     if out:
         print(out)
 

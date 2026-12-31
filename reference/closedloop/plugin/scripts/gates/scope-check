@@ -8,13 +8,23 @@ component none of the brief's `files_in_scope` globs reaches; components are par
 matched prefix names one, such as `apps/*`). Those problems start with "return to the planner": the orchestrator
 re-plans the unit rather than letting the implementer widen further.
 
-Only the implementer's own widenings count: a widening whose `source` is a finding the unit's triage disposed
+Only the implementer's own widenings count. A file the plan already scopes is none of them: a protected path needs
+its recorded row even then, but it does not widen the plan (ISS-18 U2). A widening whose `source` is a finding the unit's triage disposed
 `fix` (a review or PR finding, any round) or the subject of an operator ruling answered for the unit
 (inbox/answered, `<U>:...`) is the loop's remedy, not a sign the plan's scope is wrong; a widening whose reason
-names such a finding id counts as sourced too. Remedies are still recorded widenings, listed in the PR.
+names such a finding id counts as sourced too. Nor does a test file a recorded test-engineer session
+(units/<U>/test-engineer-runs.json) changed before anyone else in the unit did, under any name it has had since: the
+implementer only records its row (ISS-18 U3: two tests-first files made four widenings six). Nor does an enforcement
+path the operator approved for the unit (a `machinery:<path>` waiver; ISS-17 U3 was refused for one at every new
+commit). Remedies are still
+recorded widenings, listed in the PR.
 The limit and the boundary are build-time controls: once the unit has a PR (at merge, polish, or a rework after
 them; the PR open, perhaps approved) they are reported in the pass, never a return to the planner (ISS-6 U2:
 refused after two human approvals).
+So does a contest of this gate that triage granted: its waiver names the widened files triage ruled on, and while the
+implementer's own widenings are among them the limit and the boundary are only reported at a later commit. One more file
+returns the unit to the planner again (ISS-15 U1: an eight-line test cleanup voided the grant; 7 of 11 grants were
+repeats).
 """
 import json
 import os
@@ -24,6 +34,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c  # noqa: E402
+import clearance  # noqa: E402
+import testcode as tc  # noqa: E402
 import unit_records  # noqa: E402
 
 
@@ -106,6 +118,39 @@ def sourced(w, fixed, rulings):
     return any(f in fixed for f in FINDING_ID.findall(w.get("reason") or ""))
 
 
+def test_engineer_files(task_dir, unit, wt, base):
+    """Test files a recorded test-engineer session was the first in the unit to change, under every name since. A span
+    whose commits are gone (a rebase rewrote them) names none."""
+    try:
+        with open(os.path.join(task_dir, "units", unit, "test-engineer-runs.json")) as fh:
+            runs = json.load(fh)
+    except FileNotFoundError:
+        return set()
+    except ValueError as e:
+        raise c.Uncomputable(f"test-engineer-runs.json is not JSON: {e}")
+
+    def names(span):
+        return {p for p in c.git(wt, "diff", "--name-only", "--no-renames", "-z", span).split("\0") if p}
+    out = set()
+    for run in runs:
+        start, end = run.get("from"), run.get("to")
+        if not start or not end or start == end or not (tc.is_commit(wt, start) and tc.is_commit(wt, end)):
+            continue
+        for path in names(f"{start}..{end}") - names(f"{base}...{start}"):
+            if tc.is_test_file(path):
+                out |= {n for n in tc.names_since(wt, end, path) if tc.is_test_file(n)}
+    return out
+
+
+def granted(st, unit, own):
+    """The commit of a contest of this gate triage granted for the unit whose files include all of `own`, or None. A
+    grant that names no files holds at its commit only, where transition.py waives the gate."""
+    for w in st.get("waivers") or []:
+        if w.get("gate") == "scope-check" and w.get("unit") == unit and w.get("paths") and own <= set(w["paths"]):
+            return w.get("commit")
+    return None
+
+
 def main():
     a, u, wt, base = c.unit_ctx()
     brief = c.unit_doc(a.task_dir, a.unit, "brief")
@@ -129,13 +174,19 @@ def main():
         elif not (in_scope(path) or generated(path)):
             problems.append(f"{path} is outside files_in_scope and not a recorded scope widening{note}")
     fixed, rulings = remedies(a.task_dir, a.unit)
-    own = {w["path"] for w in verdict["scope_widenings"] if w["path"] in used and not sourced(w, fixed, rulings)}
+    st = c.state(a.task_dir)
+    approved = clearance.cleared_machinery(st, a.unit)
+    engineer = test_engineer_files(a.task_dir, a.unit, wt, base)
+    own = {w["path"] for w in verdict["scope_widenings"] if w["path"] in used and not in_scope(w["path"])
+           and w["path"] not in engineer | approved and not sourced(w, fixed, rulings)}
     plan = plan_problems(own, brief, prm)
     note = ""
     # Once the PR is open (merge, a polish, or a rework triage reopened after merge: ISS-6 U3) the change has
     # been reviewed in public: the limit is reported, and a re-plan would discard that review.
-    if (u.get("status") in ("polish", "merge") or u.get("pr")) and plan:
-        note = f"; reported, not returned to the planner at {u.get('status')}: " + "; ".join(
+    ruled = granted(st, a.unit, own) if plan else None
+    if plan and (u.get("status") in ("polish", "merge") or u.get("pr") or ruled):
+        why = f"(triage granted these files at {ruled[:12]})" if ruled else f"at {u.get('status')}"
+        note = f"; reported, not returned to the planner {why}: " + "; ".join(
             p.removeprefix("return to the planner: ") for p in plan)
         plan = []
     problems += plan

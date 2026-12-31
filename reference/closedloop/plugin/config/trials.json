@@ -1,69 +1,142 @@
 {
-  "_comment": "Changes to this plugin whose effect is still to be judged. scripts/measure.py reads this: it counts each trial's sample from the recorded units and says when there is enough to compare. A trial is judged once its sample is full, never early; then set status to `judged` with the outcome in `result`. since is when the change went live (UTC). sample.kind: merged_units (by=built|reviewed: which first run must fall after since; build_model: a prefix the unit's first build must have run on), shadow (a gate's logged checks; track: only tasks of that track; per: task|unit), tasks (closed tasks started after since with at least min_units merged units; tracks: only those tracks), manual (nothing countable: `when` says what must happen first).",
+  "_comment": "Changes to this plugin whose effect is still to be judged. scripts/measure.py reads this: it counts each trial's sample from the recorded units and says when there is enough to compare. A trial is judged once its sample is full, never early; then set status to `judged` with the outcome in `result`. since is when the change went live (UTC). sample.kind: merged_units (by=built|reviewed: which first run must fall after since; build_model: a prefix the unit's first build must have run on), shadow (a gate's logged checks; track: only tasks of that track; per: task|unit), tasks (closed tasks started after since with at least min_units merged units; tracks: only those tracks), manual (nothing countable: `when` says what must happen first). merged_units also takes build_effort (the first build's) and before_since (how far back the units compared with go). days_off: local dates the operator did not work; a unit whose wait for its merge touched one is left out of the *_to_merge_hours metrics.",
+  "days_off": ["2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"],
   "trials": [
     {
       "id": "implementer-opus-high",
-      "status": "running",
+      "status": "judged",
       "question": "Does an implementer on opus high that reviews its own diff write better first passes than sonnet medium?",
       "since": "2026-12-22T16:52:16Z",
       "commit": "965f008c",
       "sample": {"kind": "merged_units", "by": "built", "build_model": "claude-opus", "need": 10},
       "metrics": ["fleet_findings_per_kloc", "pr_threads_per_kloc", "build_to_pr_hours", "implementer_cost", "unit_cost"],
-      "decide": "Keep it if findings and PR threads per 1,000 lines fall and the saved review and rework cover the extra build cost. Campaign's opus and fable builds: 2.3 findings and 0.95 threads per 1,000 lines, 1.7h to the PR."
+      "decide": "Keep it if findings and PR threads per 1,000 lines fall and the saved review and rework cover the extra build cost. Campaign's opus and fable builds: 2.3 findings and 0.95 threads per 1,000 lines, 1.7h to the PR.",
+      "result": "December 28, 2026, 32 units: not shown to pay for itself. The implementer's cost rose from $4.17 to $6.25 per 1,000 PR lines (about $9 a unit); first-review findings (4.2 to 5.1 per 1,000 lines) and rework rounds (1.2 to 1.4) did not fall. PR threads fell from 1.8 to 0.9 per 1,000 lines, but the review rules and the reviewer's model (Opus 5.5 to 5.6) changed the same day. Followed by implementer-opus-medium."
     },
     {
       "id": "review-rules",
-      "status": "running",
+      "status": "judged",
       "question": "Do fewer repeat full reviews (one, at 10 or more fixes over 200 lines; none for a rebase) cost less without letting more defects reach the PR?",
       "since": "2026-12-22T22:34:48Z",
       "commit": "ea135b9d, e1c95ace",
       "sample": {"kind": "merged_units", "by": "reviewed", "need": 10},
       "metrics": ["repeat_full_runs", "repeat_full_cost", "repeat_full_acted", "repeat_delta_cost", "pr_fixes", "pr_fixes_per_kloc", "pr_to_merge_hours"],
-      "decide": "Keep it if repeat cost falls and PR fixes do not rise. If they rise, try min_fixes 6. The implementer changed the same day, so its effect is mixed in: read fixes per 1,000 lines beside first-review findings."
+      "decide": "Keep it if repeat cost falls and PR fixes do not rise. If they rise, try min_fixes 6. The implementer changed the same day, so its effect is mixed in: read fixes per 1,000 lines beside first-review findings.",
+      "result": "December 28, 2026, 30 units: kept. Repeat full reviews cost $5.89 a unit against $12.75, and PR fixes did not rise (1.39 to 1.13 a unit). The 11 repeats that still ran found 40 defects worth fixing, about $4.40 each, so the threshold stays."
+    },
+    {
+      "id": "one-picker",
+      "status": "running",
+      "question": "Are the repo's own test picks closest to the change enough for the build gate, with every pick left to the PR's one test proof?",
+      "since": "2026-12-28T18:34:40Z",
+      "commit": "delivery: the quality gate runs the repo's own test picks",
+      "sample": {"kind": "merged_units", "by": "built", "need": 10},
+      "metrics": ["pr_proof_failures", "gate_test_failures", "gate_test_minutes", "build_to_pr_hours", "pr_to_merge_hours"],
+      "decide": "Keep it if few proofs fail on an open PR and hours to merge do not rise. If many fail, raise NEAR in tests_since.mjs. The proof-last trial started the same day: judge both together. Before it, 5 of 25 proof runs on open PRs failed (20%), and the gate ran a median 110 test files. On 98 past CI failures the plugin's own picker had found 53% of the failing tests, the repo's 80%. Read by hand any test that still failed in CI or the merge queue."
     },
     {
       "id": "implementer-opus-medium",
-      "status": "proposed",
+      "status": "running",
       "question": "Is opus medium as good as opus high for the implementer, for less?",
-      "sample": {"kind": "manual", "when": "implementer-opus-high is judged and the operator approves the switch"},
-      "decide": "Keep medium if findings per 1,000 lines and hours to the PR hold over 10 units."
+      "since": "2026-12-28T21:16:32Z",
+      "commit": "delivery: the implementer runs at medium effort, on trial",
+      "sample": {"kind": "merged_units", "by": "built", "build_model": "claude-opus", "build_effort": "medium", "before_since": "2026-12-22T16:52:16Z", "need": 10},
+      "metrics": ["fleet_findings_per_kloc", "pr_threads_per_kloc", "pr_fixes_per_kloc", "rework_rounds", "build_to_pr_hours", "implementer_cost", "unit_cost"],
+      "decide": "Keep medium if findings, PR fixes per 1,000 lines and hours to the PR hold and the implementer costs less; else back to high (agents/implementer.md `effort`, which also sets its rework and polish runs). Compare costs per 1,000 lines too: units differ in size. one-picker and proof-last started the same day and act on gates and proofs, not on what the first review finds. On December 30, 2026, with 6 of 10 units in, sessions began to be told their time limit and to wrap up before it, and killed sessions began to count in cost: check whether the units built after that differ before reading the totals."
+    },
+    {
+      "id": "session-deadline",
+      "status": "running",
+      "question": "Does telling an implementer its time limit stop it from being killed with work unsaved, without ending work early?",
+      "since": "2026-12-30T16:47:59Z",
+      "commit": "delivery: an implementer is told its time limit, and a killed one leaves a record",
+      "sample": {"kind": "manual", "when": "40 builds have started since; count runs with `killed` in their .meta.json and builds that ended `partial`"},
+      "decide": "Before it, 17 of 78 builds since December 22 were killed at 75 minutes (22%); of the 61 that finished, 5 took over 60 minutes. Keep it if kills fall under 5% and few partial builds had time to finish. If many builds end partial, the units are too large or the limit too short: bring the operator that choice."
+    },
+    {
+      "id": "needs-you-list",
+      "status": "running",
+      "question": "Do a per-session list of open items and quiet waiting cut what the operator has to read, without anything being missed?",
+      "since": "2026-12-30T19:48:21Z",
+      "commit": "delivery: each session ends with its own list of what needs the operator",
+      "sample": {"kind": "manual", "when": "delivery sessions started after it have run for 3 working days"},
+      "decide": "From the transcripts of the delivery sessions, count the messages that ended a turn, their words, and the short ones (45 words or fewer) that say nothing changed. Before it, December 28 to 30, 2026, five sessions: 597 messages, 82,000 words, 134 of them saying nothing had changed. Keep it if unchanged messages nearly vanish and words fall by half or more. Ask the operator whether anything they needed to see was missed, and look for questions asked in chat that were never recorded: if there are many, the Stop hook's detector is too narrow."
+    },
+    {
+      "id": "scope-grant-files",
+      "status": "running",
+      "question": "Does a scope-check grant that follows its files end the repeat contests without letting a unit grow unseen?",
+      "since": "2026-12-31T13:33:15Z",
+      "commit": "delivery: triage's scope grant holds until one more file is widened",
+      "sample": {"kind": "manual", "when": "4 units have a scope-check grant whose waiver names paths"},
+      "decide": "Count the `triage (contest)` waivers for scope-check per unit in the task records. Before it: 17 grants in 5 units, 12 of them repeats (ISS-14 U3 5, ISS-15 U2 4, ISS-15 U1 3, ISS-16 U8 3, ISS-17 U3 2; none of these waivers names paths). Keep it if repeats without a new file are gone. Read the granted units' later reviews: a finding that a granted file took on work outside the unit means the grant is too loose."
     },
     {
       "id": "track-floor",
-      "status": "running",
+      "status": "judged",
       "question": "Does the track floor refuse only tasks that need the heavier track?",
       "since": "2026-12-21T17:02:00Z",
       "commit": "218a1aa0",
       "sample": {"kind": "shadow", "gate": "track-floor", "track": "fix", "per": "task", "need": 5},
-      "decide": "Enforce it if every refusal was fair. Replayed on 24 past units: 1 refusal, fair."
+      "decide": "Enforce it if every refusal was fair. Replayed on 24 past units: 1 refusal, fair.",
+      "result": "December 30, 2026: enforced on the replay, before its sample filled, on the operator's yes. Only 2 of 29 tasks ever ran as Fix, so 5 would not come soon; 116 live checks on 20 tasks passed. Read the first refusals by hand."
+    },
+    {
+      "id": "budget-limits",
+      "status": "proposed",
+      "question": "Do enforced cost and turn limits stop only work the operator would have stopped?",
+      "since": "2026-12-30T15:24:01Z",
+      "commit": "delivery: the track floor and the cost and turn limits are enforced",
+      "sample": {"kind": "manual", "when": "three units or tasks have parked on a limit (inbox items <U>:budget or task:budget)"},
+      "decide": "Keep the limits if some of the questions ended in a stop or a narrower unit. If every one was simply granted, raise the limit that asked. Replayed on 85 units and 29 tasks: none would have parked."
     },
     {
       "id": "base-drift",
-      "status": "running",
+      "status": "judged",
       "question": "Does base-drift catch a real problem the merge queue would not?",
       "since": "2026-12-21T17:07:00Z",
       "commit": "e89c61e2",
       "sample": {"kind": "shadow", "gate": "base-drift", "per": "unit", "need": 20},
-      "decide": "Retire it if no refusal was useful. Replayed on 23 past units: 7 refusals, 6 harmless, 1 a real risk with no breakage found."
+      "decide": "Retire it if no refusal was useful. Replayed on 23 past units: 7 refusals, 6 harmless, 1 a real risk with no breakage found.",
+      "result": "December 28, 2026, 37 units: removed. It would have stopped 24. The four breakages of main traced to delivery units (ISS-14 U3, ISS-18 U2, ISS-19 U1 and U5) each came from the unit's own change, not from a base that moved."
     },
     {
       "id": "requirements-critic",
-      "status": "running",
+      "status": "judged",
       "question": "Does the requirements critic find missing requirements worth its cost?",
       "since": "2026-12-21T17:56:00Z",
       "commit": "32eb0de0",
-      "sample": {"kind": "tasks", "min_units": 1, "tracks": ["change", "capability"], "need": 5},
-      "decide": "Compare what it blocked or added with what the PRs and the operator changed later. Read each task's requirements critique records."
+      "sample": {"kind": "tasks", "min_units": 1, "tracks": [ "change", "capability" ], "need": 5},
+      "decide": "Compare what it blocked or added with what the PRs and the operator changed later. Read each task's requirements critique records.",
+      "result": "December 28, 2026, 14 tasks (8 closed): kept. About 3.5% of the tasks' cost; 8 blocking findings, among them lost work in a GitHub outage and comments deleted on a partial read. It passed speed limits that did not say how they are judged, which came back to the operator on three tasks: its rules now ask for that."
+    },
+    {
+      "id": "proof-last",
+      "status": "running",
+      "question": "Do one test proof per PR (run last), one proof at a time on the computer and capped cores cost less waiting than a proof after every push?",
+      "since": "2026-12-28T17:42:09Z",
+      "commit": "delivery: the test proof runs last",
+      "sample": {"kind": "merged_units", "by": "built", "need": 8},
+      "metrics": ["proof_runs", "build_to_pr_hours", "pr_to_merge_hours"],
+      "decide": "Keep it if proofs per PR fall to about 1 (28 runs on 15 PRs before) and PR-to-merge hours do not rise. Tune params local_tests.cores if proofs still lose tests to timeouts. The proof joined the repo's own line for test runs, and gates began to wait for a running proof, later on December 28; from then one proof also counts through later pushes (the repo's #4), which alone lowers proofs per PR."
     },
     {
       "id": "revision-5.1",
-      "status": "running",
+      "status": "judged",
       "question": "Does Revision 5.1 beat the Revision 4 baseline on a multi-unit task?",
       "since": "2026-12-19T16:05:00Z",
       "commit": "060d1376",
       "sample": {"kind": "tasks", "min_units": 3, "need": 1},
       "metrics": ["pr_fixes", "first_pass_merged", "rework_rounds", "reviewer_share", "unit_cost"],
-      "decide": "Against evals/baseline-r4.json: 11.2 accepted fixes per PR (bar 3.7), 0 of 5 units merged without rework, the reviewer 69% of unit cost."
+      "decide": "Against evals/baseline-r4.json: 11.2 accepted fixes per PR (bar 3.7), 0 of 5 units merged without rework, the reviewer 69% of unit cost.",
+      "result": "December 28, 2026: closed without a verdict. The Revision 4 baseline counts review and PR fixes together and pr_fixes counts PR fixes only, one task of 3 units is too few, and many later changes are mixed in."
+    },
+    {
+      "id": "context-packs",
+      "status": "proposed",
+      "question": "Does one shared starting summary per unit make its roles cheaper without hiding anything from the reviewers?",
+      "sample": {"kind": "manual", "when": "one-picker, implementer-opus-medium and proof-last are judged; then turn on params context_pack.enabled and make this a merged_units trial (by built, need 10)"},
+      "decide": "Keep them if cost per 1,000 lines falls and first-review findings and PR fixes per 1,000 lines do not rise."
     },
     {
       "id": "architect-rerun",

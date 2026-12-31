@@ -1,10 +1,12 @@
 """Read what a task or workstream already records: its role runs (cost, turns, tokens, time) and its findings.
 
-Shared by usage-report.py, stage-ledger.py and budget-check.py. Read-only: nothing here writes a record.
+Shared by usage-report.py, stage-ledger.py, budget-check.py and measure.py. Read-only but for record_killed.
 
 A run is one headless role session. unit-run.py leaves units/<U>/runs/<role>-<mode>-r<n>-<ts>.{meta.json,json};
 plan-run.py and arch-run.py leave runs/<nnn>-<role>-<mode>[-r<n>].{meta.json,json} in the task or workstream dir.
-The .json is the session's `--output-format json` result (total_cost_usd, num_turns, duration_ms, usage).
+The .json is the session's `--output-format json` result (total_cost_usd, num_turns, duration_ms, usage). A session
+killed at its time limit leaves none: its .meta.json carries `killed`, what its transcript says it used. For one killed
+before that was recorded, `measure.py killed --apply` keeps the same under `killed` in the root's measurements.json.
 
 A finding record carries an id, the stage that raised it, a severity and an outcome. Outcomes:
   fixed, declined, false_positive   the spec's three
@@ -21,7 +23,7 @@ import os
 import re
 
 import unit_records
-from support import read_json_or_none as read_json, same_sha
+from support import plugin_params, read_json_or_none as read_json, same_sha, write_json
 
 # The stage a role's run belongs to, by (role, mode); a role with one stage maps from (role, None).
 STAGE = {
@@ -75,16 +77,98 @@ def tokens(result):
                ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
 
 
+def past_kills(task_dir):
+    """{run: its `killed` record} of the task's runs killed before kills were recorded in their own .meta.json."""
+    path = os.path.join(os.path.dirname(os.path.abspath(task_dir)), "measurements.json")
+    return (read_json(path) or {}).get("killed") or {}
+
+
+def run_name(task_dir, meta_path):
+    """How measurements.json names a run: <task>/units/<U>/runs/<stem>."""
+    root = os.path.dirname(os.path.abspath(task_dir))
+    return os.path.relpath(os.path.abspath(meta_path), root)[:-len(".meta.json")]
+
+
+def spent(meta, result):
+    """{cost, turns, secs, tokens} of one run: its result, or for a session killed at its limit its `killed` record."""
+    killed = (meta or {}).get("killed") or {}
+    if killed and not result:
+        return {k: killed.get(k) or 0 for k in ("cost", "turns", "secs", "tokens")}
+    r = result or {}
+    return {"cost": float(r.get("total_cost_usd") or 0), "turns": int(r.get("num_turns") or 0),
+            "secs": round(float(r.get("duration_ms") or 0) / 1000, 1), "tokens": tokens(result)}
+
+
+def transcript_usage(transcripts, worktree, role, start, end):
+    """What a session of `role` in `worktree` used between two times (epoch seconds), read from its transcript, or None
+    when there is none. On 282 finished implementer sessions the cost came within 3% of the reported one, and turns (tool calls plus
+    one) within 1%. A model without a price in params `model_prices` is named in `unpriced` and costs nothing here."""
+    prices, messages, tools = plugin_params().get("model_prices") or {}, {}, set()
+    for path in glob.glob(os.path.join(transcripts, re.sub(r"[^A-Za-z0-9]", "-", worktree), "*.jsonl")):
+        if os.path.getmtime(path) < start:
+            continue
+        agent = None
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except ValueError:  # the line the kill cut short
+                    continue
+                agent = d.get("agentSetting") or agent
+                if d.get("type") != "assistant" or agent != f"delivery:{role}":
+                    continue
+                at = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+                if not start - 1 <= at <= end:
+                    continue
+                m = d["message"]
+                messages[m.get("id")] = m
+                tools |= {b["id"] for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "tool_use"}
+    if not messages:
+        return None
+    cost, count, unpriced = 0.0, 0, set()
+    for m in messages.values():
+        u, price = m.get("usage") or {}, prices.get(m.get("model"))
+        count += tokens({"usage": u})
+        if not price:
+            unpriced.add(str(m.get("model")))
+            continue
+        hour = (u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+        cost += ((u.get("input_tokens") or 0) * price["input"] + (u.get("output_tokens") or 0) * price["output"]
+                 + (u.get("cache_read_input_tokens") or 0) * price["cache_read"] + hour * price["input"] * 2
+                 + ((u.get("cache_creation_input_tokens") or 0) - hour) * price["input"] * 1.25) / 1e6
+    return {"cost": round(cost, 4), "turns": len(tools) + 1, "tokens": count,
+            **({"unpriced": sorted(unpriced)} if unpriced else {})}
+
+
+def killed_record(transcripts, worktree, role, start, end):
+    """The `killed` record of a session killed at `end`. Never raises for a transcript it cannot read: the kill is what
+    must be recorded."""
+    try:
+        used = transcript_usage(transcripts, worktree, role, start, end)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        used = None
+    return dict(used or {"cost": None, "turns": None, "tokens": None}, secs=round(end - start, 1))
+
+
+def record_killed(stem, transcripts, worktree, start, end, **more):
+    """Write into <stem>.meta.json that its session was killed at `end`, and what it used."""
+    meta = read_json(stem + ".meta.json") or {}
+    write_json(stem + ".meta.json",
+               dict(meta, killed=dict(killed_record(transcripts, worktree, meta.get("role"), start, end), **more)))
+
+
 def runs(root):
     """Every role run under a task or workstream dir, oldest first: dicts with unit, role, mode, round, stage,
     started_at, cost, turns, secs (agent time from duration_ms), tokens, model, stem, ok."""
-    out = []
+    out, past = [], past_kills(root)
     # Before the planner rename (build step 5, attempt 4) a task's issue-level planner ran as `architect`.
     is_task = os.path.exists(os.path.join(root, "state.json"))
     metas = glob.glob(os.path.join(root, "runs", "*.meta.json")) + \
         glob.glob(os.path.join(root, "units", "*", "runs", "*.meta.json"))
     for meta_path in metas:
         meta = read_json(meta_path) or {}
+        if past and "killed" not in meta:
+            meta["killed"] = past.get(run_name(root, meta_path))
         stem = meta_path[:-len(".meta.json")]
         unit = None
         parts = os.path.relpath(meta_path, root).split(os.sep)
@@ -100,10 +184,7 @@ def runs(root):
         out.append({
             "unit": unit, "role": role, "mode": mode, "round": meta.get("round"), "stage": stage_of(role, mode),
             "started_at": meta.get("started_at"), "model": meta.get("model"), "stem": os.path.basename(stem),
-            "cost": float((result or {}).get("total_cost_usd") or 0),
-            "turns": int((result or {}).get("num_turns") or 0),
-            "secs": round(float((result or {}).get("duration_ms") or 0) / 1000, 1),
-            "tokens": tokens(result),
+            **spent(meta, result),
             "ok": bool(result) and not result.get("is_error"),
             "short_circuit": bool(meta.get("short_circuit")),
         })

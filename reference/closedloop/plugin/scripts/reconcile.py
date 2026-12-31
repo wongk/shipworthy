@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(HERE, "gates"))
 from _common import bare_path  # noqa: E402
 from schemas import UNIT_MERGED, validate  # noqa: E402
-from support import read_json_or_none as read_json  # noqa: E402
+from support import document_of, read_json_or_none as read_json  # noqa: E402
 
 DROP_REQUIREMENT, DROP_ISSUE = "drop-requirement:", "drop-issue:"
 
@@ -83,10 +83,6 @@ def counts(rows):
 
 # A PRD's records
 
-def is_prd(slug):
-    return str(slug).upper().startswith("PRD-")
-
-
 def close_record(ws):
     return ws.get("close") or {}
 
@@ -116,9 +112,10 @@ class Prd:
         for path in sorted(glob.glob(os.path.join(os.path.dirname(self.dir), "*", "state.json"))):
             st, td = read_json(path), os.path.dirname(path)
             sources = [str(s).upper() for s in (st or {}).get("source") or []]
-            if self.prd in sources:
+            document = document_of(st)
+            if document == self.prd:
                 self.requirements = td
-            elif not any(is_prd(s) for s in sources):
+            elif not document:
                 for slug in sources:
                     if slug not in self.tasks or self._rank(st) > self._rank(self.tasks[slug][1]):
                         self.tasks[slug] = (td, st)

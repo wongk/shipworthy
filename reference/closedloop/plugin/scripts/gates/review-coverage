@@ -33,7 +33,9 @@ run again at HEAD before the unit merges, then CI, then the merge queue.
 An `acceptance` re-check (`mode: acceptance`, a unit back from rework whose HEAD is still the reviewed commit:
 only evidence changed) re-judges the criteria and runs no code-review fleet. It passes when its `commit` is HEAD
 and its `patch_hash` the diff's; its `prior_commit` is that same commit; and an archived `full` review of exactly
-that commit (so of the same patch) passes every full-review check, with the same `cr_dir`.
+that commit (so of the same patch) passes every full-review check, with the same `cr_dir`. When the review it returns
+from was a delta, an archived `delta` review of exactly that commit stands in for the full one: it passes every check
+of a delta review above, the full review it rests on included, with the same `cr_dir`.
 
 A **legacy** review (written before Revision 5.1: a `patch_id`, no `patch_hash`) is never compared with a hash. It
 binds by identity alone: its `commit` and `base` are the commits the diff is computed from, so it passes the
@@ -155,7 +157,8 @@ def full_problems(wt, base, review, commit, label):
 
 def acceptance_problems(wt, base, units_dir, review, head):
     """Problems with an acceptance re-check as the record of HEAD: it reviewed no new code, so it rests on an
-    archived full review of the very commit (and patch) it re-checks."""
+    archived full review of the very commit (and patch) it re-checks, or on a delta review of it that itself rests on
+    a full one."""
     if not same_sha(review["prior_commit"], review["commit"]):
         return [f"acceptance review.json prior_commit {(review['prior_commit'] or 'null')[:12]} is not its commit "
                 f"{review['commit'][:12]}: an acceptance re-check covers only an unchanged commit; new code gets a "
@@ -163,17 +166,17 @@ def acceptance_problems(wt, base, units_dir, review, head):
     return delta_problems(wt, base, units_dir, review, head)
 
 
-def delta_problems(wt, base, units_dir, review, head):
+def delta_problems(wt, base, units_dir, review, head, label="review.json"):
     """Problems with a delta (or acceptance) review as the record of HEAD: its own binding, then the full review it
-    rests on."""
+    rests on (for an acceptance re-check, maybe through a delta review of the same commit)."""
     kind = review["mode"]
     problems = []
     if not same_sha(review["commit"], head):
-        problems.append(f"review.json reviewed {review['commit'][:12]}, HEAD is {head[:12]}: review the current commit")
-    problems += patch_problems(wt, base, review, head, "review.json")
+        problems.append(f"{label} reviewed {review['commit'][:12]}, HEAD is {head[:12]}: review the current commit")
+    problems += patch_problems(wt, base, review, head, label)
     prior = review["prior_commit"]
     if not prior:
-        return problems + ["delta review.json has no prior_commit: a delta reviews the interdiff from a full review"]
+        return problems + [f"delta {label} has no prior_commit: a delta reviews the interdiff from a full review"]
     if not is_commit(wt, prior):
         return problems + [f"{kind} prior_commit {prior[:12]} is not a commit in the worktree"]
     at = base  # the base prior_commit was reviewed on
@@ -206,6 +209,16 @@ def delta_problems(wt, base, units_dir, review, head):
             elif os.path.realpath(cr_dir_of(wt, doc)) != os.path.realpath(cr_dir_of(wt, review)):
                 why = [f"{kind} review.json cr_dir {review['cr_dir']!r} is not {name}'s {doc['cr_dir']!r}"]
             else:
+                return problems
+        return problems + why
+    deltas = [(n, d) for n, d in archived if d["mode"] == "delta"]
+    if kind == "acceptance" and not fulls and deltas:
+        why = []
+        for name, doc in deltas:
+            why = delta_problems(wt, base, units_dir, doc, head, name)
+            if not why and os.path.realpath(cr_dir_of(wt, doc)) != os.path.realpath(cr_dir_of(wt, review)):
+                why = [f"{kind} review.json cr_dir {review['cr_dir']!r} is not {name}'s {doc['cr_dir']!r}"]
+            if not why:
                 return problems
         return problems + why
     if not fulls:
@@ -265,7 +278,7 @@ def main():
                            "the same change on a new base")
     if review["mode"] == "acceptance":
         problems = acceptance_problems(wt, base, units_dir, review, head)
-        c.finish(problems, f"acceptance re-check covers {head[:12]}, unchanged since its full review")
+        c.finish(problems, f"acceptance re-check covers {head[:12]}, unchanged since the review it returns from")
     if review["mode"] == "delta":
         problems = delta_problems(wt, base, units_dir, review, head)
         c.finish(problems, f"delta review covers {head[:12]} over full review of {(review['prior_commit'] or '')[:12]}")

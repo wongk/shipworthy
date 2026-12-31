@@ -3,7 +3,7 @@
 moment any of them ends.
 
   jobs.py launch --task-dir DIR [--unit U] --label L -- COMMAND...   start COMMAND detached; print its id and log
-  jobs.py await  [--task-dir DIR ...] [--ceiling 1500]                block until a job ends (exit 0) or the ceiling
+  jobs.py await  [--task-dir DIR ...] [--ceiling 14400]               block until a job ends (exit 0) or the ceiling
                                                                       passes with all still running (exit 3)
   jobs.py status [--task-dir DIR ...]                                 every job: running, done (exit n) or died
 
@@ -14,9 +14,10 @@ never attached, and finished work sat unnoticed for up to an hour, again and aga
 - `launch` is the only way to start long work. The job is recorded in ~/.cache/delivery/jobs/<id>.json; its
   output goes to <task>/jobs/<id>.log, ending with a `JOB-END <exit>` line.
 - `await` is the one wait. It returns as soon as a job ends that it has not reported yet (with that job's exit and
-  log tail), or at --ceiling (default 1500 s, under the 30-minute idle limit of a tool call) saying what is still
-  running. Run it in the background, attached so its end notifies you, and run it again every time it returns
-  while a job is live.
+  log tail), or at --ceiling (default 4 hours) saying what is still running. A background Bash call has no 30-minute
+  idle limit (a silent one ran 45 minutes, December 30, 2026), and one that is killed still wakes the session; the
+  1500 s this once used woke every waiting session each 25 minutes to say that nothing had changed. Run it in the
+  background, attached so its end notifies you, and run it again every time it returns while a job is live.
 - The plugin's Stop hook (scripts/hooks/jobs-stop.py) refuses to end a turn while this session's tasks have a live
   or unreported job and no `await` is running for them.
 """
@@ -31,9 +32,12 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from repo_queue import started  # noqa: E402
+
 JOBS = os.environ.get("DELIVERY_JOBS_DIR", os.path.expanduser("~/.cache/delivery/jobs"))
 END = re.compile(r"^JOB-END (-?\d+)\s*$", re.M)
-CEILING = 1500
+CEILING = 4 * 3600
 POLL = 10
 KEEP = 7 * 86400  # a reported job's record is removed after a week
 
@@ -42,14 +46,15 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def alive(pid):
+def alive(pid, since=None):
+    """Whether the process runs. since: when it started, which tells it from a later one given the same pid."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
-    return True
+        pass
+    return not since or started(pid) in (None, since)  # None: ps did not say
 
 
 def records():
@@ -73,7 +78,11 @@ def save(job):
 
 
 def state(job):
-    """('running', None) | ('done', exit) | ('died', None): done once the log ends in JOB-END."""
+    """('running', None) | ('done', exit) | ('died', None): done once the log ends in JOB-END. A job already
+    reported stays ended: its pid may be another process by now (ISS-19: one that died on December 28 was listed as
+    running the next day)."""
+    if job.get("reported") and job.get("ended"):
+        return job["ended"], job.get("exit")
     try:
         with open(job["log"], "rb") as fh:
             fh.seek(0, 2)
@@ -83,7 +92,7 @@ def state(job):
         m = None
     if m:
         return "done", int(m.group(1))
-    return ("running", None) if alive(job["pid"]) else ("died", None)
+    return ("running", None) if alive(job["pid"], job.get("process_start")) else ("died", None)
 
 
 def tail(path, n=8):
@@ -119,7 +128,7 @@ def cmd_launch(a):
                              stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True, cwd=a.cwd or os.getcwd())
     job = {"id": jid, "task_dir": task, "task": os.path.basename(task), "unit": a.unit, "label": a.label,
-           "command": script, "log": log, "pid": p.pid, "started_at": now(), "reported": False}
+           "command": script, "log": log, "pid": p.pid, "process_start": started(p.pid), "started_at": now(), "reported": False}
     save(job)
     print(f"launched {jid} {job['task']}{' ' + a.unit if a.unit else ''} {a.label}: log {log}")
     print("Now wait on it: jobs.py await (in the background, attached), and again each time it returns.")
