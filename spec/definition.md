@@ -37,7 +37,31 @@ Thirteen rules drive every other choice in this document. When adapting, keep th
 
 Seven parts make up the system: a human, a portfolio layer, an orchestrator per workstream and per task, role agents, skills, deterministic gates and canonical state.
 
-*Diagram: Orchestrators delegate, scripts decide, canonical state remembers (system overview · 7 parts)*
+![Diagram: Orchestrators delegate, scripts decide, canonical state remembers (system overview · 7 parts)](images/system-overview.png)
+
+<details>
+<summary>The diagram as text</summary>
+
+- Shaded parts are deterministic: scripts and files, no model judgment
+- Human · Priority, approvals, answers, sampling
+- Portfolio layer · Queue, collision checks, question digest
+- Orchestrator (highlighted) · One per workstream and one per task
+- Role agents · Architect, architecture critic, analyst, requirements critic · Planner, plan critic, test engineer, implementer, reviewer · Security reviewer, triage, PR shepherd, release engineer · Ops investigator, explorer
+- Skills · Loaded on demand
+- Gate scripts, hooks and CI · Checks re-run against the current commit decide pass or fail
+- Canonical state · Architecture, specs, plans and state records, each with one home
+- Human → Portfolio layer: priorities, answers
+- Portfolio layer → Human: question digest
+- Portfolio layer → Orchestrator: workstream or task
+- Orchestrator → Portfolio layer: status, questions
+- Orchestrator → Role agents: brief
+- Role agents → Orchestrator: verdict
+- Skills → Role agents
+- Role agents → Gate scripts, hooks and CI: work and stage requests
+- Gate scripts, hooks and CI → Canonical state: results and stage changes
+- Canonical state → Orchestrator: state and gate results
+
+</details>
 
 Read it top down: priorities and answers come in from the human, work passes down through the gates, and recorded state flows back up to the orchestrator.
 
@@ -231,7 +255,29 @@ Merged is not done. Engineering completion and production completion are tracked
 
 Deployment is tracked on its own, not as a unit status. A deployment record says which artifact holds which commits and units, so one batched artifact can carry many units from several workstreams.
 
-*Diagram: A halted release stays open until it is fixed or abandoned (release states · 8 states, 1 human decision)*
+![Diagram: A halted release stays open until it is fixed or abandoned (release states · 8 states, 1 human decision)](images/release-states.png)
+
+<details>
+<summary>The diagram as text</summary>
+
+- Release
+- Observe
+- Verified in production
+- Complete (highlighted)
+- Remediate
+- Halted
+- Recover and investigate
+- Abandoned
+- Release → Observe
+- Observe → Verified in production: healthy and fully rolled out
+- Verified in production → Complete
+- Observe → Halted: unhealthy
+- Halted → Recover and investigate
+- Recover and investigate → Abandoned: human decision
+- Recover and investigate → Remediate
+- Remediate → Release
+
+</details>
 
 A halted release is not complete. The incident gives the failure an owner, but the workstream closes only when the release is remediated and verified in production, or when the human explicitly abandons it. An abandoned release has its requirements reconciled as dropped with approval.
 
